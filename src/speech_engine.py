@@ -130,10 +130,22 @@ class _AsyncLoopThread:
 
 class SpeechEngine:
     """Bilingual Windows speech engine supporting Hebrew and English.
-    - English: Fast, offline Windows SAPI5 voice engine.
-    - Hebrew / mixed: natural neural voices (edge-tts), spoken in fluent sentence/clause sized
-      chunks with prefetch and gapless playback. English runs inside Hebrew text use a native
-      English voice. A soft processing cue plays while audio is being prepared.
+
+    Privacy / connectivity:
+    - Pure-English text (any text without Hebrew letters, including numbers- or
+      punctuation-only text) is spoken ONLY by the local Windows SAPI5 voice. It is never
+      sent to any online service. See `uses_online_voice`.
+    - Hebrew and mixed Hebrew/English text is sent, in full (English parts included), to
+      Microsoft's online neural voice service via edge-tts, so it needs internet. It is spoken
+      in fluent sentence/clause sized chunks with prefetch and gapless playback; English runs
+      inside Hebrew text use a native English neural voice. A soft processing cue plays while
+      audio is being prepared.
+    - Offline / service failure: if the first chunk of a read cannot be synthesized online
+      (after all retries; e.g. no internet), the whole text is spoken locally with SAPI5
+      instead. SAPI5 can only pronounce Hebrew if a Hebrew SAPI5 voice is installed; the
+      standard English Windows voices produce no sound for Hebrew words, so only the English
+      words and numbers are heard. If a later chunk fails mid-read, that chunk is skipped.
+      If the edge-tts package is not installed, all text is spoken with SAPI5.
     """
 
     def __init__(
@@ -173,6 +185,12 @@ class SpeechEngine:
         if not text:
             return False
         return any("֐" <= c <= "׿" for c in text)
+
+    def uses_online_voice(self, text: Optional[str]) -> bool:
+        """True only for text that will be sent to the online neural service: text containing
+        Hebrew letters, when edge-tts is installed. Pure-English text always returns False and
+        is spoken locally with SAPI5."""
+        return EDGE_TTS_AVAILABLE and self.is_hebrew(text)
 
     def segment_bilingual_text(self, text: str) -> List[Tuple[str, str]]:
         """Segments text into contiguous language runs ('he' or 'en') for native pronunciation.
@@ -371,14 +389,16 @@ class SpeechEngine:
         self._last_word_index = clamped_idx
         char_offset = doc.get_char_offset_for_word_index(clamped_idx)
 
-        # Hebrew / bilingual (neural)
-        if self.is_hebrew(doc.raw_text) and EDGE_TTS_AVAILABLE:
+        # Hebrew / bilingual document (online neural voices)
+        if self.uses_online_voice(doc.raw_text):
             self.stop()
-            self._start_neural(doc.raw_text[char_offset:], base_word_index=clamped_idx, async_mode=True)
+            self._start_neural(
+                doc.raw_text[char_offset:], base_word_index=clamped_idx, async_mode=True, source_text=doc.raw_text
+            )
             self._last_word_index = clamped_idx
             return True
 
-        # English (SAPI)
+        # Pure English (local SAPI5 only)
         self._sapi_base_char_offset = char_offset
         slice_text = doc.raw_text[char_offset:]
         with self._lock:
@@ -510,7 +530,13 @@ class SpeechEngine:
             word_counts.append(max(1, hi - lo))
         return _NeuralSession(text, chunks, word_starts, word_counts)
 
-    def _start_neural(self, text: str, base_word_index: int, async_mode: bool) -> None:
+    def _start_neural(
+        self, text: str, base_word_index: int, async_mode: bool, source_text: Optional[str] = None
+    ) -> None:
+        # Hard privacy guard: a read whose source text has no Hebrew (pure English, numbers,
+        # punctuation) must never reach the online service.
+        if not self.uses_online_voice(source_text if source_text is not None else text):
+            raise ValueError("pure-English text must be spoken locally (SAPI5), not online")
         session = self._build_session(text, base_word_index)
         with self._session_lock:
             self._session = session
@@ -735,12 +761,12 @@ class SpeechEngine:
             self._sapi_base_char_offset = 0
             self._last_word_index = 0
 
-        # Hebrew or mixed Hebrew/English: neural voices
-        if self.is_hebrew(clean_text) and EDGE_TTS_AVAILABLE:
+        # Hebrew or mixed Hebrew/English: online neural voices (the whole text is sent)
+        if self.uses_online_voice(clean_text):
             self._start_neural(clean_text, base_word_index=0, async_mode=async_mode)
             return True
 
-        # Pure English or fallback SAPI
+        # Pure English (or edge-tts not installed): local SAPI5 only, nothing leaves the computer
         flags = SVS_PURGE_BEFORE_SPEAK
         if async_mode:
             flags |= SVS_FLAGS_ASYNC

@@ -68,6 +68,14 @@ The script will automatically:
 
 ---
 
+## 🔒 Privacy & Internet Use
+
+- **Pure English text is 100% local and offline:** it is spoken by the built-in Windows voice (SAPI5) and never leaves your computer.
+- **Hebrew and mixed Hebrew/English text is sent online:** if the selection contains any Hebrew letter, the whole selection (English parts included) is sent to Microsoft's online neural voice service (via `edge-tts`). This needs internet, and that text leaves your computer.
+- **Without internet:** after a few failed retries, Hebrew/mixed text is read by the local Windows SAPI5 voice instead. The standard Windows voices are English-only, so Hebrew words are silent unless a Hebrew SAPI5 voice is installed.
+
+---
+
 ## ⚖️ License & Disclaimer
 
 This software is provided **100% free of charge for non-commercial use only**. Charging money, selling, or monetizing this code or derivative works is strictly prohibited. The software is provided **"AS IS" WITHOUT WARRANTY OF ANY KIND**; the author assumes no responsibility or liability for any consequences or results of using this software. See `LICENSE` for details.

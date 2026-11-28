@@ -39,7 +39,7 @@ A lightweight background Windows utility that reads aloud any selected text acro
 - **Privacy & Internet Use (what stays on your computer):**
   - **Pure English text is 100% local and offline:** It is spoken by the built-in Windows speech synthesis (SAPI5) and is never sent anywhere. No cloud keys, no fees, no internet needed. The same applies to text with only numbers, punctuation or symbols (no Hebrew letters).
   - **Hebrew and mixed Hebrew/English text is sent online:** Whenever the selected text contains a Hebrew letter, the whole selection, including its English words, numbers and symbols, is sent to Microsoft's online neural voice service (through the `edge-tts` library) to be spoken by the natural `Hila` / `Jenny` voices. This needs an internet connection, and that text leaves your computer. Don't read Hebrew text aloud with this tool if you're not comfortable sending it to Microsoft.
-  - **Without internet:** If the online voice service can't be reached when a Hebrew/mixed read starts, the tool retries (the soft "working" sound plays meanwhile; usually a couple of seconds, up to about a minute if the network hangs instead of failing) and then reads the text with the local Windows SAPI5 voice instead. The standard Windows voices are English-only and make no sound for Hebrew words, so you'll hear only the English words and numbers unless a Hebrew SAPI5 voice is installed. If the connection drops in the middle of a read, the parts that can't be fetched are skipped. If the `edge-tts` package isn't installed, all text, Hebrew included, is read by the local SAPI5 voice.
+  - **Without internet:** If the online voice service can't be reached when a Hebrew/mixed read starts, the tool retries (the soft "working" sound plays meanwhile; usually a couple of seconds, up to about a minute if the network hangs instead of failing) and then reads the text with the local Windows SAPI5 voice instead. The standard Windows voices are English-only and make no sound for Hebrew words, so you'll hear only the English words and numbers unless a Hebrew SAPI5 voice is installed. If the connection drops in the middle of a read, the parts that can't be fetched are skipped silently, with no notice. See [Known Limitations](#known-limitations). If the `edge-tts` package isn't installed, all text, Hebrew included, is read by the local SAPI5 voice.
 - **Zero-Distraction Background Execution:** Runs silently via `pythonw.exe` without an open terminal window.
 - **Automatic Startup:** Starts automatically every time your laptop restarts or you log in.
 
@@ -154,6 +154,15 @@ Look at your Windows taskbar system tray (bottom-right corner, near the clock):
   - **Speech Speed**: Switch between Slower (-3), Normal (0), and Faster (+3).
   - **Release Navigation Keys**: Instantly unhooks the arrow keys and clears reading state, giving full control back to VS Code.
   - **Exit**: Cleanly shuts down the utility.
+
+<a id="known-limitations"></a>
+## ⚠️ Known Limitations
+
+- **Offline Hebrew is silent:** When Microsoft's online voice service can't be reached, Hebrew and mixed Hebrew/English text falls back to the local Windows SAPI5 voice. The standard Windows voices are English-only, so the Hebrew words are silent; only the English words and numbers are heard unless a Hebrew SAPI5 voice is installed.
+- **Offline fallback delay:** Before falling back to SAPI5, the tool retries the online service. This usually takes a couple of seconds, but can take up to about a minute if the network hangs instead of failing.
+- **Mid-read connection loss is silent:** If the connection drops during a Hebrew/mixed read, the chunks that can't be fetched are skipped silently, with no audible or visual notice.
+
+---
 
 ## 🔧 Troubleshooting
 

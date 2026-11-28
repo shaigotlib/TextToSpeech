@@ -91,39 +91,16 @@ class TestSpeechEngine(unittest.TestCase):
         self.assertEqual(segments[2][0], "he")
         self.assertIn("הנה", segments[2][1])
 
-    def test_segment_words_bilingual(self):
-        sample = "שלום לכולם! Welcome to Python testing. הנה עוד מילה."
-        words = self.engine.segment_words_bilingual(sample)
-        self.assertEqual(len(words), 9)
-        self.assertEqual(words[0][0], "he")
-        self.assertEqual(words[0][1], "שלום")
-        self.assertEqual(words[1][0], "he")
-        self.assertEqual(words[1][1], "לכולם!")
-        self.assertEqual(words[2][0], "en")
-        self.assertEqual(words[2][1], "Welcome")
-        self.assertEqual(words[3][0], "en")
-        self.assertEqual(words[3][1], "to")
-        self.assertEqual(words[4][0], "en")
-        self.assertEqual(words[4][1], "Python")
-        self.assertEqual(words[5][0], "en")
-        self.assertEqual(words[5][1], "testing.")
-        self.assertEqual(words[6][0], "he")
-        self.assertEqual(words[6][1], "הנה")
-        self.assertEqual(words[7][0], "he")
-        self.assertEqual(words[7][1], "עוד")
-        self.assertEqual(words[8][0], "he")
-        self.assertEqual(words[8][1], "מילה.")
-
-    def test_segment_speech_chunks_by_word_size(self):
+    def test_plan_chunks_fluent_sentence_sized(self):
         long_hebrew = "פיתחתי כלי רקע קל למחשב שמקריא בקול כל טקסט שמסמנים עם העכבר בכל תוכנה, וורד, אאוטלוק, כרום, סלאק, טימס, טרמינל ועוד. הקראה מידית: מסמנים טקסט ולוחצים Ctrl + Alt + R כדי לשמוע אותו מיד."
-        chunks = self.engine.segment_phrased_bilingual(long_hebrew, max_words=5)
-        self.assertGreater(len(chunks), 4)
-        for lang, chunk_text in chunks:
-            self.assertIn(lang, ("he", "en"))
-            self.assertTrue(len(chunk_text.strip()) > 0)
-            # Ensure no individual phrase has excessive word count
-            word_count = len(chunk_text.split())
-            self.assertLessEqual(word_count, 8)
+        chunks = self.engine.plan_chunks(long_hebrew)
+        words = long_hebrew.split()
+        # Sentence/clause sized chunks, not one clip per word
+        self.assertLess(len(chunks), len(words) // 4)
+        self.assertEqual(" ".join(c.text for c in chunks).split(), words)
+        self.assertIn(("en", "Ctrl + Alt + R"), [(c.lang, c.text) for c in chunks])
+        for c in chunks:
+            self.assertIn(c.lang, ("he", "en"))
 
     def test_pipelined_phrase_generation_and_stop(self):
         # Starting pipelined speech for Hebrew text should set speaking flag and cancel immediately

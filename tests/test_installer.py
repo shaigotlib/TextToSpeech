@@ -72,5 +72,44 @@ class TestInstaller(unittest.TestCase):
         proc = subprocess.run(cmd, capture_output=True, text=True)
         self.assertIn("Python installation was declined by user", proc.stdout + proc.stderr)
 
+    def test_installer_handles_windows_store_stub_alias_cleanly(self):
+        # Test that when python.exe is a broken Windows Store execution alias (stating Python was not found),
+        # the installer safely skips it without crashing with NativeCommandError, detects absence of real Python,
+        # and enters the clean install prompt.
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"& '{INSTALL_SCRIPT}' -TestOnly -SimulateStoreAliasStub -DeclineAll"
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        # It should NOT crash with NativeCommandError or unhandled exception
+        self.assertNotIn("NativeCommandError", proc.stdout + proc.stderr)
+        self.assertIn("Python installation was declined by user", proc.stdout + proc.stderr)
+
+    def test_installer_handles_windows_store_stub_with_install_approval(self):
+        # Test that when broken stub is present and user approves installation, it invokes web installer
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"& '{INSTALL_SCRIPT}' -TestOnly -SimulateStoreAliasStub -NonInteractive -SkipActualWebInstall"
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotIn("NativeCommandError", proc.stdout + proc.stderr)
+        self.assertIn("Simulated web installer execution", proc.stdout)
+
+    def test_installer_handles_no_python_with_install_approval(self):
+        # Test that when no Python is present and user approves, it invokes web installer
+        cmd = [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"& '{INSTALL_SCRIPT}' -TestOnly -SimulateNoPython -NonInteractive -SkipActualWebInstall"
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        self.assertNotIn("NativeCommandError", proc.stdout + proc.stderr)
+        self.assertIn("Simulated web installer execution", proc.stdout)
+
 if __name__ == '__main__':
     unittest.main()

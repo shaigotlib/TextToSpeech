@@ -25,11 +25,92 @@ param(
     [switch]$UpdateDependencies,
     [switch]$SimulateOldPython,
     [switch]$SimulateNoPython,
+    [switch]$SimulateStoreAliasStub,
     [switch]$SkipActualWebInstall,
     [switch]$InstallInPlace
 )
 
 $ErrorActionPreference = "Stop"
+
+function Invoke-ProcessCapture {
+    <#
+    .SYNOPSIS
+        Executes a process directly via System.Diagnostics.Process, capturing stdout and stderr
+        without routing through PowerShell's native error stream. This prevents
+        NativeCommandError failures when a command (e.g. Windows Store python stub) writes to stderr
+        while $ErrorActionPreference = 'Stop'.
+    #>
+    param(
+        [string]$FilePath,
+        [string]$Arguments = "",
+        [int]$TimeoutMs = 10000
+    )
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $Arguments
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+
+    try {
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $stdout = $proc.StandardOutput.ReadToEnd()
+        $stderr = $proc.StandardError.ReadToEnd()
+        $exited = $proc.WaitForExit($TimeoutMs)
+        if (-not $exited) {
+            try { $proc.Kill() } catch {}
+            return @{ ExitCode = -1; Stdout = ""; Stderr = "Process timed out after $TimeoutMs ms." }
+        }
+        return @{ ExitCode = $proc.ExitCode; Stdout = $stdout.Trim(); Stderr = $stderr.Trim() }
+    } catch {
+        return @{ ExitCode = -1; Stdout = ""; Stderr = $_.ToString() }
+    }
+}
+
+function Test-PythonExecutableCandidate {
+    <#
+    .SYNOPSIS
+        Tests if a candidate path is a genuine, functioning Python executable.
+        Discards broken Windows App Execution Alias stubs (which exit with code 9009
+        or output "Python was not found").
+    #>
+    param([string]$CandidatePath)
+
+    if ([string]::IsNullOrWhiteSpace($CandidatePath)) { return $null }
+    if (-not (Test-Path $CandidatePath)) { return $null }
+
+    # If it is a WindowsApps execution alias, check that it's not a broken 0-byte stub
+    if ($CandidatePath -like "*\WindowsApps\*") {
+        try {
+            $item = Get-Item $CandidatePath -ErrorAction SilentlyContinue
+            if ($item -and $item.Length -eq 0) {
+                # Test whether it actually runs Python or just outputs the Store redirect
+                $testRun = Invoke-ProcessCapture -FilePath $CandidatePath -Arguments "--version" -TimeoutMs 4000
+                if ($testRun.ExitCode -ne 0 -or $testRun.Stderr -like "*Python was not found*" -or -not ($testRun.Stdout -match 'Python \d+')) {
+                    return $null
+                }
+            }
+        } catch {
+            return $null
+        }
+    }
+
+    $verCapture = Invoke-ProcessCapture -FilePath $CandidatePath -Arguments '-c "import sys; print(f''{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}'')"' -TimeoutMs 5000
+    if ($verCapture.ExitCode -eq 0 -and ($verCapture.Stdout -match '^\d+\.\d+\.\d+')) {
+        $verStr = $verCapture.Stdout.Trim()
+        $parsed = $null
+        try { $parsed = [version]$verStr } catch {}
+        return @{
+            Path = $CandidatePath
+            Version = $verStr
+            ParsedVersion = $parsed
+        }
+    }
+
+    return $null
+}
 
 function Ask-UserPermission {
     param(
@@ -125,42 +206,82 @@ Write-Host "[OK] Project directory resolved: $ScriptDir" -ForegroundColor Green
 Write-Host "`n[*] Checking Python 3.10+ prerequisite..." -ForegroundColor Cyan
 
 $PythonExe = $null
+$pyVerOutput = $null
+$parsedVer = $null
 
-if (-not $SimulateNoPython) {
-    $pyCmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($pyCmd) {
-        $PythonExe = $pyCmd.Source
+if (-not $SimulateNoPython -and -not $SimulateStoreAliasStub) {
+    # Build list of potential Python candidates in priority order
+    $candidates = @()
+
+    # 1. Search for all python executables in system and user PATH
+    $pyCmds = Get-Command python -All -ErrorAction SilentlyContinue
+    foreach ($cmd in $pyCmds) {
+        if ($cmd.Source) { $candidates += $cmd.Source }
     }
 
-    if (-not $PythonExe) {
-        $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
-        if ($pyLauncher) {
-            $detectedPath = & py -3 -c "import sys; print(sys.executable)" 2>$null
-            if ($detectedPath -and (Test-Path $detectedPath)) {
-                $PythonExe = $detectedPath.Trim()
+    # 2. Check the Python Launcher (py.exe)
+    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+    if ($pyLauncher -and $pyLauncher.Source) {
+        $launcherRun = Invoke-ProcessCapture -FilePath $pyLauncher.Source -Arguments '-3 -c "import sys; print(sys.executable)"' -TimeoutMs 4000
+        if ($launcherRun.ExitCode -eq 0 -and [string]::IsNullOrWhiteSpace($launcherRun.Stdout) -eq $false) {
+            $candidates += $launcherRun.Stdout.Trim()
+        }
+    }
+
+    # 3. Check well-known standard installation paths
+    $candidates += @(
+        "C:\Python313\python.exe",
+        "C:\Python312\python.exe",
+        "C:\Python311\python.exe",
+        "C:\Python310\python.exe",
+        "C:\Python39\python.exe",
+        "C:\Python38\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python313\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python310\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python39\python.exe",
+        "$env:LOCALAPPDATA\Programs\Python\Python38\python.exe"
+    )
+
+    # De-duplicate while preserving priority order
+    $seen = @{}
+    $uniqueCandidates = @()
+    foreach ($c in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($c)) {
+            $norm = $c.Trim().ToLower()
+            if (-not $seen.ContainsKey($norm)) {
+                $seen[$norm] = $true
+                $uniqueCandidates += $c.Trim()
             }
         }
     }
 
-    if (-not $PythonExe) {
-        $CommonPaths = @(
-            "C:\Python312\python.exe",
-            "C:\Python311\python.exe",
-            "C:\Python310\python.exe",
-            "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe",
-            "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
-            "$env:LOCALAPPDATA\Programs\Python\Python310\python.exe"
-        )
-        foreach ($cand in $CommonPaths) {
-            if (Test-Path $cand) {
-                $PythonExe = $cand
+    # Test each candidate safely (skipping non-functional Windows Store stub execution aliases)
+    $bestCandidate = $null
+    foreach ($cand in $uniqueCandidates) {
+        $tested = Test-PythonExecutableCandidate -CandidatePath $cand
+        if ($tested) {
+            # Prefer Python >= 3.10 immediately if found
+            if ($tested.ParsedVersion -and ($tested.ParsedVersion -ge [version]"3.10")) {
+                $bestCandidate = $tested
                 break
             }
+            # Otherwise save the first working Python (even if older) for potential upgrade prompt
+            if (-not $bestCandidate) {
+                $bestCandidate = $tested
+            }
         }
+    }
+
+    if ($bestCandidate) {
+        $PythonExe = $bestCandidate.Path
+        $pyVerOutput = $bestCandidate.Version
+        $parsedVer = $bestCandidate.ParsedVersion
     }
 }
 
-# If Python is not installed at all (e.g. brand new / empty computer)
+# If Python is not installed at all (or only broken stubs were found)
 if (-not $PythonExe) {
     Write-Warning "Python was NOT found on this computer."
     Write-Host "Python 3.10+ is required for the Read Aloud utility." -ForegroundColor Yellow
@@ -172,8 +293,28 @@ if (-not $PythonExe) {
             $sysPath = [System.Environment]::GetEnvironmentVariable("Path", [System.EnvironmentVariableTarget]::Machine)
             $usrPath = [System.Environment]::GetEnvironmentVariable("Path", [System.EnvironmentVariableTarget]::User)
             $env:Path = "$sysPath;$usrPath"
+
+            # Re-scan for installed Python
+            $postInstallCandidates = @(
+                "C:\Python310\python.exe",
+                "C:\Python311\python.exe",
+                "C:\Python312\python.exe",
+                "$env:LOCALAPPDATA\Programs\Python\Python310\python.exe",
+                "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
+                "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
+            )
             $pyCmdAfter = Get-Command python -ErrorAction SilentlyContinue
-            if ($pyCmdAfter) { $PythonExe = $pyCmdAfter.Source }
+            if ($pyCmdAfter -and $pyCmdAfter.Source) { $postInstallCandidates = @($pyCmdAfter.Source) + $postInstallCandidates }
+
+            foreach ($postCand in $postInstallCandidates) {
+                $tested = Test-PythonExecutableCandidate -CandidatePath $postCand
+                if ($tested) {
+                    $PythonExe = $tested.Path
+                    $pyVerOutput = $tested.Version
+                    $parsedVer = $tested.ParsedVersion
+                    break
+                }
+            }
         }
     } else {
         Write-Host "Installation cancelled: Python installation was declined by user." -ForegroundColor Yellow
@@ -186,18 +327,9 @@ if (-not $PythonExe) {
     }
 }
 
-# Detect installed Python version
-$pyVerOutput = & "$PythonExe" -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}')" 2>$null
-
 if ($SimulateOldPython) {
     $pyVerOutput = "3.8.10"
-}
-
-$parsedVer = $null
-try {
-    $parsedVer = [version]$pyVerOutput
-} catch {
-    Write-Warning "Could not parse version '$pyVerOutput'."
+    $parsedVer = [version]"3.8.10"
 }
 
 # Handle older installed Python (<3.10)
@@ -212,8 +344,27 @@ if ($parsedVer -and ($parsedVer -lt [version]"3.10")) {
             $sysPath = [System.Environment]::GetEnvironmentVariable("Path", [System.EnvironmentVariableTarget]::Machine)
             $usrPath = [System.Environment]::GetEnvironmentVariable("Path", [System.EnvironmentVariableTarget]::User)
             $env:Path = "$sysPath;$usrPath"
+
+            $postUpgradeCandidates = @(
+                "C:\Python310\python.exe",
+                "C:\Python311\python.exe",
+                "C:\Python312\python.exe",
+                "$env:LOCALAPPDATA\Programs\Python\Python310\python.exe",
+                "$env:LOCALAPPDATA\Programs\Python\Python311\python.exe",
+                "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe"
+            )
             $pyCmdAfter = Get-Command python -ErrorAction SilentlyContinue
-            if ($pyCmdAfter) { $PythonExe = $pyCmdAfter.Source }
+            if ($pyCmdAfter -and $pyCmdAfter.Source) { $postUpgradeCandidates = @($pyCmdAfter.Source) + $postUpgradeCandidates }
+
+            foreach ($cand in $postUpgradeCandidates) {
+                $tested = Test-PythonExecutableCandidate -CandidatePath $cand
+                if ($tested -and $tested.ParsedVersion -and ($tested.ParsedVersion -ge [version]"3.10")) {
+                    $PythonExe = $tested.Path
+                    $pyVerOutput = $tested.Version
+                    $parsedVer = $tested.ParsedVersion
+                    break
+                }
+            }
         }
     } else {
         Write-Host "Upgrade declined by user: Python 3.10+ upgrade was not authorized. Cannot proceed with older Python $pyVerOutput." -ForegroundColor Yellow
@@ -242,7 +393,9 @@ Write-Host "[OK] Background runner found: $PythonWPath" -ForegroundColor Green
 # 3. Check pip Prerequisite
 # -----------------------------------------------------------------------------
 Write-Host "`n[*] Checking pip (Python Package Installer)..." -ForegroundColor Cyan
-$pipCheck = & "$PythonExe" -m pip --version 2>$null
+$pipCheckResult = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "-m pip --version" -TimeoutMs 6000
+$pipCheck = if ($pipCheckResult.ExitCode -eq 0) { $pipCheckResult.Stdout } else { $null }
+
 if (-not $pipCheck) {
     Write-Warning "pip is not installed in Python environment."
     $installPip = Ask-UserPermission -PromptMessage "Would you like to install pip using ensurepip?" -DefaultYes $true
@@ -275,8 +428,8 @@ foreach ($pkg in $RequiredPackages) {
     $pName = $pkg.Name
     $pDesc = $pkg.Description
     $modName = $pkg.Module
-    $isInstalled = & "$PythonExe" -c "import importlib.util; exit(0 if importlib.util.find_spec('$modName') else 1)" 2>$null
-    if ($LASTEXITCODE -eq 0) {
+    $checkRun = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "-c `"import importlib.util; exit(0 if importlib.util.find_spec('$modName') else 1)`"" -TimeoutMs 5000
+    if ($checkRun.ExitCode -eq 0) {
         Write-Host "[OK] Package '$pName' is already installed ($pDesc)." -ForegroundColor Green
         $ExistingPackages += $pName
     } else {
@@ -319,8 +472,8 @@ if ($UpdateDependencies -and ($ExistingPackages.Count -gt 0)) {
 }
 
 # Verify full imports
-$fullVerification = & "$PythonExe" -c "import win32gui, win32clipboard, win32com.client, edge_tts; print('ALL_OK')" 2>$null
-if ($fullVerification -ne "ALL_OK") {
+$fullVerificationRun = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "-c `"import win32gui, win32clipboard, win32com.client, edge_tts; print('ALL_OK')`"" -TimeoutMs 6000
+if ($fullVerificationRun.ExitCode -ne 0 -or $fullVerificationRun.Stdout -ne "ALL_OK") {
     Write-Error "Dependency verification failed. Please verify pywin32 and edge-tts are properly installed."
     exit 1
 }
@@ -330,7 +483,8 @@ Write-Host "[OK] Dependencies verified (all required modules imported cleanly)."
 # 5. Check Windows Audio / SAPI 5 Voices
 # -----------------------------------------------------------------------------
 Write-Host "`n[*] Verifying Windows Speech Synthesis Engine (SAPI5)..." -ForegroundColor Cyan
-$sapiCount = & "$PythonExe" -c "import win32com.client, pythoncom; pythoncom.CoInitialize(); v = win32com.client.Dispatch('SAPI.SpVoice'); print(v.GetVoices().Count)" 2>$null
+$sapiRun = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "-c `"import win32com.client, pythoncom; pythoncom.CoInitialize(); v = win32com.client.Dispatch('SAPI.SpVoice'); print(v.GetVoices().Count)`"" -TimeoutMs 6000
+$sapiCount = if ($sapiRun.ExitCode -eq 0) { $sapiRun.Stdout } else { $null }
 if ($sapiCount -and [int]$sapiCount -gt 0) {
     Write-Host "[OK] Windows SAPI 5 speech engine verified ($sapiCount voices available)." -ForegroundColor Green
 } else {

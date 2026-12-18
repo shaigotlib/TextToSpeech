@@ -10,7 +10,7 @@ from src.translation import (
     keyboard_language,
     plan_translation,
 )
-from src.text_capturer import TextCapturer
+from src.text_capturer import CAPTURE_ISSUE_NOTHING_COPIED, TextCapturer
 from src.text_model import TextDocument
 from src.navigation_debouncer import NavigationDebouncer
 from src.hotkey_manager import (
@@ -40,6 +40,7 @@ HOTKEY_ID_TRANSLATE = 1009
 NOTICE_TRANSLATION_NOT_INSTALLED = "Translation is not installed."
 NOTICE_TRANSLATION_FAILED = "Translation failed."
 NOTICE_NO_HEBREW_VOICE = "No Hebrew voice is installed."
+NOTICE_CANT_READ_SELECTION = "Couldn't read the selection in this window."
 
 
 
@@ -236,6 +237,8 @@ class ReadAloudService:
             self._read_text(text)
         else:
             logging.info(f"No valid speakable text captured (raw: {text!r}).")
+            if self._announce_capture_failure():
+                return
             if self._current_doc and self._current_doc.total_words > 0:
                 logging.info("Re-reading existing captured document from current position.")
                 self._enable_navigation_hotkeys()
@@ -246,6 +249,14 @@ class ReadAloudService:
                     winsound.MessageBeep(winsound.MB_ICONASTERISK)
                 except Exception:
                     pass
+
+    def _announce_capture_failure(self) -> bool:
+        """In terminals / IDEs the copy may fail (e.g. a terminal program that handles the mouse
+        itself, so nothing is selected): say so instead of failing silently."""
+        if getattr(self.capturer, "last_capture_issue", None) == CAPTURE_ISSUE_NOTHING_COPIED:
+            self.engine.say_notice(NOTICE_CANT_READ_SELECTION)
+            return True
+        return False
 
     def _read_text(self, text: str) -> None:
         if self.engine.is_hebrew(text) and not self.engine.has_hebrew_voice():
@@ -276,6 +287,8 @@ class ReadAloudService:
         text = self.capturer.get_selected_text()
         if not text or not self.capturer.has_speakable_content(text):
             logging.info(f"Ctrl+Alt+T: no valid text captured (raw: {text!r}).")
+            if self._announce_capture_failure():
+                return
             if self.feedback_beeps:
                 try:
                     winsound.MessageBeep(winsound.MB_ICONASTERISK)

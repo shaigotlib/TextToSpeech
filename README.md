@@ -26,7 +26,8 @@ A lightweight background Windows utility that reads aloud any selected text acro
   - **Spoken notices instead of silence:** If you use a feature whose optional component isn't installed, the app says so (for example *"Translation is not installed."* or *"No Hebrew voice is installed."*).
   - **PowerShell / Terminal Visual Reversal Correction:** Windows PowerShell and console windows store Hebrew text in visual left-to-right buffer order. The tool detects when text is captured from terminal/console windows and restores the true right-to-left logical reading order while keeping standard GUI apps (Notepad, Chrome, Teams, Outlook, Word) 100% untouched.
 - **Universal Application Support:**
-  - **PowerShell / Windows Terminal / CMD**
+  - **PowerShell / Windows Terminal / CMD**, including terminal programs such as **Claude Code**: in terminals the tool copies with `Ctrl + Insert`, never `Ctrl + C` (which would interrupt the running program)
+  - **VS Code** (editor and integrated terminal), **JetBrains IDEs**, the **Claude desktop app**
   - **Notepad & Notepad++**
   - **Microsoft Outlook** (both Classic and New Outlook emails)
   - **Web Browsers:** Google Chrome, Microsoft Edge
@@ -202,7 +203,8 @@ Advanced options can be set in `%LOCALAPPDATA%\TextToSpeech\settings.json` (crea
 - **Keyboard language:** only Hebrew layouts produce Hebrew; every other layout counts as English. Some special windows (for example elevated/administrator windows) may not report their layout; then English is assumed.
 - **First use after startup:** a read in the first 1-3 seconds after the app starts (while the Hebrew voice is still loading) takes about that long to begin. The first `Ctrl+Alt+T` loads the translation models (about 1 second; TranslateGemma about 3-6 seconds); after 10 idle minutes they are unloaded to free memory and load again on the next use.
 - **Word navigation in Hebrew and translated speech** uses estimated word timings, so a skip can occasionally land one word early or late.
-- **Speed range:** Hebrew speech goes from half speed to double speed; English uses the Windows voice's own speed scale.
+- **Speed range:** Hebrew speech goes from half speed to double speed; English uses the Windows voice's own speed scale. A speed change is heard within about half a second (Hebrew, mixed and translated speech switch at the next word boundary; slowing pure English down takes up to about a second to settle).
+- **Terminals (Windows Terminal, PowerShell/CMD console, VS Code terminal, Claude Code):** select the text with the terminal's own selection. If a terminal program handles the mouse itself (so dragging doesn't highlight text), hold **Shift** while dragging. The tool copies with `Ctrl + Insert` (VS Code: `Ctrl + Insert`, then `Ctrl + Shift + C`), so it never interrupts the program; with Windows Terminal's `copyOnSelect` the existing selection is used. If nothing can be copied, it says *"Couldn't read the selection in this window."* Other terminal emulators are recognized by name (mintty/Git Bash, ConEmu, WezTerm, Alacritty, Tabby, Hyper); an unrecognized terminal would get the normal `Ctrl + C` copy.
 - **Licensing of the Hebrew voice:** non-commercial only (see below).
 
 ---

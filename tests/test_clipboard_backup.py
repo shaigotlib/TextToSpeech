@@ -177,10 +177,10 @@ class TestClipboardBackup(unittest.TestCase):
         cb = FakeClipboard(SCREENSHOT)
         cap = self.capturer(cb)
 
-        def fake_copy(is_terminal=False):
+        def fake_copy(combo=None):
             cb.data = {CF_UNICODETEXT: utf16z("Text the user selected")}
 
-        with mock.patch.object(cap, "simulate_copy", side_effect=fake_copy), mock.patch.object(
+        with mock.patch.object(cap, "send_copy_keys", side_effect=fake_copy), mock.patch.object(cap, "release_hotkey_keys"), mock.patch.object(
             cap, "get_foreground_window_info", return_value=(1, "Notepad", "")
         ):
             text = cap.get_selected_text(timeout_ms=300)
@@ -240,7 +240,7 @@ class TestClipboardBackup(unittest.TestCase):
         caps = [self.capturer(cb), self.capturer(cb)]
         in_capture = threading.Lock()
 
-        def fake_copy(is_terminal=False):
+        def fake_copy(combo=None):
             if not in_capture.acquire(blocking=False):
                 cb.overlaps += 1
                 return
@@ -253,7 +253,7 @@ class TestClipboardBackup(unittest.TestCase):
         results = []
 
         def run(cap):
-            with mock.patch.object(cap, "simulate_copy", side_effect=fake_copy), mock.patch.object(
+            with mock.patch.object(cap, "send_copy_keys", side_effect=fake_copy), mock.patch.object(cap, "release_hotkey_keys"), mock.patch.object(
                 cap, "get_foreground_window_info", return_value=(1, "Notepad", "")
             ):
                 results.append(cap.get_selected_text(timeout_ms=500))

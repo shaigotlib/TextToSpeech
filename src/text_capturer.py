@@ -102,12 +102,102 @@ class Win32ClipboardAPI:
 # session in the middle of its restore and the user's clipboard could be partly lost.
 _CAPTURE_LOCK = threading.Lock()
 
-# Known console and terminal window class names
+# Known console and terminal window class names (their copied text may need the Hebrew
+# visual-order fix in normalize_terminal_text)
 TERMINAL_WINDOW_CLASSES = {
     "cascadia_hosting_window_class",  # Windows Terminal
     "consolewindowclass",             # Legacy cmd / powershell console
     "pseudoconsolewindow",            # ConPTY pseudoconsole
 }
+
+# ---------------------------------------------------------------------- copy strategy per host
+# In a terminal, Ctrl+C is NOT copy: it sends SIGINT / '\x03' to the running program, which makes
+# terminal programs such as Claude Code interrupt the current turn or exit. So the app never
+# sends a bare Ctrl+C to a terminal-like window. Ctrl+Insert copies the selection in Windows
+# Terminal, the classic console, VS Code's editor and Chromium/Electron apps; with no selection a
+# terminal passes it to the program as a harmless escape sequence (never an interrupt).
+COPY_CTRL_C = "ctrl+c"
+COPY_CTRL_INSERT = "ctrl+insert"
+COPY_CTRL_SHIFT_C = "ctrl+shift+c"
+
+HOST_GUI = "gui"
+HOST_TERMINAL = "terminal"
+HOST_VSCODE = "vscode"
+HOST_IDE = "ide"
+HOST_AGENT_APP = "agent-app"
+
+# Extra terminal emulators recognized by window class (lower-case).
+OTHER_TERMINAL_CLASSES = {
+    "mintty",                         # Git Bash / Cygwin / MSYS2
+    "virtualconsoleclass",            # ConEmu / Cmder
+    "org.wezfurlong.wezterm",         # WezTerm
+    "puttyconfigbox", "putty", "kitty",
+}
+# ...and by process name (lower-case, without .exe).
+TERMINAL_PROCESSES = {
+    "windowsterminal", "openconsole", "conhost", "mintty", "conemu", "conemu64", "wezterm-gui",
+    "alacritty", "tabby", "hyper", "putty", "kitty", "rio", "warp",
+}
+VSCODE_PROCESSES = {"code", "code - insiders", "codium", "vscodium", "cursor", "windsurf", "positron"}
+IDE_PROCESSES = {  # JetBrains IDEs: Ctrl+Shift+C is "Copy Path", so only Ctrl+Insert
+    "idea64", "idea", "pycharm64", "pycharm", "webstorm64", "clion64", "goland64", "rider64",
+    "phpstorm64", "rubymine64", "datagrip64", "studio64", "fleet",
+}
+AGENT_APP_PROCESSES = {"claude"}  # Claude desktop (Electron); Ctrl+Insert copies there too
+
+COPY_STRATEGIES = {
+    HOST_GUI: (COPY_CTRL_C,),
+    HOST_TERMINAL: (COPY_CTRL_INSERT,),
+    # One window, editor or integrated terminal: Ctrl+Insert copies in the editor; if nothing
+    # was copied the focus is probably the terminal, whose copy key is Ctrl+Shift+C.
+    HOST_VSCODE: (COPY_CTRL_INSERT, COPY_CTRL_SHIFT_C),
+    HOST_IDE: (COPY_CTRL_INSERT,),
+    HOST_AGENT_APP: (COPY_CTRL_INSERT,),
+}
+
+CAPTURE_ISSUE_NOTHING_COPIED = "nothing-copied-in-terminal"
+
+
+def classify_host(class_name: str, process_name: str) -> str:
+    cls = (class_name or "").lower().strip()
+    proc = (process_name or "").lower().strip()
+    if proc.endswith(".exe"):
+        proc = proc[:-4]
+    if cls in TERMINAL_WINDOW_CLASSES or cls in OTHER_TERMINAL_CLASSES or proc in TERMINAL_PROCESSES:
+        return HOST_TERMINAL
+    if proc in VSCODE_PROCESSES:
+        return HOST_VSCODE
+    if proc in IDE_PROCESSES:
+        return HOST_IDE
+    if proc in AGENT_APP_PROCESSES:
+        return HOST_AGENT_APP
+    return HOST_GUI
+
+
+def windows_terminal_copy_on_select(settings_paths: Optional[List[str]] = None) -> bool:
+    """True if Windows Terminal is configured with "copyOnSelect": true (then a selection is
+    already on the clipboard and the previous clipboard text IS the selection)."""
+    import json as _json
+    import os as _os
+
+    local = _os.environ.get("LOCALAPPDATA", "")
+    paths = settings_paths or [
+        _os.path.join(local, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState", "settings.json"),
+        _os.path.join(local, "Packages", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe", "LocalState", "settings.json"),
+        _os.path.join(local, "Microsoft", "Windows Terminal", "settings.json"),
+    ]
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        text = re.sub(r"(?m)^\s*//.*$", "", text)  # settings.json allows comments
+        try:
+            return bool(_json.loads(text).get("copyOnSelect", False))
+        except ValueError:
+            return bool(re.search(r'"copyOnSelect"\s*:\s*true', text))
+    return False
 
 
 class TextCapturer:
@@ -118,6 +208,8 @@ class TextCapturer:
     def __init__(self, clipboard_api: Any = None):
         self._user32 = ctypes.windll.user32
         self._clipboard = clipboard_api if clipboard_api is not None else Win32ClipboardAPI()
+        self.last_capture_issue: Optional[str] = None
+        self.last_host: str = HOST_GUI
 
     def is_terminal_class(self, class_name: str) -> bool:
         """Check if window class belongs to a Windows Terminal or Console host."""
@@ -136,6 +228,26 @@ class TextCapturer:
             return hwnd, class_name, title
         except Exception:
             return hwnd, "", ""
+
+    def get_foreground_process_name(self, hwnd: int) -> str:
+        """Executable name (e.g. 'WindowsTerminal.exe') of the process owning hwnd, or ''."""
+        try:
+            pid = ctypes.c_ulong()
+            self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.c_ulong(1024)
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return buf.value.replace("/", "\\").rsplit("\\", 1)[-1]
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            pass
+        return ""
 
     def get_clipboard_text(self, retries: int = 5, delay: float = 0.02) -> Optional[str]:
         """Read current unicode text from the Windows clipboard safely."""
@@ -324,46 +436,36 @@ class TextCapturer:
             return False
         return any(c.isalnum() for c in text)
 
-    def simulate_copy(self, is_terminal: bool = False) -> None:
-        """Release physically held hotkeys and trigger application copy sequence via native Win32 input."""
+    def release_hotkey_keys(self) -> None:
+        """Release the physically held hotkey keys (Ctrl, Alt, Shift, R, T) before sending our
+        own keys, so the target app sees a clean copy shortcut."""
         KEYEVENTF_KEYUP = 0x0002
-        VK_R = 0x52
-        VK_MENU = 0x12     # Alt
-        VK_SHIFT = 0x10
-        VK_CONTROL = 0x11
-        VK_C = 0x43
+        for vk in (0x52, 0x54, 0x12, 0x10, 0x11):  # R, T, Alt, Shift, Ctrl
+            self._user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.02)
 
+    def send_copy_keys(self, combo: str) -> None:
+        """Send one copy shortcut. Never called with Ctrl+C for terminal-like hosts."""
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x0001, 0x0002
+        VK_CONTROL, VK_SHIFT, VK_C, VK_INSERT = 0x11, 0x10, 0x43, 0x2D
+        keys = {
+            COPY_CTRL_C: [(VK_CONTROL, 0), (VK_C, 0)],
+            COPY_CTRL_INSERT: [(VK_CONTROL, 0), (VK_INSERT, KEYEVENTF_EXTENDEDKEY)],
+            COPY_CTRL_SHIFT_C: [(VK_CONTROL, 0), (VK_SHIFT, 0), (VK_C, 0)],
+        }[combo]
         try:
-            # Release all physical modifier keys involved in Ctrl+Alt+R
-            for vk in (VK_R, VK_MENU, VK_SHIFT, VK_CONTROL):
-                self._user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+            for vk, flags in keys:
+                self._user32.keybd_event(vk, 0, flags, 0)
             time.sleep(0.02)
-
-            if is_terminal:
-                # In Windows Terminal, Ctrl+Shift+C copies selection without aborting
-                self._user32.keybd_event(VK_CONTROL, 0, 0, 0)
-                self._user32.keybd_event(VK_SHIFT, 0, 0, 0)
-                self._user32.keybd_event(VK_C, 0, 0, 0)
-                time.sleep(0.02)
-                self._user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
-                self._user32.keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0)
-                self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-                time.sleep(0.02)
-                # Fallback standard Ctrl+C
-                self._user32.keybd_event(VK_CONTROL, 0, 0, 0)
-                self._user32.keybd_event(VK_C, 0, 0, 0)
-                time.sleep(0.02)
-                self._user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
-                self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-            else:
-                # Standard Windows copy shortcut across Notepad, Chrome, Word, Outlook, etc.
-                self._user32.keybd_event(VK_CONTROL, 0, 0, 0)
-                self._user32.keybd_event(VK_C, 0, 0, 0)
-                time.sleep(0.02)
-                self._user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
-                self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+            for vk, flags in reversed(keys):
+                self._user32.keybd_event(vk, 0, flags | KEYEVENTF_KEYUP, 0)
         except Exception:
             pass
+
+    def simulate_copy(self, is_terminal: bool = False, combo: Optional[str] = None) -> None:
+        """Release the hotkey keys and send a copy shortcut (Ctrl+Insert for terminals)."""
+        self.release_hotkey_keys()
+        self.send_copy_keys(combo or (COPY_CTRL_INSERT if is_terminal else COPY_CTRL_C))
 
     def get_selected_text(self, timeout_ms: int = 400) -> str:
         """Capture highlighted text across the active application window:
@@ -380,40 +482,50 @@ class TextCapturer:
             return self._capture_selected_text(timeout_ms)
 
     def _capture_selected_text(self, timeout_ms: int) -> str:
+        self.last_capture_issue = None
         backup = self.backup_clipboard()
         hwnd, class_name, _ = self.get_foreground_window_info()
-        is_terminal = self.is_terminal_class(class_name)
+        process_name = self.get_foreground_process_name(hwnd) if hwnd else ""
+        host = classify_host(class_name, process_name)
+        self.last_host = host
+        is_terminal = self.is_terminal_class(class_name)  # Hebrew visual-order fix applies
+        combos = COPY_STRATEGIES[host]
+        logging.debug(f"Capture: window class={class_name!r} process={process_name!r} host={host} keys={combos}")
 
         # Set sentinel marker so we can distinguish freshly copied text from pre-existing
         self.set_clipboard_text(CLIPBOARD_SENTINEL)
         time.sleep(0.02)
 
-        # Trigger application copy
-        self.simulate_copy(is_terminal=is_terminal)
-
-        # Poll for new content arriving in clipboard
-        start = time.time()
-        timeout_sec = timeout_ms / 1000.0
         selected = ""
-
-        while (time.time() - start) < timeout_sec:
-            time.sleep(0.03)
-            copied = self.get_clipboard_text()
-            if copied and copied != CLIPBOARD_SENTINEL:
-                selected = copied
+        self.release_hotkey_keys()
+        per_try = (timeout_ms / 1000.0) / max(1, len(combos))
+        for combo in combos:
+            self.send_copy_keys(combo)
+            start = time.time()
+            while (time.time() - start) < per_try:
+                time.sleep(0.03)
+                copied = self.get_clipboard_text()
+                if copied and copied != CLIPBOARD_SENTINEL:
+                    selected = copied
+                    break
+            if selected:
                 break
 
         # Always restore the original clipboard
         self.restore_clipboard(backup)
 
-        # Fallback for Windows Terminal with "Copy on select":
-        if not selected and is_terminal and backup.get("text"):
-            prev = backup["text"]
+        # Windows Terminal with "copyOnSelect": the selection is already the clipboard text.
+        if (not selected and host == HOST_TERMINAL and class_name.lower() == "cascadia_hosting_window_class"
+                and windows_terminal_copy_on_select()):
+            prev = backup.get("text")
             if prev and prev != CLIPBOARD_SENTINEL and self.has_speakable_content(prev):
                 selected = prev
 
         cleaned = self.clean_text(selected)
         if not self.has_speakable_content(cleaned):
+            if host != HOST_GUI:
+                self.last_capture_issue = CAPTURE_ISSUE_NOTHING_COPIED
+                logging.info(f"Nothing could be copied from this {host} window ({process_name or class_name}).")
             return ""
 
         # Normalize terminal visual Hebrew order if copied from console/terminal

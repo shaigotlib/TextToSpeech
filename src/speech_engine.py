@@ -1,9 +1,11 @@
+import array
 import bisect
 import concurrent.futures
 import ctypes
 import itertools
 import logging
 import os
+import re
 import struct
 import tempfile
 import threading
@@ -40,6 +42,11 @@ PREFETCH_AHEAD = 2
 TAIL_MARGIN_SECONDS = {BREAK_SENTENCE: 0.30, BREAK_CLAUSE: 0.17, 0: 0.07}
 # Start the next prepared clip when the current one has this little left (gapless hand-off).
 HANDOFF_REMAINING_MS = 25
+# Speed changes take effect inside the playing clip: the rest of the chunk is re-synthesized at
+# the new speed and handed off at a word boundary about this far ahead of the play position
+# (enough time to synthesize the remainder locally), snapped to the quietest point nearby.
+SPEED_SWITCH_LEAD_SECONDS = 0.35
+SPEED_SWITCH_SNAP_SECONDS = 0.12
 PLAYER_POLL_SECONDS = 0.015
 CACHE_MAX_ENTRIES = 96
 
@@ -63,6 +70,48 @@ class _Clip:
     length_ms: int
     result: SynthResult
     rate: int
+    end_ms: Optional[int] = None  # set when a speed change cut this clip short
+    word_starts_used: Optional[int] = None  # estimated word starts that lie before end_ms
+
+
+def quietest_point(pcm: bytes, sample_rate: int, t: float, window: float = SPEED_SWITCH_SNAP_SECONDS,
+                   frame: float = 0.015) -> float:
+    """Time (s) of the quietest short frame within +-window of t: a safe place to cut speech
+    between words (estimated word timings can be a little off)."""
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) - (len(pcm) % 2)])
+    n = len(samples)
+    if n == 0 or sample_rate <= 0:
+        return t
+    step = max(1, int(frame * sample_rate))
+    lo = max(0, int((t - window) * sample_rate))
+    hi = min(n - step, int((t + window) * sample_rate))
+    if hi <= lo:
+        return t
+    best_i, best_e = int(t * sample_rate), None
+    for i in range(lo, hi, max(1, step // 3)):
+        e = sum(abs(x) for x in samples[i : i + step])
+        if best_e is None or e < best_e:
+            best_i, best_e = i, e
+    return (best_i + step // 2) / sample_rate
+
+
+def word_spans(text: str) -> List[Tuple[int, int]]:
+    return [(m.start(), m.end()) for m in re.finditer(r"\S+", text)]
+
+
+def estimated_word_times(res: SynthResult, text: str) -> List[float]:
+    """Start time (s) of each whitespace-separated word of `text` within the clip audio."""
+    words = word_spans(text)
+    if res.word_starts and len(res.word_starts) == len(words):
+        return list(res.word_starts)
+    duration = len(res.pcm) / 2 / max(1, res.sample_rate)
+    weights = [max(1, e - b) for b, e in words]
+    total, acc, out = float(sum(weights)) or 1.0, 0, []
+    for w in weights:
+        out.append(duration * acc / total)
+        acc += w
+    return out
 
 
 class _ClipSession:
@@ -393,6 +442,8 @@ class SpeechEngine:
         except ValueError:
             return base
         starts = clip.result.word_starts
+        if clip.word_starts_used is not None:
+            starts = starts[: max(1, clip.word_starts_used)]
         if starts:
             local = max(0, bisect.bisect_right(starts, pos_s) - 1)
             # Estimated word timings and document words may tokenize slightly differently.
@@ -604,6 +655,46 @@ class SpeechEngine:
         with self._lock:
             self._voice.Speak(remaining, SVS_PURGE_BEFORE_SPEAK | SVS_FLAGS_ASYNC)
 
+    def _split_for_speed_change(self, session: _ClipSession, cur: _Clip) -> bool:
+        """The speed changed while `cur` plays: cut it at a word boundary just ahead and turn the
+        rest of its chunk into a new chunk (synthesized at the new speed), so the change is
+        heard within about half a second instead of at the next sentence. Returns True if the
+        chunk list changed."""
+        from src.text_model import TextDocument
+
+        try:
+            pos_s = int(self._mci_query(f"status {cur.alias} position")) / 1000.0
+        except ValueError:
+            return False
+        i = cur.index
+        chunk = session.chunks[i]
+        words = word_spans(chunk.text)
+        times = estimated_word_times(cur.result, chunk.text)
+        target = pos_s + SPEED_SWITCH_LEAD_SECONDS
+        k = next((j for j in range(1, len(words)) if times[j] >= target), None)
+        if k is None:
+            return False  # near the end of this clip: the next chunk already uses the new speed
+        cut_s = max(pos_s + 0.1, quietest_point(cur.result.pcm, cur.result.sample_rate, times[k]))
+        split_char = chunk.char_start + words[k][0]
+        head = SpeechChunk(chunk.lang, chunk.text[: words[k - 1][1]], chunk.char_start,
+                           chunk.char_start + words[k - 1][1], 0)
+        tail = SpeechChunk(chunk.lang, chunk.text[words[k][0] :], split_char, chunk.char_end, chunk.break_after)
+        with session.lock:
+            span_starts = [sp.char_start for sp in TextDocument(session.text).spans]
+            base = session.word_starts[i] - bisect.bisect_left(span_starts, chunk.char_start)
+            head_count = max(1, bisect.bisect_left(span_starts, split_char) - bisect.bisect_left(span_starts, chunk.char_start))
+            tail_lo = bisect.bisect_left(span_starts, split_char)
+            tail_hi = bisect.bisect_left(span_starts, chunk.char_end)
+            session.chunks[i] = head
+            session.chunks.insert(i + 1, tail)
+            session.word_counts[i] = head_count
+            session.word_starts.insert(i + 1, base + tail_lo)
+            session.word_counts.insert(i + 1, max(1, tail_hi - tail_lo))
+        cur.end_ms = int(cut_s * 1000)
+        cur.word_starts_used = sum(1 for t in cur.result.word_starts if t < cut_s) if cur.result.word_starts else None
+        logging.info(f"Speed change: switching at word {k} of the current chunk ({cut_s:.2f}s into the clip).")
+        return True
+
     def _run_session(self, session: _ClipSession) -> None:
         """Prefetch chunks on the synthesis worker, keep the next clip opened in a second MCI
         alias, and hand off between clips without gaps. Plays the processing cue whenever
@@ -626,7 +717,19 @@ class SpeechEngine:
                     n = len(chunks)
                     finished = session.finished
 
-                # 1. Speed changed: drop prefetched audio made with the old speed.
+                # 1. Speed changed: switch inside the playing clip (see _split_for_speed_change),
+                #    and drop prefetched audio made with the old speed.
+                cur = session.current
+                if cur is not None and cur.rate != rate and cur.end_ms is None:
+                    if self._split_for_speed_change(session, cur):
+                        for fut, _ in futures.values():
+                            fut.cancel()
+                        futures.clear()  # chunk indices after the playing one have shifted
+                        if session.prepared is not None:
+                            self._close_clip(session.prepared)
+                            session.prepared = None
+                        next_idx = cur.index + 1
+                        continue
                 for idx in [i for i, (_, r) in futures.items() if r != rate]:
                     futures.pop(idx)[0].cancel()
                 if session.prepared is not None and session.prepared.rate != rate:
@@ -672,14 +775,26 @@ class SpeechEngine:
                         cancel.wait(PLAYER_POLL_SECONDS)
                         continue
                     if mode == "playing":
+                        end_ms = cur.end_ms if cur.end_ms is not None else cur.length_ms
                         if session.prepared is None:
+                            if cur.end_ms is not None:
+                                try:
+                                    pos = int(self._mci_query(f"status {cur.alias} position"))
+                                except ValueError:
+                                    pos = 0
+                                if pos >= cur.end_ms:
+                                    # Re-synthesized remainder not ready yet: stop at the cut
+                                    # rather than repeat words; the cue covers the short wait.
+                                    self._close_clip(cur)
+                                    session.current = None
+                                    continue
                             cancel.wait(PLAYER_POLL_SECONDS)
                             continue
                         try:
                             pos = int(self._mci_query(f"status {cur.alias} position"))
                         except ValueError:
                             pos = 0
-                        if cur.length_ms - pos > HANDOFF_REMAINING_MS:
+                        if end_ms - pos > HANDOFF_REMAINING_MS:
                             cancel.wait(PLAYER_POLL_SECONDS)
                             continue
                         handoff = True

@@ -40,8 +40,9 @@ class FakePlayer:
 class FakeMCI:
     """Simulates the subset of MCI string commands the engine uses."""
 
-    def __init__(self, clip_ms=80):
+    def __init__(self, clip_ms=80, wav_lengths=False):
         self.clip_ms = clip_ms
+        self.wav_lengths = wav_lengths  # take each clip's length from its WAV file
         self.aliases = {}
         self.played = []  # chunk texts in play order
         self.on_play = None
@@ -58,7 +59,11 @@ class FakeMCI:
             verb = parts[0]
             if verb == "open":
                 path = cmd.split('"')[1]
-                self.aliases[parts[-1]] = {"path": path, "state": "stopped", "t": 0.0, "pos": 0.0}
+                length = self.clip_ms
+                if self.wav_lengths:
+                    with wave.open(path, "rb") as w:
+                        length = int(w.getnframes() * 1000 / w.getframerate())
+                self.aliases[parts[-1]] = {"path": path, "state": "stopped", "t": 0.0, "pos": 0.0, "len": length}
                 return 0
             alias = parts[1]
             a = self.aliases.get(alias)
@@ -81,12 +86,12 @@ class FakeMCI:
             elif verb == "status":
                 what = parts[2]
                 if what == "length":
-                    buf.value = str(self.clip_ms)
+                    buf.value = str(a["len"])
                 elif what == "position":
-                    buf.value = str(int(min(self.clip_ms, self._elapsed(a))))
+                    buf.value = str(int(min(a["len"], self._elapsed(a))))
                 elif what == "mode":
-                    if a["state"] == "playing" and self._elapsed(a) >= self.clip_ms:
-                        a["state"], a["pos"] = "stopped", self.clip_ms
+                    if a["state"] == "playing" and self._elapsed(a) >= a["len"]:
+                        a["state"], a["pos"] = "stopped", a["len"]
                     buf.value = a["state"]
             return 0
 

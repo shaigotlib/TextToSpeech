@@ -8,19 +8,27 @@ For the full feature list, shortcuts, privacy details and known limitations, see
 
 ## 1. Requirements
 
-- Windows 10 or 11.
-- Python 3.10 or newer (the installer offers to install it if it is missing).
-- About 10 MB for the app itself, plus the optional components you choose (below).
-- Internet access **during installation only** (for Python packages and the optional models you choose). After that the app works fully offline.
+- Windows 10 or 11 (x64). A brand-new computer with nothing installed is fine: no administrator account, no Git, no Python needed in advance.
+- Python 3.10 or newer. If there is none (or only the Microsoft Store "python" shortcut), the installer offers to install **Python 3.12.10 from python.org for your user only** (no administrator rights). An existing Store or python.org Python is used as is. Python is never removed by the uninstaller.
+- User names with spaces or Hebrew/other non-ASCII letters are supported.
+- About 10 MB for the app itself, plus the optional components you choose (below). The installer checks the free space before each download.
+- Internet access **during installation only** (Python, Python packages and the optional models you choose). After that the app works fully offline.
+- **ARM64:** on Windows 11 the x64 Python runs through Windows' x64 emulation and everything works (a little slower). Windows 10 on ARM cannot run x64 Python: only an existing ARM64 Python can be used, and the optional components may not install there.
 
 ---
 
 ## 2. Install
 
-### Option A: Double-Click (Easiest)
-Double-click **`install.bat`** in the project folder. It bypasses PowerShell execution policies for this one run and walks you through everything.
+### Option A: One PowerShell command (nothing else needed)
+Open **PowerShell** and paste:
+```powershell
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $d = "$env:TEMP\ReadAloudTTS-setup"; Invoke-WebRequest https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip -OutFile "$d.zip" -UseBasicParsing; Expand-Archive "$d.zip" $d -Force; & "$d\TextToSpeech-master\install.bat"
+```
 
-### Option B: PowerShell
+### Option B: Double-Click
+Download and extract the ZIP, then double-click **`install.bat`** in the folder. It bypasses the PowerShell script policy for this one run (so it also works where scripts are "Restricted") and walks you through everything. If Windows shows "Windows protected your PC", choose **More info → Run anyway**.
+
+### Option C: PowerShell
 1. Open **PowerShell** in the project folder, for example:
    ```powershell
    cd "$HOME\TextToSpeech"
@@ -33,9 +41,9 @@ Double-click **`install.bat`** in the project folder. It bypasses PowerShell exe
 
 ### What the installer does, step by step
 
-1. **Python**: finds Python 3.10+; if it is missing or older, it asks before installing Python 3.10 (via `winget`, or the official python.org installer). It never replaces your existing Python.
-2. **pip and `pywin32`**: checks them and asks before installing anything missing.
-3. **Windows voices**: checks that the Windows speech engine (SAPI5) has voices.
+1. **Python**: finds Python 3.10+; if it is missing or older, it asks before installing Python 3.12.10 from python.org (sha256- and signature-checked, per-user, no administrator rights; `winget --scope user` as a fallback). It never replaces your existing Python.
+2. **pip and `pywin32`**: checks them and asks before installing anything missing (pip runs without a download cache, so nothing is left behind).
+3. **Windows voices**: checks that the Windows speech engine (SAPI5) has voices. **Visual C++ runtime**: if a component you chose needs it and it is missing, it offers to install it from Microsoft (signature-checked; Windows asks for administrator approval).
 4. **Optional offline components**: for each one it shows what it does, the download size, the disk size, the extra Python packages and the license, then asks you:
 
    | Component | What it adds | Download | On disk | Default answer |
@@ -44,12 +52,14 @@ Double-click **`install.bat`** in the project folder. It bypasses PowerShell exe
    | `translation` | `Ctrl+Alt+T` translation Hebrew ↔ English (Opus-MT). Without it, `Ctrl+Alt+T` says "Translation is not installed." | 798 MB (converted on your computer to 331 MB) | ~390 MB (models 316 MB + ctranslate2/sentencepiece) | Yes |
    | `translation-gemma` | Higher-quality English → Hebrew translation (TranslateGemma-4B, run by a local llama.cpp helper). Needs `translation`. Uses about **4.6 GB of RAM** while translating (released after 10 idle minutes), and speech starts about **3-6 s** after `Ctrl+Alt+T` instead of about 1 s. | 2.5 GB | ~2.6 GB | **No** |
 
-   Every file is downloaded from a pinned source (a fixed Hugging Face commit, or the llama.cpp GitHub release) and verified against a sha256 checksum before use. Models go to `%LOCALAPPDATA%\TextToSpeech\models\<name>-<version>\`. If a download fails, the app still installs and works without that component.
+   Every file is downloaded from a pinned source (a fixed Hugging Face commit, or the llama.cpp GitHub release) and verified against a sha256 checksum before use. Models go to `%LOCALAPPDATA%\TextToSpeech\models\<name>-<version>\`, and only appear there once complete and verified (nothing is ever half-installed). The free disk space is checked first. If the internet drops or a download fails, the app still installs and works without that component; **run `install.bat` again and the download resumes where it stopped**.
 5. **Deploys the app** to `%LOCALAPPDATA%\ReadAloudTTS` and sets up **auto-start** with one Startup-folder shortcut, `ReadAloudTTS.lnk` (a duplicate `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry left by older versions is removed). If an older version installed the `edge-tts` package for its online voice, it is uninstalled.
 6. **Restarts** any running instance with the new version.
 
-### Adding or changing components later
-Run `install.bat` again. Installed components are shown as "Already installed"; answer **Yes** for any you want to add.
+### Adding components, upgrading, repairing
+Run `install.bat` again (for example from a newer download). Finished steps are skipped, installed components are shown as "Already installed" (declining a component never removes one you already have), and anything missing or broken is reinstalled. `install.bat -Repair` also re-checks every model file against its checksum.
+
+Everything the installer creates or adds is recorded in `%LOCALAPPDATA%\TextToSpeech\install-state.json` (folders, shortcut, models, the pip packages it added, the Visual C++ runtime if it installed it). The uninstaller removes exactly that.
 
 ### Unattended installs
 - `.\install.ps1 -NonInteractive` approves the required steps but **never downloads optional components**.
@@ -88,7 +98,24 @@ The available keys and their defaults are listed in `src/settings.py`.
 
 ## 6. Uninstall
 
-Double-click **`uninstall.bat`** (or run `.\uninstall.ps1`). It stops the app, removes the auto-start shortcut (and any legacy registry Run entry), deletes `%LOCALAPPDATA%\ReadAloudTTS`, and deletes the downloaded models in `%LOCALAPPDATA%\TextToSpeech`. Python and the pip packages are left in place.
+Double-click **`uninstall.bat`** (in `%LOCALAPPDATA%\ReadAloudTTS` or the folder you installed from). Using the install record, it removes:
+- the running app and any TranslateGemma helper process, the app folder `%LOCALAPPDATA%\ReadAloudTTS` (with its log)
+- `%LOCALAPPDATA%\TextToSpeech`: the models of every installed component, `settings.json` and the install record, plus any copy a Microsoft Store Python kept in its private storage
+- the Startup shortcut and the legacy `HKCU\...\Run` entry of older versions
+- the Python packages the installer **added** (packages that were there before are kept)
+- the Microsoft Visual C++ runtime, if the installer installed it (it asks; `-KeepVCRuntime` keeps it)
+- the app's temporary files and the `%TEMP%\ReadAloudTTS-setup` folder of the one-command install
+
+**Python is never removed**, even if the installer installed it; remove it in **Settings → Apps** if nothing else needs it. The folder or ZIP you downloaded is yours to delete.
+
+### Checking that nothing is left
+```powershell
+# before installing:
+powershell -ExecutionPolicy Bypass -File tools\verify_uninstall.ps1 -Before
+# ... install, use, uninstall ...
+powershell -ExecutionPolicy Bypass -File tools\verify_uninstall.ps1 -After
+```
+`-After` lists every leftover with its size and ends with **PASS** (nothing from Read Aloud left) or **FAIL**. Python folders are listed as "kept by design"; other new files are listed separately, since other programs and Windows also create files.
 
 ---
 

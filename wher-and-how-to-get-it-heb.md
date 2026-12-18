@@ -16,11 +16,11 @@
 פתחו את חלון **PowerShell** (לחצו על `Win + X` ובחרו **Terminal** או **PowerShell**) והדביקו את הפקודה הבאה:
 
 ```powershell
-git clone https://github.com/shaigotlib/TextToSpeech.git "$HOME\TextToSpeech"; & "$HOME\TextToSpeech\install.bat"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $d = "$env:TEMP\ReadAloudTTS-setup"; Invoke-WebRequest https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip -OutFile "$d.zip" -UseBasicParsing; Expand-Archive "$d.zip" $d -Force; & "$d\TextToSpeech-master\install.bat"
 ```
 
 תהליך ההתקנה מבצע באופן אוטומטי:
-1. בדיקה האם מותקן Python 3.10+ (ובקשת אישור להתקנתו אם אינו קיים).
+1. בדיקה האם מותקן Python 3.10+. אם לא, בקשת אישור והתקנת Python 3.12 מ-python.org למשתמש הנוכחי בלבד (בלי הרשאות מנהל; לא צריך שום דבר אחר, למשל Git).
 2. בדיקת הספרייה הנדרשת (`pywin32`) ובקשת אישור מהמשתמש לפני הורדתה.
 3. הצעה להתקין **רכיבים אופציונליים שעובדים בלי אינטרנט**, עם הגודל של כל אחד, ובקשת אישור לפני הורדת כל אחד מהם:
    - **קול עברי טבעי** (הורדה של 84MB; ברירת מחדל: כן). בלעדיו העברית מוקראת בקול Asaf של Windows.
@@ -69,7 +69,7 @@ git clone https://github.com/shaigotlib/TextToSpeech.git "$HOME\TextToSpeech"; &
 
 - **הפעלה ידנית**: לחיצה כפולה על `start.bat` (או הרצת `pythonw main.pyw`).
 - **עצירת הריצה הנוכחית**: לחיצה כפולה על `stop.bat` (משאיר את ההפעלה האוטומטית לאחר אתחול).
-- **הסרה מלאה ונקייה**: לחיצה כפולה על `uninstall.bat` (עוצר את התהליך, מוחק את קיצור ההפעלה האוטומטית, מנקה את תיקיית `%LOCALAPPDATA%\ReadAloudTTS` ומוחק את המודלים שהורדו ב-`%LOCALAPPDATA%\TextToSpeech`).
+- **הסרה מלאה ונקייה**: לחיצה כפולה על `uninstall.bat`. מוסר כל מה שתוכנית ההתקנה הוסיפה (התוכנה, כל המודלים שהורדו, קיצור ההפעלה האוטומטית, חבילות ה-Python שנוספו, קבצים זמניים), ולעולם לא מסיר את Python עצמו. `tools\verify_uninstall.ps1 -Before` / `-After` בודק שלא נשאר כלום.
 - **הוספת רכיב בהמשך**: הריצו שוב את `install.bat`.
 
 ---

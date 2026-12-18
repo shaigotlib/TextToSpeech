@@ -8,7 +8,10 @@
     "To add a component later (for example a larger optional translator), add its models",
     "and a component entry here; the installer lists every component automatically.",
     "Component keys: models, packages (pip, installed only when chosen), default (prompt default),",
-    "requires (other components that must be installed or chosen too), notes (extra lines shown in the prompt)."
+    "requires (other components that must be installed or chosen too), notes (extra lines shown in the prompt).",
+    "Uninstall is automatic for every component: all of a component's files must live in its",
+    "<models root>/<name>-<version>/ folder (tools/install_models.py only writes there), its pip packages are",
+    "recorded in install-state.json when they are added, and uninstall.ps1 removes the whole models root."
   ],
   "components": {
     "hebrew-voice": {

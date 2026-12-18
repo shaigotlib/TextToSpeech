@@ -114,7 +114,9 @@ class TestInstaller(unittest.TestCase):
         self.assertIn("LocalCache\\Local\\TextToSpeech", script)
         self.assertIn('Test-Path (Join-Path $ModelsRoot "$_\\installed.json")', script)
         with open(UNINSTALL_SCRIPT, encoding="utf-8") as f:
-            self.assertIn("LocalCache\\Local\\TextToSpeech", f.read())
+            uninstall = f.read()
+        self.assertIn("LocalCache\\Local\\$name", uninstall)
+        self.assertIn('@("TextToSpeech", "ReadAloudTTS")', uninstall)
 
     def test_installer_declines_upgrade_when_user_refuses(self):
         _, out = self.run_installer("-TestOnly", "-SimulateOldPython", "-DeclineAll")

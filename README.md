@@ -58,17 +58,14 @@ A lightweight background Windows utility that reads aloud any selected text acro
 ## 🛠️ Quick Installation (1-Click)
 
 ### ⚡ Super Fast (Single PowerShell Command)
-Copy and paste this into **PowerShell** to clone and install in one step:
+Copy and paste this into **PowerShell** (no Git or anything else needed; works on a brand-new Windows 10/11 and with the default "Restricted" script policy):
 ```powershell
-git clone https://github.com/shaigotlib/TextToSpeech.git "$HOME\TextToSpeech"; & "$HOME\TextToSpeech\install.bat"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $d = "$env:TEMP\ReadAloudTTS-setup"; Invoke-WebRequest https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip -OutFile "$d.zip" -UseBasicParsing; Expand-Archive "$d.zip" $d -Force; & "$d\TextToSpeech-master\install.bat"
 ```
 
-### Option A: Clone & Double-Click
-1. Clone the repository:
-   ```bash
-   git clone https://github.com/shaigotlib/TextToSpeech.git
-   ```
-2. Double-click **`install.bat`** in the downloaded folder. It automatically checks prerequisites, asks permission for any needed installs, and configures everything.
+### Option A: Download ZIP & Double-Click
+1. Download the ZIP (GitHub: **Code → Download ZIP**, or `https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip`), right-click it → **Extract All**. (With Git: `git clone https://github.com/shaigotlib/TextToSpeech.git`.)
+2. Double-click **`install.bat`** in the extracted folder. It checks prerequisites, asks permission for any needed installs, and configures everything. If Windows shows "Windows protected your PC", choose **More info → Run anyway** (the file came from the internet).
 
 ### Option B: PowerShell
 1. In PowerShell, navigate to the folder:
@@ -82,7 +79,7 @@ git clone https://github.com/shaigotlib/TextToSpeech.git "$HOME\TextToSpeech"; &
    *(If prompted about execution policies: `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
 
 The script will:
-- **Empty Computer Support (Zero-Dependency Initial Setup)**: If Python is not installed at all, the installer detects this, clearly explains that Python 3.10+ is required, and asks your permission: `"Would you like to install Python 3.10 now? [Y/n]"`. Upon approval, it installs Python automatically via `winget` or downloads the official installer directly from python.org. If declined, it exits cleanly without making any system changes.
+- **Empty Computer Support (Zero-Dependency Initial Setup)**: If Python is not installed at all (or only the Microsoft Store "python" shortcut that opens the Store is present), the installer asks your permission, then downloads the official **Python 3.12.10** from python.org, checks its sha256 and its Python Software Foundation signature, and installs it **for your user only, without administrator rights** (falling back to `winget --scope user`). If declined, it exits cleanly without making any changes. A Microsoft Store Python or a python.org Python that is already there is used as is.
 - **Older Python Detection & Upgrade Prompt**: If an older Python version (such as Python 3.8 or 3.9) is installed, the installer detects that it is below the minimum required version (3.10) and asks your permission before installing a newer Python alongside it. It will never upgrade or replace your Python environment without explicit user approval.
 - **Dependency Verification & Permission**: Checks for the required Python package (`pywin32`). If it is missing, it asks permission before installing it via pip.
 - **Optional offline components (you choose)**: For each component it shows what it does, its download and disk size and its license, and asks whether to install it. Each component's Python packages are installed only if you choose it.
@@ -94,11 +91,16 @@ The script will:
   | `translation-gemma` | Higher-quality English → Hebrew (TranslateGemma-4B). Needs `translation`. Uses ~4.6 GB RAM while translating; speech starts ~3-6 s after `Ctrl+Alt+T` instead of ~1 s | 2.5 GB | ~2.6 GB | **No** |
 
   Models are stored in `%LOCALAPPDATA%\TextToSpeech\models\`. Run the installer again at any time to add a component. Non-interactive installs (`-NonInteractive`) never download optional components; choose them explicitly with `-Components hebrew-voice,translation` (or `-Components none`).
+- **Microsoft Visual C++ runtime**: the speech and translation libraries need it. If it is missing (possible on a brand-new Windows), the installer offers to install it from Microsoft (signature-checked; Windows asks for administrator approval). If you decline, the app still works with the Windows voices.
+- **Disk space and interrupted downloads**: free space is checked before each component (the needed download + installed size is shown); downloads are verified by sha256 and only renamed into place when complete, so nothing is ever half-installed. If the internet drops, run `install.bat` again: downloads **resume where they stopped**.
+- **Re-running the installer** upgrades/repairs: finished steps are skipped, missing or broken models are reinstalled (`install.bat -Repair` also re-checks every model file), and declining a component never removes one you already have.
 - **Windows Speech Engine Check**: Verifies that Windows Speech Synthesis (SAPI5) voices are available.
 - **Auto-Start**: Adds one Startup-folder shortcut (`shell:startup`) and removes the duplicate `HKCU\...\Run` entry older versions added.
 - **Legacy online voice removed**: if an older version installed the `edge-tts` package (Microsoft's online voices), the installer uninstalls it.
 - **Running Instance Management**: Terminates any previous instances cleanly before starting the updated service.
 - **Optional Updates**: Supports `.\install.ps1 -UpdateDependencies` to check and prompt for updating existing packages.
+
+> **Supported Windows:** Windows 10 and 11, x64. User names with spaces or Hebrew/other non-ASCII letters, and non-administrator accounts are supported. **ARM64:** on Windows 11 the x64 Python runs through Windows' x64 emulation, so everything works (a little slower); Windows 10 on ARM cannot run x64 Python, so only an existing ARM64 Python can be used and the optional components may not install there.
 
 > **Windows Hebrew voice (Asaf):** if the natural Hebrew voice isn't installed, Hebrew is read by Asaf. Most Windows installations with Hebrew support already have it; otherwise add it in **Settings → Time & language → Speech → Add voices → Hebrew**.
 
@@ -113,9 +115,8 @@ The script will:
   - Double-click **`stop.bat`** (or run `.\stop.ps1` in PowerShell).
   - Stops any currently active Read Aloud processes immediately.
   - Leaves auto-start and shortcuts intact so it still runs automatically after reboot.
-- **Uninstall / Clean Removal (Stop & Remove from Startup)**:
-  - Double-click **`uninstall.bat`** (or run `.\uninstall.ps1` in PowerShell).
-  - Terminates all running instances, removes the Startup folder shortcut (`ReadAloudTTS.lnk`) and any legacy `HKCU\...\Run` registry entry, and deletes the downloaded models (`%LOCALAPPDATA%\TextToSpeech`).
+- **Uninstall / Clean Removal**:
+  - Double-click **`uninstall.bat`** in `%LOCALAPPDATA%\ReadAloudTTS` or in the downloaded folder (see [How to Uninstall](#how-to-uninstall)).
 
 ---
 
@@ -224,13 +225,18 @@ If the utility ever stops responding (for example, after your laptop resumes fro
 
 ---
 
+<a id="how-to-uninstall"></a>
 ## 🗑️ How to Uninstall
 
-To remove the utility from auto-startup, stop any running instances, clean the application directory and delete the downloaded models:
-- Double-click **`uninstall.bat`**, or run:
-```powershell
-.\uninstall.ps1
-```
+Double-click **`uninstall.bat`** (in `%LOCALAPPDATA%\ReadAloudTTS`, or in the folder you installed from). The installer records everything it creates in `%LOCALAPPDATA%\TextToSpeech\install-state.json`, and the uninstaller removes exactly that:
+- the app (`%LOCALAPPDATA%\ReadAloudTTS`, including its log) and the running app / TranslateGemma helper
+- all downloaded models of every optional component, `settings.json` and the install record (`%LOCALAPPDATA%\TextToSpeech`), including any copy a Microsoft Store Python kept in its private storage
+- the Startup shortcut (and the legacy `HKCU\...\Run` entry of older versions)
+- the Python packages the installer **added** (packages you already had are kept)
+- the Microsoft Visual C++ runtime, only if the installer installed it (it asks first)
+- temporary files, including the `%TEMP%\ReadAloudTTS-setup` folder of the one-line install
+
+**Python itself is never removed**, even if the installer installed it (remove it in **Settings → Apps** if nothing else needs it). To check that nothing is left, run `tools\verify_uninstall.ps1 -Before` before installing and `tools\verify_uninstall.ps1 -After` after uninstalling (see [INSTALLATION_GUIDE.md](INSTALLATION_GUIDE.md)).
 
 ---
 

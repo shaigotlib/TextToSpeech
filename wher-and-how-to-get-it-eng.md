@@ -16,11 +16,11 @@ A lightweight Windows background utility that reads aloud any selected text acro
 Open **PowerShell** (press `Win + X` then choose **Terminal** or **PowerShell**) and paste this single command:
 
 ```powershell
-git clone https://github.com/shaigotlib/TextToSpeech.git "$HOME\TextToSpeech"; & "$HOME\TextToSpeech\install.bat"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $d = "$env:TEMP\ReadAloudTTS-setup"; Invoke-WebRequest https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip -OutFile "$d.zip" -UseBasicParsing; Expand-Archive "$d.zip" $d -Force; & "$d\TextToSpeech-master\install.bat"
 ```
 
 The script will automatically:
-1. Verify whether Python 3.10+ is installed (and ask your permission to install it if missing).
+1. Verify whether Python 3.10+ is installed. If not, ask your permission and install Python 3.12 from python.org for your user only (no administrator rights needed; nothing else, such as Git, is required).
 2. Verify the required dependency (`pywin32`) and ask your permission before downloading it.
 3. Offer the **optional offline components**, each with its size, and ask before downloading any of them:
    - **Natural Hebrew voice** (84 MB download; default Yes). Without it Hebrew is read by the Windows voice Asaf.
@@ -69,7 +69,7 @@ The script will automatically:
 
 - **Launch manually**: Double-click `start.bat` (or run `pythonw main.pyw`).
 - **Stop running instance**: Double-click `stop.bat` (leaves auto-start intact for next reboot).
-- **Clean uninstall**: Double-click `uninstall.bat` (stops process, removes autostart shortcut, cleans `%LOCALAPPDATA%\ReadAloudTTS` and deletes the downloaded models in `%LOCALAPPDATA%\TextToSpeech`).
+- **Clean uninstall**: Double-click `uninstall.bat`. It removes everything the installer added (the app, all downloaded models, the autostart shortcut, the Python packages it added, temporary files) and never removes Python itself. `tools\verify_uninstall.ps1 -Before` / `-After` checks that nothing is left.
 - **Add a component later**: run `install.bat` again.
 
 ---

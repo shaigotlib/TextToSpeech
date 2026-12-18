@@ -21,7 +21,7 @@ $ShortcutPath = Join-Path $StartupFolder "ReadAloudTTS.lnk"
 
 if (Test-Path $ShortcutPath) {
     Remove-Item -Path $ShortcutPath -Force
-    Write-Host "[✓] Removed Windows Startup shortcut from: $ShortcutPath" -ForegroundColor Green
+    Write-Host "[OK] Removed Windows Startup shortcut from: $ShortcutPath" -ForegroundColor Green
 } else {
     Write-Host "[*] Startup shortcut was not present." -ForegroundColor Gray
 }
@@ -30,7 +30,7 @@ try {
     $RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     if (Get-ItemProperty -Path $RunKeyPath -Name "ReadAloudTTS" -ErrorAction SilentlyContinue) {
         Remove-ItemProperty -Path $RunKeyPath -Name "ReadAloudTTS" -Force -ErrorAction SilentlyContinue
-        Write-Host "[✓] Removed autostart entry from HKCU Run key." -ForegroundColor Green
+        Write-Host "[OK] Removed autostart entry from HKCU Run key." -ForegroundColor Green
     }
 } catch {
     Write-Warning "Could not remove HKCU Run key: $_"
@@ -41,9 +41,20 @@ $StandardAppDir = Join-Path ([System.Environment]::GetFolderPath([System.Environ
 if (Test-Path $StandardAppDir) {
     try {
         Remove-Item -Path $StandardAppDir -Recurse -Force -ErrorAction SilentlyContinue
-        Write-Host "[✓] Removed standard application directory: $StandardAppDir" -ForegroundColor Green
+        Write-Host "[OK] Removed standard application directory: $StandardAppDir" -ForegroundColor Green
     } catch {
-        Write-Warning "Could not remove directory $StandardAppDir: $_"
+        Write-Warning "Could not remove directory ${StandardAppDir}: $_"
+    }
+}
+
+# 4. Remove downloaded offline models (%LOCALAPPDATA%\TextToSpeech: Hebrew voice, translation)
+$ModelsDataDir = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)) "TextToSpeech"
+if (Test-Path $ModelsDataDir) {
+    try {
+        Remove-Item -Path $ModelsDataDir -Recurse -Force -ErrorAction Stop
+        Write-Host "[OK] Removed offline models: $ModelsDataDir" -ForegroundColor Green
+    } catch {
+        Write-Warning "Could not remove models directory ${ModelsDataDir}: $_"
     }
 }
 

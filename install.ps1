@@ -17,6 +17,14 @@
     Test simulation flag to verify detection and installation flow when Python is absent.
 .PARAMETER SkipActualWebInstall
     Used in test validation to simulate user approval without actually invoking external web installers.
+.PARAMETER Components
+    Optional offline components to install without asking, comma separated (for example
+    "hebrew-voice,translation"), or "none". Optional components are never downloaded unless the
+    user chooses them: without this parameter the installer asks about each one (showing its
+    download and disk size), and in -NonInteractive mode it installs none.
+.PARAMETER SandboxRoot
+    Test isolation: deploys the app, the Startup shortcut and the models under this folder, and
+    never touches the registry, the real Startup folder, or a running instance of the app.
 #>
 param(
     [switch]$TestOnly,
@@ -27,7 +35,9 @@ param(
     [switch]$SimulateNoPython,
     [switch]$SimulateStoreAliasStub,
     [switch]$SkipActualWebInstall,
-    [switch]$InstallInPlace
+    [switch]$InstallInPlace,
+    [string]$Components = "",
+    [string]$SandboxRoot = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -417,8 +427,7 @@ if (-not $pipCheck) {
 Write-Host "`n[*] Checking required Python dependencies..." -ForegroundColor Cyan
 
 $RequiredPackages = @(
-    @{ Name = "pywin32"; Module = "win32gui"; Description = "Windows API, Clipboard, System Tray and SAPI5 Speech" },
-    @{ Name = "edge-tts"; Module = "edge_tts"; Description = "Microsoft Natural Neural Voice for Hebrew and English" }
+    @{ Name = "pywin32"; Module = "win32gui"; Description = "Windows API, Clipboard, System Tray and SAPI5 Speech" }
 )
 
 $MissingPackages = @()
@@ -472,9 +481,9 @@ if ($UpdateDependencies -and ($ExistingPackages.Count -gt 0)) {
 }
 
 # Verify full imports
-$fullVerificationRun = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "-c `"import win32gui, win32clipboard, win32com.client, edge_tts; print('ALL_OK')`"" -TimeoutMs 6000
+$fullVerificationRun = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "-c `"import win32gui, win32clipboard, win32com.client; print('ALL_OK')`"" -TimeoutMs 6000
 if ($fullVerificationRun.ExitCode -ne 0 -or $fullVerificationRun.Stdout -ne "ALL_OK") {
-    Write-Error "Dependency verification failed. Please verify pywin32 and edge-tts are properly installed."
+    Write-Error "Dependency verification failed. Please verify pywin32 is properly installed."
     exit 1
 }
 Write-Host "[OK] Dependencies verified (all required modules imported cleanly)." -ForegroundColor Green
@@ -492,18 +501,113 @@ if ($sapiCount -and [int]$sapiCount -gt 0) {
 }
 
 # -----------------------------------------------------------------------------
+# 5b. Optional offline components (models). Downloaded ONLY here, ONLY if the user chooses.
+#     The app itself never downloads anything and makes no network calls.
+# -----------------------------------------------------------------------------
+Write-Host "`n[*] Optional offline components..." -ForegroundColor Cyan
+
+if ($SandboxRoot) {
+    $ModelsRoot = Join-Path $SandboxRoot "TextToSpeech\models"
+} else {
+    $ModelsRoot = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)) "TextToSpeech\models"
+}
+$ModelTool = Join-Path $ScriptDir "tools\install_models.py"
+$componentList = @()
+$listRun = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "`"$ModelTool`" list --json --root `"$ModelsRoot`"" -TimeoutMs 30000
+if ($listRun.ExitCode -eq 0 -and $listRun.Stdout) {
+    # Windows PowerShell 5.1 emits a JSON array as ONE pipeline object: enumerate explicitly.
+    try { foreach ($c in (ConvertFrom-Json -InputObject $listRun.Stdout)) { $componentList += $c } } catch { $componentList = @() }
+}
+if ($componentList.Count -eq 0) {
+    Write-Warning "Could not read the optional component list ($($listRun.Stderr)). Skipping optional components."
+}
+
+$requested = @()
+$explicit = -not [string]::IsNullOrWhiteSpace($Components)
+if ($explicit) {
+    $requested = @($Components.Split(",") | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne "none" })
+}
+
+$selected = @()
+foreach ($comp in $componentList) {
+    Write-Host ""
+    Write-Host "  $($comp.title)" -ForegroundColor White
+    Write-Host "    $($comp.description)" -ForegroundColor Gray
+    Write-Host "    Download: $($comp.download_mb) MB   Disk: $($comp.disk_mb) MB   Python packages: $(if (@($comp.packages).Count) { $comp.packages -join ', ' } else { 'none' })" -ForegroundColor Gray
+    foreach ($note in $comp.notes) { Write-Host "    $note" -ForegroundColor Yellow }
+    Write-Host "    License: $($comp.license_note)" -ForegroundColor Gray
+    $missingReq = @()
+    foreach ($req in $comp.requires) {
+        $reqComp = $componentList | Where-Object { $_.name -eq $req }
+        $reqChosen = ($selected | Where-Object { $_.name -eq $req }) -or ($reqComp -and $reqComp.installed)
+        if (-not $reqChosen) { $missingReq += $req }
+    }
+    if ($comp.installed) {
+        Write-Host "    [OK] Already installed." -ForegroundColor Green
+        if ($explicit -and ($requested -contains $comp.name)) { $selected += $comp }
+        continue
+    }
+    if ($missingReq.Count -gt 0) {
+        Write-Host "    [*] Skipped: requires the '$($missingReq -join "', '")' component, which is not installed or chosen." -ForegroundColor DarkGray
+        continue
+    }
+    if ($explicit) {
+        if ($requested -contains $comp.name) { $selected += $comp }
+        continue
+    }
+    if ($NonInteractive -or $DeclineAll) {
+        Write-Host "    [*] Not installed: optional components are never downloaded without your choice (re-run install.bat, or pass -Components $($comp.name))." -ForegroundColor DarkGray
+        continue
+    }
+    $ok = Ask-UserPermission -PromptMessage "    Install '$($comp.name)' now (downloads $($comp.download_mb) MB once, from pinned and checksummed sources)?" -DefaultYes ([bool]$comp.default)
+    if ($ok) { $selected += $comp }
+}
+foreach ($name in $requested) {
+    if (-not ($componentList | Where-Object { $_.name -eq $name })) {
+        Write-Warning "Unknown optional component '$name' (ignored)."
+    }
+}
+
+foreach ($comp in $selected) {
+    Write-Host "`n[*] Installing optional component '$($comp.name)'..." -ForegroundColor Yellow
+    $pkgOk = $true
+    foreach ($pkgSpec in $comp.packages) {
+        & "$PythonExe" -m pip install --user --disable-pip-version-check $pkgSpec
+        if ($LASTEXITCODE -ne 0) { $pkgOk = $false; Write-Warning "pip could not install '$pkgSpec'." }
+    }
+    if (-not $pkgOk) {
+        Write-Warning "Skipping '$($comp.name)': its Python packages could not be installed. The app will say so when the feature is used."
+        continue
+    }
+    & "$PythonExe" "$ModelTool" install --components $comp.name --root "$ModelsRoot"
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[OK] Optional component '$($comp.name)' installed in $ModelsRoot" -ForegroundColor Green
+    } else {
+        Write-Warning "Optional component '$($comp.name)' could not be installed. The app keeps working without it (Hebrew falls back to the Windows voice Asaf; Ctrl+Alt+T says 'Translation is not installed')."
+    }
+}
+if ($selected.Count -eq 0) {
+    Write-Host "[OK] No optional components selected." -ForegroundColor Green
+}
+
+# -----------------------------------------------------------------------------
 # 6. Deploy to Standard Windows Application Directory & Configure Auto-Start
 # -----------------------------------------------------------------------------
 Write-Host "`n[*] Configuring Standard Windows Installation Path & Auto-Start..." -ForegroundColor Cyan
 
 # Standard Windows user application path (%LOCALAPPDATA%\ReadAloudTTS)
 $StandardAppDir = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)) "ReadAloudTTS"
+if ($SandboxRoot) { $StandardAppDir = Join-Path $SandboxRoot "ReadAloudTTS" }
 
 if (-not $InstallInPlace -and ($ScriptDir.TrimEnd('\') -ne $StandardAppDir.TrimEnd('\'))) {
     Write-Host "[*] Deploying tool to standard Windows location: $StandardAppDir" -ForegroundColor Yellow
     if (-not (Test-Path $StandardAppDir)) {
         New-Item -ItemType Directory -Path $StandardAppDir -Force | Out-Null
     }
+
+    # Replace the deployed source tree so files removed in this version do not linger
+    $deployedSrc = Join-Path $StandardAppDir "src"
+    if (Test-Path $deployedSrc) { Remove-Item -Path $deployedSrc -Recurse -Force -ErrorAction SilentlyContinue }
 
     # Copy files and src folder to standard destination
     $ItemsToDeploy = @("main.pyw", "stop.ps1", "stop.bat", "start.bat", "uninstall.ps1", "uninstall.bat", "LICENSE", "src")
@@ -524,6 +628,10 @@ if (-not $InstallInPlace -and ($ScriptDir.TrimEnd('\') -ne $StandardAppDir.TrimE
 }
 
 $StartupFolder = [System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::Startup)
+if ($SandboxRoot) {
+    $StartupFolder = Join-Path $SandboxRoot "Startup"
+    New-Item -ItemType Directory -Path $StartupFolder -Force | Out-Null
+}
 $ShortcutPath = Join-Path $StartupFolder "ReadAloudTTS.lnk"
 
 $WScriptShell = New-Object -ComObject WScript.Shell
@@ -531,12 +639,15 @@ $Shortcut = $WScriptShell.CreateShortcut($ShortcutPath)
 $Shortcut.TargetPath = $PythonWPath
 $Shortcut.Arguments = "`"$TargetScriptPath`""
 $Shortcut.WorkingDirectory = $TargetWorkingDir
-$Shortcut.Description = 'Read Aloud Selected Text Background Utility (Ctrl+Alt+R, Toggle: Ctrl+Alt+\)'
+$Shortcut.Description = 'Read Aloud Selected Text Background Utility (Ctrl+Alt+R read, Ctrl+Alt+T translate, Toggle: Ctrl+Alt+\)'
 $Shortcut.Save()
 
 Write-Host "[OK] Startup shortcut created: $ShortcutPath" -ForegroundColor Green
 Write-Host "     Target: $PythonWPath `"$TargetScriptPath`"" -ForegroundColor Gray
 
+if ($SandboxRoot) {
+    Write-Host "[OK] Sandbox mode: registry autostart key not modified." -ForegroundColor Green
+} else {
 try {
     $RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
     $RunCmd = "`"$PythonWPath`" `"$TargetScriptPath`""
@@ -545,6 +656,7 @@ try {
 } catch {
     Write-Warning "Could not register in HKCU Run key: $_"
 }
+}
 
 # -----------------------------------------------------------------------------
 # 7. Stop Previous Instance & Launch Background Service
@@ -552,13 +664,15 @@ try {
 Write-Host "`n[*] Managing running instances..." -ForegroundColor Cyan
 
 $stopScript = Join-Path $TargetWorkingDir "stop.ps1"
-if (Test-Path $stopScript) {
+if ($SandboxRoot) {
+    Write-Host "[OK] Sandbox mode: running instances are left alone." -ForegroundColor Green
+} elseif (Test-Path $stopScript) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File $stopScript
 } elseif (Test-Path (Join-Path $ScriptDir "stop.ps1")) {
     & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "stop.ps1")
 }
 
-if (-not $TestOnly) {
+if (-not $TestOnly -and -not $SandboxRoot) {
     Write-Host "[*] Launching Read Aloud utility in background..." -ForegroundColor Yellow
     Start-Process -FilePath $PythonWPath -ArgumentList "`"$TargetScriptPath`"" -WorkingDirectory $TargetWorkingDir
     Start-Sleep -Seconds 1
@@ -569,5 +683,6 @@ if (-not $TestOnly) {
 
 Write-Host "`n=========================================" -ForegroundColor Cyan
 Write-Host "Installation Complete! Press Ctrl+Alt+R on highlighted text." -ForegroundColor Green
+Write-Host "Press Ctrl+Alt+T to translate it into your keyboard language and hear it." -ForegroundColor Green
 Write-Host "Press Ctrl+Alt+\ to toggle shortcut passthrough mode." -ForegroundColor Green
 Write-Host "=========================================" -ForegroundColor Cyan

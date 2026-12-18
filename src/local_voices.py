@@ -201,7 +201,7 @@ class LocalVoices:
                     from src.piper_voice import PiperVoice
 
                     self._piper = PiperVoice(voice_dir, g2p_dir)
-                logging.info("Natural Hebrew voice (Piper shaul + renikud) loaded.")
+                logging.info(f"Natural Hebrew voice (Piper shaul + renikud) loaded from {voice_dir} and {g2p_dir}.")
             except Exception as e:
                 self._piper_failed = True
                 logging.error(f"Piper Hebrew voice failed to load ({e!r}); falling back to Asaf.")

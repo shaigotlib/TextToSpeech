@@ -58,6 +58,17 @@ if (Test-Path $ModelsDataDir) {
     }
 }
 
+# 5. Remove private model copies that a Microsoft Store Python may have kept in its own package
+#    storage (Windows redirects new AppData folders created by packaged apps there).
+$PkgRoot = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)) "Packages"
+Get-ChildItem -Path $PkgRoot -Directory -Filter "PythonSoftwareFoundation.Python.*" -ErrorAction SilentlyContinue | ForEach-Object {
+    $virt = Join-Path $_.FullName "LocalCache\Local\TextToSpeech"
+    if (Test-Path $virt) {
+        Remove-Item -Path $virt -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "[OK] Removed model copies in Python's private storage: $virt" -ForegroundColor Green
+    }
+}
+
 Write-Host "=========================================" -ForegroundColor Yellow
 Write-Host "Uninstallation Complete." -ForegroundColor Green
 Write-Host "=========================================" -ForegroundColor Yellow

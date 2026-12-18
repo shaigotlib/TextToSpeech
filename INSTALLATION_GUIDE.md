@@ -45,7 +45,7 @@ Double-click **`install.bat`** in the project folder. It bypasses PowerShell exe
    | `translation-gemma` | Higher-quality English → Hebrew translation (TranslateGemma-4B, run by a local llama.cpp helper). Needs `translation`. Uses about **4.6 GB of RAM** while translating (released after 10 idle minutes), and speech starts about **3-6 s** after `Ctrl+Alt+T` instead of about 1 s. | 2.5 GB | ~2.6 GB | **No** |
 
    Every file is downloaded from a pinned source (a fixed Hugging Face commit, or the llama.cpp GitHub release) and verified against a sha256 checksum before use. Models go to `%LOCALAPPDATA%\TextToSpeech\models\<name>-<version>\`. If a download fails, the app still installs and works without that component.
-5. **Deploys the app** to `%LOCALAPPDATA%\ReadAloudTTS` and sets up **auto-start** (Startup folder shortcut `ReadAloudTTS.lnk` and the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key).
+5. **Deploys the app** to `%LOCALAPPDATA%\ReadAloudTTS` and sets up **auto-start** with one Startup-folder shortcut, `ReadAloudTTS.lnk` (a duplicate `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry left by older versions is removed). If an older version installed the `edge-tts` package for its online voice, it is uninstalled.
 6. **Restarts** any running instance with the new version.
 
 ### Adding or changing components later
@@ -72,7 +72,7 @@ If Hebrew sounds robotic, the `hebrew-voice` component isn't installed (or faile
 
 - **Start**: double-click `start.bat` (or run `pythonw main.pyw`).
 - **Stop without uninstalling**: double-click `stop.bat` (or run `.\stop.ps1`). Auto-start stays configured.
-- **Auto-start** uses both the Startup folder shortcut and the registry Run key; a single-instance lock prevents duplicates. To see the shortcut: `Win + R` → `shell:startup`.
+- **Auto-start** uses a single Startup-folder shortcut (the duplicate `HKCU\...\Run` entry that older versions added is removed); a single-instance lock prevents duplicates. To see the shortcut: `Win + R` → `shell:startup`.
 
 ---
 
@@ -88,7 +88,7 @@ The available keys and their defaults are listed in `src/settings.py`.
 
 ## 6. Uninstall
 
-Double-click **`uninstall.bat`** (or run `.\uninstall.ps1`). It stops the app, removes the auto-start shortcut and registry key, deletes `%LOCALAPPDATA%\ReadAloudTTS`, and deletes the downloaded models in `%LOCALAPPDATA%\TextToSpeech`. Python and the pip packages are left in place.
+Double-click **`uninstall.bat`** (or run `.\uninstall.ps1`). It stops the app, removes the auto-start shortcut (and any legacy registry Run entry), deletes `%LOCALAPPDATA%\ReadAloudTTS`, and deletes the downloaded models in `%LOCALAPPDATA%\TextToSpeech`. Python and the pip packages are left in place.
 
 ---
 

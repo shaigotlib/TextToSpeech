@@ -187,6 +187,42 @@ class TestClipboardBackup(unittest.TestCase):
         self.assertEqual(text, "Text the user selected")
         self.assertEqual(cb.data, {k: v for k, v in SCREENSHOT.items() if k != CF_BITMAP})
 
+    def test_restore_retries_the_whole_transaction_after_a_lost_clipboard(self):
+        """Regression (seen live): SetClipboardData failing with error 1418 'Thread does not have
+        a clipboard open' must not leave a partial clipboard: the restore starts over."""
+
+        class LosesClipboardOnce(FakeClipboard):
+            failures = 1
+
+            def set_bytes(self, fmt, data):
+                if self.failures and fmt == CF_PNG:
+                    self.failures -= 1
+                    raise OSError(1418, "SetClipboardData", "Thread does not have a clipboard open.")
+                super().set_bytes(fmt, data)
+
+        cb = LosesClipboardOnce(SCREENSHOT)
+        cap = self.capturer(cb)
+        backup = cap.backup_clipboard()
+        cap.set_clipboard_text("selection")
+        with self.assertNoLogs(level="WARNING"):
+            self.assertTrue(cap.restore_clipboard(backup, delay=0))
+        self.assertEqual(cb.data, {k: v for k, v in SCREENSHOT.items() if k != CF_BITMAP})
+
+    def test_restore_reports_a_format_that_keeps_failing(self):
+        class AlwaysFails(FakeClipboard):
+            def set_bytes(self, fmt, data):
+                if fmt == CF_HTML:
+                    raise OSError(1418, "SetClipboardData", "Thread does not have a clipboard open.")
+                super().set_bytes(fmt, data)
+
+        cb = AlwaysFails(RICH)
+        cap = self.capturer(cb)
+        backup = cap.backup_clipboard()
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertFalse(cap.restore_clipboard(backup, retries=3, delay=0))
+        self.assertIn(str(CF_HTML), "\n".join(logs.output))
+        self.assertEqual(cb.data[CF_UNICODETEXT], RICH[CF_UNICODETEXT])  # everything else is back
+
     def test_concurrent_captures_are_serialized(self):
         """Two hotkeys pressed together (e.g. Ctrl+Alt+T then Ctrl+Alt+R) run their captures on
         two threads of the same process. The Windows clipboard is opened per task, so one

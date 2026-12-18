@@ -203,6 +203,7 @@ def cmd_list(args, manifest) -> int:
             "packages": c.get("packages", []), "license_note": c.get("license_note", ""),
             "default": bool(c.get("default", False)), "installed": mm.is_component_installed(cname),
             "requires": c.get("requires", []), "notes": c.get("notes", []),
+            "model_dirs": [f"{m}-{manifest['models'][m]['version']}" for m in c["models"]],
         })
     if args.json:
         print(json.dumps(rows))

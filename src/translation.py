@@ -189,6 +189,7 @@ def opus_mt_factory(models: ModelManager) -> Optional[Translator]:
     model_id = "opus-mt|{}|{}".format(
         models.model_spec("opus-mt-tc-big-he-en").version, models.model_spec("opus-mt-en-he").version
     )
+    logging.info(f"Loading Opus-MT translation models from {he_en} (he->en) and {en_he} (en->he).")
     return OpusMTTranslator({"he->en": he_en, "en->he": en_he}, model_id)
 
 

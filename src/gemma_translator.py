@@ -145,7 +145,7 @@ class LlamaServer:
             self._job.assign(self.proc)
             self._ready = False
             LOOPBACK_PORTS.add(self.port)
-            logging.info(f"TranslateGemma helper started (pid {self.proc.pid}, 127.0.0.1:{self.port}).")
+            logging.info(f"TranslateGemma helper started (pid {self.proc.pid}, 127.0.0.1:{self.port}, model {self.command[2] if len(self.command) > 2 else '?'}).")
 
     def _request(self, method: str, path: str, body: Optional[dict] = None, timeout: float = 10.0):
         conn = http.client.HTTPConnection(LOOPBACK_HOST, self.port, timeout=timeout)

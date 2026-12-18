@@ -66,9 +66,11 @@ class TestInstaller(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(self.sandbox, "ReadAloudTTS", "src", "speech_engine.py")))
         self.assertTrue(os.path.exists(os.path.join(self.sandbox, "Startup", "ReadAloudTTS.lnk")))
         self.assertIn("registry autostart key not modified", out)
+        self.assertNotIn("Registry autostart key configured", out)  # one autostart entry only
         self.assertIn("running instances are left alone", out)
         # No online TTS dependency any more.
-        self.assertNotIn("edge-tts", out)
+        self.assertNotIn("Package 'edge-tts'", out)  # never a dependency any more
+        self.assertNotIn("Installing 'edge-tts'", out)
 
     def test_optional_components_are_listed_with_sizes_but_never_auto_downloaded(self):
         proc, out = self.run_installer("-TestOnly", "-NonInteractive")
@@ -95,6 +97,24 @@ class TestInstaller(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, out)
         self.assertIn("Unknown optional component 'bogus'", out)
         self.assertIn("No optional components selected", out)
+
+    def test_installer_safeguards_are_in_place(self):
+        with open(INSTALL_SCRIPT, encoding="utf-8") as f:
+            script = f.read()
+        # Legacy online voice package is removed on upgrade (never in sandbox/test runs).
+        self.assertIn("-m pip uninstall -y edge-tts", script)
+        self.assertLess(script.index("if ($SandboxRoot)", script.index("find_spec('edge_tts')")),
+                        script.index("-m pip uninstall -y edge-tts"))
+        # Exactly one autostart entry: the legacy HKCU Run value is removed, never written.
+        self.assertIn('Remove-ItemProperty -Path $RunKeyPath -Name "ReadAloudTTS"', script)
+        self.assertNotIn('Set-ItemProperty -Path $RunKeyPath -Name "ReadAloudTTS"', script)
+        # Models folder is created by PowerShell before Python writes (Store-Python redirection),
+        # private copies are cleaned up, and the real location is verified afterwards.
+        self.assertLess(script.index("New-Item -ItemType Directory -Path $ModelsRoot"), script.index("list --json"))
+        self.assertIn("LocalCache\\Local\\TextToSpeech", script)
+        self.assertIn('Test-Path (Join-Path $ModelsRoot "$_\\installed.json")', script)
+        with open(UNINSTALL_SCRIPT, encoding="utf-8") as f:
+            self.assertIn("LocalCache\\Local\\TextToSpeech", f.read())
 
     def test_installer_declines_upgrade_when_user_refuses(self):
         _, out = self.run_installer("-TestOnly", "-SimulateOldPython", "-DeclineAll")

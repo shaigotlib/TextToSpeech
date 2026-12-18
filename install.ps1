@@ -488,6 +488,23 @@ if ($fullVerificationRun.ExitCode -ne 0 -or $fullVerificationRun.Stdout -ne "ALL
 }
 Write-Host "[OK] Dependencies verified (all required modules imported cleanly)." -ForegroundColor Green
 
+# Legacy online voice: older versions of this app installed 'edge-tts' (Microsoft's online neural
+# voices) only for this app. The app is now fully local, so the package is removed on upgrade.
+$edgeCheck = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "-c `"import importlib.util; exit(0 if importlib.util.find_spec('edge_tts') else 1)`"" -TimeoutMs 5000
+if ($edgeCheck.ExitCode -eq 0) {
+    if ($SandboxRoot) {
+        Write-Host "[OK] Sandbox mode: legacy online-voice package 'edge-tts' found; it would be removed." -ForegroundColor Green
+    } else {
+        Write-Host "[*] Removing the legacy online-voice package 'edge-tts' (installed by older versions of this app; no longer used)..." -ForegroundColor Yellow
+        $edgeRemove = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "-m pip uninstall -y edge-tts" -TimeoutMs 60000
+        if ($edgeRemove.ExitCode -eq 0) {
+            Write-Host "[OK] Removed legacy package 'edge-tts'." -ForegroundColor Green
+        } else {
+            Write-Warning "Could not remove 'edge-tts' ($($edgeRemove.Stderr)). It is not used by the app."
+        }
+    }
+}
+
 # -----------------------------------------------------------------------------
 # 5. Check Windows Audio / SAPI 5 Voices
 # -----------------------------------------------------------------------------
@@ -512,6 +529,25 @@ if ($SandboxRoot) {
     $ModelsRoot = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)) "TextToSpeech\models"
 }
 $ModelTool = Join-Path $ScriptDir "tools\install_models.py"
+
+# The models folder is created HERE, by PowerShell, before Python writes into it. If Python comes
+# from the Microsoft Store it is a packaged app, and Windows redirects any NEW top-level folder it
+# creates under %LOCALAPPDATA% into its private package storage
+# (%LOCALAPPDATA%\Packages\PythonSoftwareFoundation.Python.*\LocalCache\Local\...). Files written
+# inside a folder that already exists are written to the real location.
+New-Item -ItemType Directory -Path $ModelsRoot -Force | Out-Null
+if (-not $SandboxRoot) {
+    # Remove private copies left by earlier installs that hit that redirection; otherwise the
+    # Store Python would keep seeing them and skip installing into the real folder.
+    $pkgRoot = Join-Path ([System.Environment]::GetFolderPath([System.Environment+SpecialFolder]::LocalApplicationData)) "Packages"
+    Get-ChildItem -Path $pkgRoot -Directory -Filter "PythonSoftwareFoundation.Python.*" -ErrorAction SilentlyContinue | ForEach-Object {
+        $virt = Join-Path $_.FullName "LocalCache\Local\TextToSpeech"
+        if (Test-Path $virt) {
+            Remove-Item -Path $virt -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host "[OK] Removed models that an earlier install left in Python's private storage: $virt" -ForegroundColor Green
+        }
+    }
+}
 $componentList = @()
 $listRun = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "`"$ModelTool`" list --json --root `"$ModelsRoot`"" -TimeoutMs 30000
 if ($listRun.ExitCode -eq 0 -and $listRun.Stdout) {
@@ -580,8 +616,13 @@ foreach ($comp in $selected) {
         continue
     }
     & "$PythonExe" "$ModelTool" install --components $comp.name --root "$ModelsRoot"
-    if ($LASTEXITCODE -eq 0) {
+    $installExit = $LASTEXITCODE
+    # Verify from PowerShell (never redirected) that the models really are in $ModelsRoot.
+    $notThere = @($comp.model_dirs | Where-Object { -not (Test-Path (Join-Path $ModelsRoot "$_\installed.json")) })
+    if ($installExit -eq 0 -and $notThere.Count -eq 0) {
         Write-Host "[OK] Optional component '$($comp.name)' installed in $ModelsRoot" -ForegroundColor Green
+    } elseif ($installExit -eq 0) {
+        Write-Warning "Optional component '$($comp.name)' was reported installed, but these models are not in $ModelsRoot : $($notThere -join ', '). The app would not find them; please report this."
     } else {
         Write-Warning "Optional component '$($comp.name)' could not be installed. The app keeps working without it (Hebrew falls back to the Windows voice Asaf; Ctrl+Alt+T says 'Translation is not installed')."
     }
@@ -645,17 +686,21 @@ $Shortcut.Save()
 Write-Host "[OK] Startup shortcut created: $ShortcutPath" -ForegroundColor Green
 Write-Host "     Target: $PythonWPath `"$TargetScriptPath`"" -ForegroundColor Gray
 
+# Exactly ONE autostart entry: the Startup-folder shortcut above. Older versions also added an
+# HKCU Run key, so every logon started the app twice (the second copy exited with "Another
+# instance ... is already running"). Remove that legacy duplicate.
 if ($SandboxRoot) {
     Write-Host "[OK] Sandbox mode: registry autostart key not modified." -ForegroundColor Green
 } else {
-try {
-    $RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
-    $RunCmd = "`"$PythonWPath`" `"$TargetScriptPath`""
-    Set-ItemProperty -Path $RunKeyPath -Name "ReadAloudTTS" -Value $RunCmd -Force -ErrorAction SilentlyContinue
-    Write-Host "[OK] Registry autostart key configured in HKCU Run." -ForegroundColor Green
-} catch {
-    Write-Warning "Could not register in HKCU Run key: $_"
-}
+    try {
+        $RunKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (Get-ItemProperty -Path $RunKeyPath -Name "ReadAloudTTS" -ErrorAction SilentlyContinue) {
+            Remove-ItemProperty -Path $RunKeyPath -Name "ReadAloudTTS" -Force -ErrorAction Stop
+            Write-Host "[OK] Removed the duplicate legacy autostart entry (HKCU Run 'ReadAloudTTS'); the Startup shortcut is the only one." -ForegroundColor Green
+        }
+    } catch {
+        Write-Warning "Could not remove the legacy HKCU Run entry: $_"
+    }
 }
 
 # -----------------------------------------------------------------------------

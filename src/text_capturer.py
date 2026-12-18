@@ -239,26 +239,39 @@ class TextCapturer:
         items = backup.get("formats")
         if items is None:  # partial (text-only) backup
             return self.set_clipboard_text(backup.get("text"))
+        # The whole restore (open, empty, set every format, close) is one transaction: if any
+        # format fails (e.g. error 1418 "Thread does not have a clipboard open" because another
+        # program took the clipboard mid-restore) the transaction is retried from the start, so
+        # the user never ends up with a partial clipboard.
         cb = self._clipboard
+        failed: List[str] = []
         for _ in range(retries):
             try:
                 cb.open()
             except Exception:
                 time.sleep(delay)
                 continue
+            failed = []
             try:
                 cb.empty()
                 for fmt, data in items:
                     try:
                         cb.set_bytes(fmt, data)
                     except Exception as e:
-                        logging.warning(f"Clipboard format {fmt} could not be restored: {e!r}")
-                return True
+                        failed.append(f"{fmt} ({e!r})")
+            except Exception as e:
+                failed.append(f"empty ({e!r})")
             finally:
                 try:
                     cb.close()
                 except Exception:
                     pass
+            if not failed:
+                return True
+            logging.debug(f"Clipboard restore incomplete, retrying: {failed}")
+            time.sleep(delay)
+        if failed:
+            logging.warning(f"Clipboard format(s) could not be restored: {', '.join(failed)}")
         return False
 
     def clean_text(self, text: Optional[str]) -> str:

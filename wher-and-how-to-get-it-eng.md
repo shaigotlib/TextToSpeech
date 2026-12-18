@@ -27,7 +27,7 @@ The script will automatically:
    - **Translation for `Ctrl + Alt + T`** (Opus-MT, 798 MB download, 331 MB after local conversion; default Yes).
    - **Higher-quality English → Hebrew translation** (TranslateGemma-4B, 2.5 GB download, ~4.6 GB RAM while in use, speech starts ~3-6 s after the shortcut; **default No**).
 4. Automatically deploy the tool to standard Windows application directory (`%LOCALAPPDATA%\ReadAloudTTS`).
-5. Configure Windows auto-start upon reboot/login (via Startup shortcut and user registry).
+5. Configure Windows auto-start upon reboot/login (one Startup-folder shortcut).
 6. Launch the tool silently in the background (visible in your system tray).
 
 ---

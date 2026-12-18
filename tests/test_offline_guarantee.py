@@ -280,11 +280,20 @@ class TestNoNetworkImports(unittest.TestCase):
         self.assertEqual(offenders, [])
 
     def test_online_tts_is_gone(self):
-        for rel in ("install.ps1", "main.pyw", "src/speech_engine.py", "src/models_manifest.json"):
+        for rel in ("main.pyw", "src/speech_engine.py", "src/models_manifest.json"):
             with open(os.path.join(BASE_DIR, rel), encoding="utf-8") as f:
                 content = f.read().lower()
             for needle in ("edge-tts", "edge_tts", "hilaneural"):
                 self.assertFalse(needle in content, f"{rel} still mentions {needle}")
+        # The installer mentions edge-tts only to REMOVE the legacy package (older versions
+        # installed it for the online voice): never as a dependency, never pip-installed.
+        with open(os.path.join(BASE_DIR, "install.ps1"), encoding="utf-8") as f:
+            lines = [l.lower() for l in f.read().splitlines() if "edge" in l.lower() and "tts" in l.lower()]
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertNotIn("pip install", line)
+            self.assertNotIn('name = "edge-tts"', line)
+        self.assertTrue(any("pip uninstall -y edge-tts" in l for l in lines))
 
     def test_offline_environment_is_enforced_at_startup(self):
         with open(os.path.join(BASE_DIR, "main.pyw"), encoding="utf-8") as f:

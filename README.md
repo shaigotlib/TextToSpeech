@@ -94,7 +94,8 @@ The script will:
 
   Models are stored in `%LOCALAPPDATA%\TextToSpeech\models\`. Run the installer again at any time to add a component. Non-interactive installs (`-NonInteractive`) never download optional components; choose them explicitly with `-Components hebrew-voice,translation` (or `-Components none`).
 - **Windows Speech Engine Check**: Verifies that Windows Speech Synthesis (SAPI5) voices are available.
-- **Dual-Layer Auto-Start**: Configures auto-start via both the Windows Startup folder (`shell:startup`) and User Registry Run key (`HKCU\...\Run`).
+- **Auto-Start**: Adds one Startup-folder shortcut (`shell:startup`) and removes the duplicate `HKCU\...\Run` entry older versions added.
+- **Legacy online voice removed**: if an older version installed the `edge-tts` package (Microsoft's online voices), the installer uninstalls it.
 - **Running Instance Management**: Terminates any previous instances cleanly before starting the updated service.
 - **Optional Updates**: Supports `.\install.ps1 -UpdateDependencies` to check and prompt for updating existing packages.
 
@@ -113,21 +114,17 @@ The script will:
   - Leaves auto-start and shortcuts intact so it still runs automatically after reboot.
 - **Uninstall / Clean Removal (Stop & Remove from Startup)**:
   - Double-click **`uninstall.bat`** (or run `.\uninstall.ps1` in PowerShell).
-  - Terminates all running instances, removes the Startup folder shortcut (`ReadAloudTTS.lnk`) and the `HKCU\...\Run` registry key, and deletes the downloaded models (`%LOCALAPPDATA%\TextToSpeech`).
+  - Terminates all running instances, removes the Startup folder shortcut (`ReadAloudTTS.lnk`) and any legacy `HKCU\...\Run` registry entry, and deletes the downloaded models (`%LOCALAPPDATA%\TextToSpeech`).
 
 ---
 
 ## 🔄 How Automatic Launch on Laptop Restart Works
 
-When you install, the utility configures dual-layer startup protection:
-1. **Startup Folder Shortcut**: `ReadAloudTTS.lnk` in:
-   ```
-   %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ReadAloudTTS.lnk
-   ```
-2. **Registry Autostart Key**:
-   ```
-   HKCU\Software\Microsoft\Windows\CurrentVersion\Run -> ReadAloudTTS
-   ```
+When you install, the utility adds exactly one autostart entry, a **Startup Folder Shortcut** `ReadAloudTTS.lnk` in:
+```
+%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ReadAloudTTS.lnk
+```
+(Older versions also added a `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` entry, which started the app a second time at every logon; the installer removes it.)
 
 Every time you log into Windows or reboot your laptop, Windows automatically starts the utility silently using `pythonw.exe` without popping up any black console windows. A single-instance mutex prevents duplicate background instances from running simultaneously. At startup the Hebrew voice is loaded in the background (1-3 seconds), so the first read is fast.
 
@@ -207,7 +204,6 @@ Advanced options can be set in `%LOCALAPPDATA%\TextToSpeech\settings.json` (crea
 - **Word navigation in Hebrew and translated speech** uses estimated word timings, so a skip can occasionally land one word early or late.
 - **Speed range:** Hebrew speech goes from half speed to double speed; English uses the Windows voice's own speed scale.
 - **Licensing of the Hebrew voice:** non-commercial only (see below).
-- **Upgrading from an older version** that used the online voice may leave the unused `edge-tts` Python package installed; it is harmless and can be removed with `python -m pip uninstall edge-tts`.
 
 ---
 

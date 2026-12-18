@@ -2,6 +2,7 @@ import time
 import re
 import ctypes
 import logging
+import threading
 from typing import Dict, Any, List, Optional, Tuple
 import win32clipboard
 import win32con
@@ -94,6 +95,12 @@ class Win32ClipboardAPI:
         # Raw bytes are copied into a new HGLOBAL by pywin32 for every format.
         win32clipboard.SetClipboardData(fmt, data)
 
+
+# One capture at a time per process. Hotkey callbacks run on their own threads, and the Windows
+# clipboard is opened per task (not per thread): if two captures overlapped (for example
+# Ctrl+Alt+T and Ctrl+Alt+R pressed together), one thread's CloseClipboard would end the other's
+# session in the middle of its restore and the user's clipboard could be partly lost.
+_CAPTURE_LOCK = threading.Lock()
 
 # Known console and terminal window class names
 TERMINAL_WINDOW_CLASSES = {
@@ -354,7 +361,12 @@ class TextCapturer:
         5. Polls clipboard for newly copied content.
         6. Restores original clipboard.
         7. Returns the captured text.
+        Captures are serialized process-wide (see _CAPTURE_LOCK).
         """
+        with _CAPTURE_LOCK:
+            return self._capture_selected_text(timeout_ms)
+
+    def _capture_selected_text(self, timeout_ms: int) -> str:
         backup = self.backup_clipboard()
         hwnd, class_name, _ = self.get_foreground_window_info()
         is_terminal = self.is_terminal_class(class_name)

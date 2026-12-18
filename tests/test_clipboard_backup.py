@@ -1,6 +1,7 @@
 """Clipboard preservation with a mocked clipboard: Ctrl+Alt+R / Ctrl+Alt+T must not wipe an image
 (Win+Shift+S, "Copy image"), HTML, RTF or file list that the user had on the clipboard."""
 
+import time
 import unittest
 from unittest import mock
 
@@ -184,6 +185,50 @@ class TestClipboardBackup(unittest.TestCase):
         ):
             text = cap.get_selected_text(timeout_ms=300)
         self.assertEqual(text, "Text the user selected")
+        self.assertEqual(cb.data, {k: v for k, v in SCREENSHOT.items() if k != CF_BITMAP})
+
+    def test_concurrent_captures_are_serialized(self):
+        """Two hotkeys pressed together (e.g. Ctrl+Alt+T then Ctrl+Alt+R) run their captures on
+        two threads of the same process. The Windows clipboard is opened per task, so one
+        thread's CloseClipboard would end the other's session mid-restore: captures must not
+        overlap, and the user's original clipboard must come back intact."""
+        import threading
+
+        class OverlapClipboard(FakeClipboard):
+            def __init__(self, data):
+                super().__init__(data)
+                self.sessions = 0  # capture sessions in progress (backup ... restore)
+                self.overlaps = 0
+
+        cb = OverlapClipboard(SCREENSHOT)
+        caps = [self.capturer(cb), self.capturer(cb)]
+        in_capture = threading.Lock()
+
+        def fake_copy(is_terminal=False):
+            if not in_capture.acquire(blocking=False):
+                cb.overlaps += 1
+                return
+            try:
+                cb.data = {CF_UNICODETEXT: utf16z("selection")}
+                time.sleep(0.05)
+            finally:
+                in_capture.release()
+
+        results = []
+
+        def run(cap):
+            with mock.patch.object(cap, "simulate_copy", side_effect=fake_copy), mock.patch.object(
+                cap, "get_foreground_window_info", return_value=(1, "Notepad", "")
+            ):
+                results.append(cap.get_selected_text(timeout_ms=500))
+
+        threads = [threading.Thread(target=run, args=(c,)) for c in caps]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        self.assertEqual(cb.overlaps, 0)
+        self.assertEqual(results, ["selection", "selection"])
         self.assertEqual(cb.data, {k: v for k, v in SCREENSHOT.items() if k != CF_BITMAP})
 
     def test_text_helpers_round_trip(self):

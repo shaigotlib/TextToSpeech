@@ -403,7 +403,10 @@ def main(argv=None) -> int:
     p.add_argument("--root", default=default_models_root())
     p.add_argument("--components", default="")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--from-dir", default="", help="reuse matching (sha256-verified) files from this folder")
+    # Also settable as TEXTTOSPEECH_MODELS_FROM (so install.ps1 can reuse files downloaded earlier,
+    # for example by a previous install or a test run). Files are used ONLY if size and sha256 match.
+    p.add_argument("--from-dir", default=os.environ.get("TEXTTOSPEECH_MODELS_FROM", ""),
+                   help="reuse matching (sha256-verified) files from this folder (env: TEXTTOSPEECH_MODELS_FROM)")
     p.add_argument("--repair", action="store_true", help="re-check installed files (sha256) and reinstall broken ones")
     args = p.parse_args(argv)
     manifest = load_manifest()

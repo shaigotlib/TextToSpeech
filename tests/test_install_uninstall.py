@@ -224,6 +224,18 @@ class TestUninstallerNeverRemovesPython(unittest.TestCase):
             with open(os.path.join(BASE_DIR, rel), "rb") as f:
                 self.assertTrue(f.read().isascii(), rel)
 
+    def test_scripts_ship_with_crlf(self):
+        """GitHub ZIP downloads (the one-line install) serve files as the repo's attributes say:
+        cmd.exe misparses LF-only batch files, so .bat/.ps1 must be eol=crlf."""
+        if shutil.which("git") is None or not os.path.isdir(os.path.join(BASE_DIR, ".git")) and \
+                not os.path.isfile(os.path.join(BASE_DIR, ".git")):
+            self.skipTest("not a git checkout")
+        files = ["install.bat", "uninstall.bat", "start.bat", "stop.bat", "install.ps1", "uninstall.ps1",
+                 "stop.ps1", "tools/verify_uninstall.ps1"]
+        out = subprocess.run(["git", "check-attr", "eol", "--", *files], cwd=BASE_DIR, capture_output=True, text=True).stdout
+        for f in files:
+            self.assertIn(f"{f}: eol: crlf", out)
+
     def test_static(self):
         with open(UNINSTALL, encoding="ascii") as f:
             src = f.read()

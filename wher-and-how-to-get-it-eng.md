@@ -56,6 +56,7 @@ The script will automatically:
 | :--- | :--- |
 | **`Ctrl + Alt + R`** | **Read Aloud** selected text / **Stop** ongoing speech |
 | **`Ctrl + Alt + T`** | **Translate** into your current keyboard language and read it (text already in that language is read as-is) |
+| **`Ctrl + Alt + I`** | **Describe the image on the clipboard** (e.g. after `Win + Shift + S`) |
 | **`Ctrl + Alt + Space`** | **Pause / Resume** speech |
 | **`Ctrl + Alt + Up`** | **Speed Up** speech rate (+1) |
 | **`Ctrl + Alt + Down`** | **Slow Down** speech rate (-1) |
@@ -82,11 +83,20 @@ The script will automatically:
 
 ---
 
+## 🖼️ Images and Diagrams (`Ctrl + Alt + R`, `Ctrl + Alt + I`)
+
+- Images inside a selection copied from **Word or Outlook** are read in place. Without the diagram model you hear their labels: "Image with labels: A, B, C." (Windows OCR, optional `image-labels` component), and once per read "Diagram reading is not installed.".
+- **Optional diagram reading (offline, default No in the installer, about 3.5 GB):** a local AI model (Qwen3.5-4B) describes each image in English: "Diagram.", a short summary, then every connection ("Start leads to Read user input. Input valid? leads to Show error, labeled No."). About 8-20 seconds per diagram on the processor, 1-2 seconds with the optional NVIDIA add-on. If a description isn't ready when reading reaches it, you hear "Describing diagram...", a two-tone waiting sound, and "Still working on the diagram." every 10 seconds (up to about 45 seconds, then "Diagram skipped.").
+- Web pages, Teams and PDFs don't copy their images: use **`Win + Shift + S`** and then **`Ctrl + Alt + I`**.
+
+---
+
 ## 🔒 Privacy & Internet Use
 
-- **Nothing you select leaves your computer.** Reading and translating, in Hebrew and English, run locally with local models and the built-in Windows voices. The app makes no network calls and works the same offline.
+- **Nothing you select leaves your computer.** Reading, translating, reading image labels and describing diagrams, in Hebrew and English, run locally with local models and the built-in Windows features. The app makes no network calls and works the same offline.
+- Descriptions of images are kept in memory only; images are never written to disk or sent anywhere.
 - **Only the installer downloads**, and only the components you approve (from pinned sources, verified by sha256 checksums).
-- The optional TranslateGemma component runs a local helper program that the app talks to over the computer's internal loopback address (127.0.0.1) only.
+- The optional TranslateGemma and diagram-reading components run a local helper program that the app talks to over the computer's internal loopback address (127.0.0.1) only.
 
 ---
 

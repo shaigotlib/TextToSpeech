@@ -1,6 +1,6 @@
 # Read Aloud Desktop Utility
 
-A lightweight background Windows utility that reads aloud any selected text across your applications whenever you press **`Ctrl + Alt + R`**, and translates it between Hebrew and English (then reads the translation) with **`Ctrl + Alt + T`**. Everything runs on your computer: the app makes **no network calls**.
+A lightweight background Windows utility that reads aloud any selected text across your applications whenever you press **`Ctrl + Alt + R`**, and translates it between Hebrew and English (then reads the translation) with **`Ctrl + Alt + T`**. Images and diagrams inside the selection are read in place, and **`Ctrl + Alt + I`** reads the image on the clipboard: their labels by default, or a full description (blocks, arrows, flow) with the optional local diagram model. Everything runs on your computer: the app makes **no network calls**.
 
 ---
 
@@ -9,12 +9,13 @@ A lightweight background Windows utility that reads aloud any selected text acro
 - **Global Shortcuts (Consistent `Ctrl + Alt` Family):**
   - **`Ctrl + Alt + R`**: Read selected text aloud / Stop speech.
   - **`Ctrl + Alt + T`**: Translate the selected text into your **current keyboard language** and read the translation (see [Translate and Read](#translate-and-read-ctrl--alt--t)).
+  - **`Ctrl + Alt + I`**: Describe the **image on the clipboard** (for example right after `Win + Shift + S`), see [Images and diagrams](#images-and-diagrams).
   - **`Ctrl + Alt + Space`**: Pause / Resume ongoing speech.
   - **`Ctrl + Alt + Up`**: Increase speech speed (+1).
   - **`Ctrl + Alt + Down`**: Decrease speech speed (-1).
   - **`Ctrl + Alt + Right`**: Skip one word forward (active while reading; accumulates multi-clicks).
   - **`Ctrl + Alt + Left`**: Move back one word and re-read it (active while reading; accumulates multi-clicks).
-  - **`Ctrl + Alt + \`**: **Toggle Shortcut Passthrough Mode** — When toggled, all tool shortcuts (such as `Ctrl+Alt+R`, `Ctrl+Alt+T`, `Ctrl+Alt+Space`, etc.) are released and passed directly to your focused application so they can be handled by it. Pressing `Ctrl + Alt + \` again restores capturing so `Ctrl+Alt+R` reads text aloud again.
+  - **`Ctrl + Alt + \`**: **Toggle Shortcut Passthrough Mode** — When toggled, all tool shortcuts (such as `Ctrl+Alt+R`, `Ctrl+Alt+T`, `Ctrl+Alt+I`, `Ctrl+Alt+Space`, etc.) are released and passed directly to your focused application so they can be handled by it. Pressing `Ctrl + Alt + \` again restores capturing so `Ctrl+Alt+R` reads text aloud again.
   - **Zero App Interference:** Arrow navigation shortcuts (`Ctrl+Alt+Left/Right`) are dynamically hooked **only while reading text** and automatically released back to VS Code and other applications when reading is not active, or via "Release Navigation Keys" in the tray menu.
 - **Laptop Lid / Sleep & Wake Robustness:** Uses the native Windows kernel `RegisterHotKey` subsystem together with automatic `WM_POWERBROADCAST` (sleep/wake/resume) and `WM_WTSSESSION_CHANGE` (screen lock/unlock/logon) listeners. Closing your laptop lid, sleeping, or locking will never break the hotkeys — they are verified and re-registered upon opening and unlocking.
 - **Bilingual Hebrew & English Support with Native Pronunciation (fully local):**
@@ -45,13 +46,15 @@ A lightweight background Windows utility that reads aloud any selected text acro
 
 ---
 
+<a id="privacy--internet-use"></a>
 ## 🔒 Privacy & Internet Use
 
-- **The app never uses the internet.** Reading (Hebrew, English and mixed) and translating all run on your computer, with local models and the built-in Windows voices. No text you select ever leaves the computer, and nothing works differently offline.
+- **The app never uses the internet.** Reading (Hebrew, English and mixed), translating, reading the labels of images (Windows OCR) and describing diagrams (the optional local model) all run on your computer. No text or image you select ever leaves the computer, and nothing works differently offline.
 - **Downloads happen only in the installer, only after you agree.** The installer lists each optional component with its download size, disk size and license, and asks before downloading it. Every file comes from a pinned source (a fixed Hugging Face commit or GitHub release) and is checked against a sha256 checksum before it is used. The running app never downloads anything; if a component is missing it tells you so.
 - **Belt and braces:** model libraries are started in offline mode with explicit local paths, and an automated test blocks all network connections while the speech and translation paths run.
-- **One local helper process (only with the optional TranslateGemma component):** that larger translator runs as a separate local program (llama.cpp's `llama-server`). The app talks to it over the computer's internal **loopback** address `127.0.0.1` on a random port, with a random per-launch key; it is started with llama.cpp's `--offline` flag, is not reachable from other computers, and is stopped when idle or when the app exits.
-- **Nothing is stored:** translations are cached in memory only (about 256 sentences) and are forgotten when the app exits. The log file (`read_aloud.log`) records events and the first characters of each selection, as before.
+- **Local helper processes (only with the optional TranslateGemma or diagram-reading components):** these models run as a separate local program (llama.cpp's `llama-server`). The app talks to it over the computer's internal **loopback** address `127.0.0.1` on a random port, with a random per-launch key; it is started with llama.cpp's `--offline` flag, is not reachable from other computers, and is stopped when idle (diagram reading: 5 minutes after the last image) or when the app exits.
+- **Images are never downloaded:** pictures that a web page or Teams message only links to (`http(s)` addresses) are announced as "Image" and never fetched, and images on network shares are never opened.
+- **Nothing is stored:** translations and image descriptions are cached in memory only (by a hash of the text or image) and are forgotten when the app exits; images are never written to disk by the app. The log file (`read_aloud.log`) records events and the first characters of each selection, as before. The diagram self-test result (which processor to use) is kept in `%LOCALAPPDATA%\TextToSpeech\diagram\`.
 
 ---
 
@@ -90,10 +93,15 @@ The script will:
   | `translation` | `Ctrl+Alt+T` translation, Hebrew ↔ English (Opus-MT) | 798 MB (converted locally to 331 MB) | ~390 MB | Yes |
   | `translation-gemma` | Higher-quality English → Hebrew (TranslateGemma-4B). Needs `translation`. Uses ~4.6 GB RAM while translating; speech starts ~3-6 s after `Ctrl+Alt+T` instead of ~1 s | 2.5 GB | ~2.6 GB | **No** |
 
+  | `image-labels` | Reads the text labels of images and diagrams offline (Windows' built-in OCR; Python bindings only) | ~2 MB | ~5 MB | Yes |
+  | `diagram-reading` | Describes images and diagrams in English with a local AI model (Qwen3.5-4B + llama.cpp): summary, then every arrow. ~4 GB RAM while describing; about 8-20 s per diagram on the processor | 3.4 GB | ~3.5 GB | **No** |
+  | `diagram-reading-cuda` | NVIDIA acceleration for diagram reading (about 1-2 s per diagram). Offered only with an NVIDIA card with 6 GB+ and a driver for CUDA 12.4+; needs `diagram-reading` | 0.8 GB | ~1.4 GB | Yes (asked only after diagram reading) |
+
   Models are stored in `%LOCALAPPDATA%\TextToSpeech\models\`. Run the installer again at any time to add a component. Non-interactive installs (`-NonInteractive`) never download optional components; choose them explicitly with `-Components hebrew-voice,translation` (or `-Components none`).
 - **Microsoft Visual C++ runtime**: the speech and translation libraries need it. If it is missing (possible on a brand-new Windows), the installer offers to install it from Microsoft (signature-checked; Windows asks for administrator approval). If you decline, the app still works with the Windows voices.
 - **Disk space and interrupted downloads**: free space is checked before each component (the needed download + installed size is shown); downloads are verified by sha256 and only renamed into place when complete, so nothing is ever half-installed. If the internet drops, run `install.bat` again: downloads **resume where they stopped**.
 - **Re-running the installer** upgrades/repairs: finished steps are skipped, missing or broken models are reinstalled (`install.bat -Repair` also re-checks every model file), and declining a component never removes one you already have.
+- **Diagram reading (optional, default No)**: shows `[Optional] Diagram reading (offline) - about 3.5 GB download`, what it does, the memory and speed, then asks `Install diagram reading? [y/N]`. If you answer `y` and an NVIDIA graphics card with at least 6 GB and a CUDA 12.4+ driver is found, it also asks `Also install NVIDIA acceleration (+1.4 GB)? [Y/n]`. After installing, a **self-test** describes a bundled test diagram with each installed build and checks every arrow; if the NVIDIA build gets it wrong and the processor gets it right, the processor is used.
 - **Windows Speech Engine Check**: Verifies that Windows Speech Synthesis (SAPI5) voices are available.
 - **Auto-Start**: Adds one Startup-folder shortcut (`shell:startup`) and removes the duplicate `HKCU\...\Run` entry older versions added.
 - **Legacy online voice removed**: if an older version installed the `edge-tts` package (Microsoft's online voices), the installer uninstalls it.
@@ -174,6 +182,19 @@ To verify or view your Startup folder at any time:
 
 > `Ctrl + Alt + T` is also used by Microsoft Word (™ symbol) and JetBrains IDEs ("Surround with"). In those apps, press `Ctrl + Alt + \` (passthrough) first to give them the shortcut.
 
+<a id="images-and-diagrams"></a>
+### 🖼️ Images and diagrams (`Ctrl + Alt + R`, `Ctrl + Alt + I`)
+
+- **Images inside a selection** are read **in place**, where they appear in the text, when you press `Ctrl + Alt + R`. This works for selections copied from **Word and Outlook** (and for pictures embedded directly in a page as `data:` images).
+  - **With diagram reading installed:** you hear *"Diagram."* (or *"Image."* for a photo), a one- or two-sentence summary, then every connection: *"Connections: Start leads to Read user input. Input valid? leads to Show error, labeled No. ..."*, in English. Descriptions start in the background as soon as the selection is captured, one image at a time, so they are often ready when reading reaches them.
+  - **If a description isn't ready when reading reaches the image**, you hear *"Describing diagram..."*, then a clearly audible two-tone pulse about every 1.5 seconds (different from the soft tick you hear while speech is being prepared), and *"Still working on the diagram."* every 10 seconds. The sound stops the instant speech starts, and when you stop or press another shortcut. After about 45 seconds at one image you hear *"Diagram skipped."* and reading continues. The same happens while the model is loading and during the self-test after a graphics driver update.
+  - **Without diagram reading:** the image's text labels are read with Windows' built-in OCR: *"Image with labels: Microphone, Amplifier, ADC."*, or just *"Image."* if it has no text (about 0.01-0.07 s per image). If the component isn't installed you first hear *"Diagram reading is not installed."* once per read. If the model fails (for example out of memory), you hear *"Diagram description failed."* once and the labels instead.
+  - Up to 5 images per selection are described; small icons (under 64x64 pixels) are skipped. Web and Teams images that are only links are announced as *"Image."* (with their alt text, if any) and never downloaded.
+- **`Ctrl + Alt + I` - the image on the clipboard:** press `Win + Shift + S`, select any part of the screen (a PDF page, a web diagram, a Teams image...), then press `Ctrl + Alt + I`. The clipboard is only read, never changed.
+- **Speed:** with an NVIDIA graphics card (CUDA add-on) about 1-2 seconds per diagram (about 7 s for the first one, while the model loads); on the processor about 8-20 seconds (about 3 s more for the first one), and 1.5-2x that on a typical 4-8 core laptop. The model is loaded on the first image and unloaded 5 minutes after the last one (it uses about 4 GB of memory while loaded).
+- **GPU safety:** the app checks that the NVIDIA card is really used (the CUDA device is listed and graphics memory rises when the model loads); otherwise it uses the processor and logs why. It never uses Vulkan or integrated graphics.
+- `Ctrl + Alt + I` is released by passthrough mode (`Ctrl + Alt + \`) like the other shortcuts.
+
 ---
 
 ## ⚙️ System Tray Controls
@@ -193,6 +214,7 @@ Advanced options can be set in `%LOCALAPPDATA%\TextToSpeech\settings.json` (crea
 ```json
 {"translation_idle_unload_minutes": 10, "translation_gemma_enabled": false}
 ```
+Diagram reading can be turned off there: `"image_description": {"engine": "off"}` (labels only; the default is `"local"`, which uses the diagram model when installed). Other keys: `diagram_device` (`"auto"`, or `"cpu"` to never use the NVIDIA card), `diagram_idle_unload_minutes` (5), `diagram_threads` (0 = automatic).
 `translation_gemma_enabled: false` keeps an installed TranslateGemma unused (Opus-MT for both directions). Other keys: `translation_gemma_threads`, `translation_gemma_start_timeout_seconds`, `translation_gemma_sentence_timeout_seconds` (defaults in `src/settings.py`).
 
 <a id="known-limitations"></a>
@@ -207,6 +229,10 @@ Advanced options can be set in `%LOCALAPPDATA%\TextToSpeech\settings.json` (crea
 - **Speed range:** Hebrew speech goes from half speed to double speed; English uses the Windows voice's own speed scale. A speed change is heard within about half a second (Hebrew, mixed and translated speech switch at the next word boundary; slowing pure English down takes up to about a second to settle).
 - **Terminals (Windows Terminal, PowerShell/CMD console, VS Code terminal, Claude Code):** select the text with the terminal's own selection. If a terminal program handles the mouse itself (so dragging doesn't highlight text), hold **Shift** while dragging. The tool copies with `Ctrl + Insert` (VS Code: `Ctrl + Insert`, then `Ctrl + Shift + C`), so it never interrupts the program; with Windows Terminal's `copyOnSelect` the existing selection is used. If nothing can be copied, it says *"Couldn't read the selection in this window."* Other terminal emulators are recognized by name (mintty/Git Bash, ConEmu, WezTerm, Alacritty, Tabby, Hyper); an unrecognized terminal would get the normal `Ctrl + C` copy.
 - **Licensing of the Hebrew voice:** non-commercial only (see below).
+- **Images - what is captured:** images inside a selection are found only in what the source app copies: **Word and Outlook** (and `data:` images) work. **Web pages and Teams** only copy links to their images, which are never downloaded, so you hear just *"Image."*; **PDF viewers** copy no images at all. For those, use **`Win + Shift + S`** and then **`Ctrl + Alt + I`**. Vector drawings that only come as EMF/WMF pictures are announced as *"Image."*
+- **Images - offline labels:** Windows OCR reads printed English labels well (about 9 in 10 on clean diagrams) but not handwriting, very small text, or the structure (arrows, flow) of a diagram; Hebrew labels need a Hebrew OCR language pack, which most systems don't have.
+- **Diagram descriptions - speed:** on the processor a diagram takes about 8-20 seconds (more on slower laptops), so a selection with several diagrams can take minutes; an NVIDIA card brings it to 1-2 seconds.
+- **Diagram descriptions - accuracy:** the model got every arrow, label and branch right on a small set of clean, synthetic test diagrams (and described a photo correctly), but real screenshots (small text, hand-drawn sketches, dense UML, charts full of numbers) are harder and it can misread a label or an arrow direction (long diagonal arrows are its weak spot). Descriptions are **English only** (labels are quoted as written).
 
 ---
 
@@ -221,7 +247,8 @@ If the utility ever stops responding (for example, after your laptop resumes fro
    - If a background process or audio device was locked by Windows during hibernation, simply rebooting your computer will cleanly launch the tool fresh on startup.
 3. **Check Passthrough Mode**:
    - If `Ctrl + Alt + R` is passing keystrokes directly to your application without reading, you may have accidentally toggled Passthrough Mode on. Press **`Ctrl + Alt + \`** to switch capturing back on (or right-click the system tray icon and click **Enable Hotkeys**).
-4. **"Translation is not installed" / robotic Hebrew voice**: the optional component isn't installed. Run `install.bat` again and choose it. `read_aloud.log` in the installation folder says which voice and translator were loaded.
+4. **"Translation is not installed" / robotic Hebrew voice / "Image label reading is not installed"**: the optional component isn't installed. Run `install.bat` again and choose it.
+5. **"Diagram reading is not installed."**: run `install.bat` again and answer `y` to *Install diagram reading?*. **"Diagram description failed."**: the local model could not run (for example not enough free memory); `read_aloud.log` and `%LOCALAPPDATA%\TextToSpeech\diagram\llama_server_*.log` say why. **Slow descriptions with an NVIDIA card**: the log says whether the card was verified or why the processor was used.
 
 ---
 
@@ -230,7 +257,7 @@ If the utility ever stops responding (for example, after your laptop resumes fro
 
 Double-click **`uninstall.bat`** (in `%LOCALAPPDATA%\ReadAloudTTS`, or in the folder you installed from). The installer records everything it creates in `%LOCALAPPDATA%\TextToSpeech\install-state.json`, and the uninstaller removes exactly that:
 - the app (`%LOCALAPPDATA%\ReadAloudTTS`, including its log) and the running app / TranslateGemma helper
-- all downloaded models of every optional component, `settings.json` and the install record (`%LOCALAPPDATA%\TextToSpeech`), including any copy a Microsoft Store Python kept in its private storage
+- all downloaded models of every optional component (including the diagram model and the llama.cpp CPU/NVIDIA builds), the diagram self-test results and logs, `settings.json` and the install record (`%LOCALAPPDATA%\TextToSpeech`), including any copy a Microsoft Store Python kept in its private storage
 - the Startup shortcut (and the legacy `HKCU\...\Run` entry of older versions)
 - the Python packages the installer **added** (packages you already had are kept)
 - the Microsoft Visual C++ runtime, only if the installer installed it (it asks first)
@@ -258,7 +285,10 @@ The optional models are downloaded from their original publishers during install
 | Opus-MT tc-big Hebrew → English (Helsinki-NLP) | CC-BY-4.0 |
 | Opus-MT English → Hebrew (Helsinki-NLP) | Apache-2.0 |
 | TranslateGemma-4B (optional; Google, GGUF conversion by mradermacher) | Gemma Terms of Use |
-| llama.cpp runtime (optional, with TranslateGemma) | MIT |
+| llama.cpp runtime (optional, with TranslateGemma and diagram reading) | MIT |
+| Qwen3.5-4B (optional diagram reading; Alibaba Qwen, GGUF conversion by Unsloth) | Apache-2.0 |
+| NVIDIA CUDA runtime libraries `cudart`, `cuBLAS` (optional NVIDIA acceleration, shipped with the llama.cpp CUDA build) | NVIDIA CUDA Toolkit EULA (redistributable components) |
+| Python bindings for the Windows OCR (`winrt-*`, optional image labels) and Pillow (with diagram reading) | MIT / MIT-CMU (HPND) |
 | Vendored code: renikud-plus G2P (`src/vendor/renikud_onnx.py`) and the Piper inference adapted from piper-onnx (`src/piper_voice.py`) | MIT (see `src/vendor/licenses/`) |
 | `hebrew-num2words` (pip) | Apache-2.0 |
 

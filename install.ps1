@@ -838,7 +838,13 @@ foreach ($comp in $componentList) {
     Write-Host "  $($comp.title)" -ForegroundColor White
     Write-Host "    $($comp.description)" -ForegroundColor Gray
     Write-Host "    Download: $($comp.download_mb) MB   Disk: $($comp.disk_mb) MB   Python packages: $(if (@($comp.packages).Count) { $comp.packages -join ', ' } else { 'none' })" -ForegroundColor Gray
+    if ($comp.ram_mb) { Write-Host "    Memory while in use: about $([math]::Round($comp.ram_mb / 1000)) GB" -ForegroundColor Gray }
+    if ($comp.speed_note) { Write-Host "    Speed: $($comp.speed_note)" -ForegroundColor Gray }
     foreach ($note in $comp.notes) { Write-Host "    $note" -ForegroundColor Yellow }
+    if ($comp.PSObject.Properties['eligible'] -and -not $comp.eligible) {
+        Write-Host "    [*] Not offered: $($comp.eligibility_note)." -ForegroundColor DarkGray
+        continue
+    }
     Write-Host "    License: $($comp.license_note)" -ForegroundColor Gray
     $missingReq = @()
     foreach ($req in $comp.requires) {
@@ -868,7 +874,8 @@ foreach ($comp in $componentList) {
         Write-Host "    [*] Not installed: optional components are never downloaded without your choice (re-run install.bat, or pass -Components $($comp.name))." -ForegroundColor DarkGray
         continue
     }
-    $ok = Ask-UserPermission -PromptMessage "    Install '$($comp.name)' now (downloads $($comp.download_mb) MB once, from pinned and checksummed sources)?" -DefaultYes ([bool]$comp.default)
+    $question = if ($comp.question) { "    $($comp.question)" } else { "    Install '$($comp.name)' now (downloads $($comp.download_mb) MB once, from pinned and checksummed sources)?" }
+    $ok = Ask-UserPermission -PromptMessage $question -DefaultYes ([bool]$comp.default)
     if ($ok) { $selected += $comp }
 }
 foreach ($name in $requested) {

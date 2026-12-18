@@ -264,17 +264,32 @@ def install_model(root: str, name: str, m: dict, from_dir: str = "") -> str:
     return final
 
 
-def cmd_list(args, manifest) -> int:
+def component_eligibility(c: dict, nvidia_query=None) -> tuple:
+    """(eligible, note) for components with a hardware condition ("nvidia-cuda")."""
+    if c.get("condition") != "nvidia-cuda":
+        return True, ""
+    from src.gpu import cuda_eligibility, query_nvidia
+
+    return cuda_eligibility((nvidia_query or query_nvidia)())
+
+
+def cmd_list(args, manifest, nvidia_query=None) -> int:
     mm = ModelManager(root=args.root, manifest=manifest)
     rows = []
     for cname, c in manifest["components"].items():
         down, disk = component_sizes(manifest, cname)
+        if not c.get("models"):
+            down = disk = c.get("pip_download_mb", 0) * 1_000_000
+        eligible, eligibility_note = component_eligibility(c, nvidia_query)
         rows.append({
             "name": cname, "title": c["title"], "description": c.get("description", ""),
             "download_mb": round(down / 1e6), "disk_mb": round(disk / 1e6),
             "packages": c.get("packages", []), "license_note": c.get("license_note", ""),
             "default": bool(c.get("default", False)), "installed": mm.is_component_installed(cname),
             "requires": c.get("requires", []), "notes": c.get("notes", []),
+            "image_engine": c.get("image_engine", ""), "ram_mb": c.get("ram_mb", 0), "speed_note": c.get("speed_note", ""),
+            "question": c.get("question", ""), "eligible": eligible, "eligibility_note": eligibility_note,
+            "data_paths": c.get("data_paths", []),
             "model_dirs": [f"{m}-{manifest['models'][m]['version']}" for m in c["models"]],
         })
     if args.json:
@@ -322,6 +337,12 @@ def cmd_install(args, manifest) -> int:
                 print(f"  [ERROR] {name}: {e}")
                 failed.append(cname)
                 break
+    for cname in parse_components(args.components, manifest):
+        hook = manifest["components"][cname].get("post_install")
+        if cname in failed or not hook:
+            continue
+        if hook == "diagram-selftest":
+            run_diagram_selftest(root)
     if failed:
         # Keep .staging: verified files and partial downloads are reused by the next run.
         print(f"[ERROR] Failed component(s): {', '.join(failed)}. Nothing half-installed was left in place; "
@@ -340,6 +361,20 @@ def verify_model(root: str, name: str, m: dict) -> bool:
         return all(sha256_file(os.path.join(path, rel)) == info["sha256"] for rel, info in meta["files"].items())
     except Exception:
         return False
+
+
+def run_diagram_selftest(root: str) -> None:
+    """Describe the bundled test diagram with each installed build (CPU, and CUDA if installed)
+    and record which one to use (see src/diagram_selftest.py). Never fails the install."""
+    print("[*] Diagram reading self-test (describes a test diagram on this computer; up to a minute on the processor)...", flush=True)
+    try:
+        from src.diagram_selftest import run_selftest
+
+        result = run_selftest(models_root=root, progress=lambda msg: print(f"    {msg}", flush=True))
+        where = "NVIDIA graphics card" if result.get("device") == "cuda" else "processor (CPU)"
+        print(f"[OK] Self-test done: diagrams will be described on the {where}.", flush=True)
+    except Exception as e:
+        print(f"[!] The diagram self-test could not run ({e}). The app runs it again on first use.", flush=True)
 
 
 def cmd_verify(args, manifest) -> int:

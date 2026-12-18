@@ -2,8 +2,9 @@
 """
 Read Aloud Desktop Utility (main.pyw)
 Runs quietly in the background without a console window.
-Listens for Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, Ctrl+Alt+Right, and Ctrl+Alt+Left across any active Windows application.
-Everything (speech and translation) runs locally: the app makes no network calls.
+Listens for Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+I, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, Ctrl+Alt+Right, and Ctrl+Alt+Left across any active Windows application.
+Everything (speech, translation, image labels and diagram descriptions) runs locally: the app
+makes no network calls (the optional local model helpers are reached on 127.0.0.1 only).
 """
 
 import sys
@@ -63,7 +64,8 @@ def main():
     def on_test():
         logging.info("Test speech requested from tray menu.")
         service.engine.speak(
-            "Read aloud is active. Select any text and press Control Alt R. Press Control Alt T to translate.",
+            "Read aloud is active. Select any text and press Control Alt R. Press Control Alt T to translate. "
+            "Press Control Alt I to describe the image on the clipboard.",
             async_mode=True,
         )
 

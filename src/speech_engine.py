@@ -137,6 +137,9 @@ class _ClipSession:
         self.open_ended = open_ended
         self.finished = not open_ended
         self.lock = threading.Lock()  # guards text/chunks appends of open-ended sessions
+        # Set while everything appended so far has been spoken (open-ended reads wait on it to
+        # know that reading has reached the point where more text is needed, e.g. an image).
+        self.drained = threading.Event()
         self.t0 = time.perf_counter()
         self.base_word_index = 0  # document word index of the first word of `text`
 
@@ -166,6 +169,11 @@ class StreamHandle:
     def append(self, text: str) -> bool:
         with self._lock:
             return self._engine._append_to_session(self._session, text)
+
+    @property
+    def is_drained(self) -> bool:
+        """True when everything appended so far has been spoken (nothing left to play)."""
+        return self._session.drained.is_set()
 
     def finish(self) -> None:
         with self._lock:
@@ -648,6 +656,7 @@ class SpeechEngine:
             ]
             starts, counts = self._plan_word_ranges(full, shifted, session.base_word_index)
             session.text = full
+            session.drained.clear()
             session.chunks.extend(shifted)
             session.word_starts.extend(starts)
             session.word_counts.extend(counts)
@@ -876,6 +885,10 @@ class SpeechEngine:
                 if session.current is None:
                     if next_idx >= n and finished:
                         break  # all chunks played
+                    if next_idx >= n:
+                        with session.lock:
+                            if next_idx >= len(chunks):
+                                session.drained.set()
                     # Nothing audible and the next chunk is not ready yet: stall.
                     if session.played_any and stall_started is None:
                         stall_started = time.perf_counter()

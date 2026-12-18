@@ -368,8 +368,11 @@ class TestImageNetworkGuarantee(unittest.TestCase):
         )
         engine._voice = mock.MagicMock(name="SAPI.SpVoice")
         self.addCleanup(engine.cleanup)
+        from src.screen_images import ScreenImageFinder
+
+        finder = getattr(self, "screen_finder", None) or ScreenImageFinder(available=lambda: False)
         service = ReadAloudService(engine=engine, capturer=capturer, hotkey_mgr=mock.MagicMock(),
-                                   feedback_beeps=False, image_describer=describer)
+                                   feedback_beeps=False, image_describer=describer, screen_finder=finder)
         return service, engine, cb
 
     def make_describer(self, engine="local", local=None, ocr=None):

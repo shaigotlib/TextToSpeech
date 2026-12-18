@@ -87,7 +87,8 @@ The script will automatically:
 
 - Images inside a selection copied from **Word or Outlook** are read in place. Without the diagram model you hear their labels: "Image with labels: A, B, C." (Windows OCR, optional `image-labels` component), and once per read "Diagram reading is not installed.".
 - **Optional diagram reading (offline, default No in the installer, about 3.5 GB):** a local AI model (Qwen3.5-4B) describes each image in English: "Diagram.", a short summary, then every connection ("Start leads to Read user input. Input valid? leads to Show error, labeled No."). About 8-20 seconds per diagram on the processor, 1-2 seconds with the optional NVIDIA add-on. If a description isn't ready when reading reaches it, you hear "Describing diagram...", a two-tone waiting sound, and "Still working on the diagram." every 10 seconds (up to about 45 seconds, then "Diagram skipped.").
-- Web pages, Teams and PDFs don't copy their images: use **`Win + Shift + S`** and then **`Ctrl + Alt + I`**.
+- On **web pages (Chrome, Edge), in Teams and in PDF viewers**, pictures in your selection are taken from the screen (nothing is downloaded), so they must be visible when you press `Ctrl + Alt + R`; a picture scrolled out of view is announced as "Image off screen, skipped.".
+- **Nothing selected:** point at a picture and press `Ctrl + Alt + R`, or press `Win + Shift + S`, select an area, and press `Ctrl + Alt + R` within a minute (`Ctrl + Alt + I` also works).
 
 ---
 

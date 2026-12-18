@@ -62,6 +62,10 @@ NOTICE_IMAGE_UNAVAILABLE = "Diagram description failed."
 NOTICE_IMAGES_OFF = "Diagram reading is off. Reading labels only."
 NOTICE_NO_CLIPBOARD_IMAGE = "There is no image on the clipboard."
 NOTICE_IMAGE_LABELS_NOT_INSTALLED = "Image label reading is not installed."
+NOTICE_OFFSCREEN = "Image off screen, skipped."
+NOTICE_SEVERAL_OFFSCREEN = "Some images are off screen and are skipped."
+# A Chrome/Edge page builds its accessibility tree on the first request: wait this long for it.
+SCREEN_LOOKUP_RETRY_SECONDS = 1.5
 
 
 
@@ -93,12 +97,24 @@ class ReadAloudService:
         translator: Optional[TranslationService] = None,
         keyboard_language_fn: Callable[[], str] = keyboard_language,
         image_describer=None,
+        screen_finder=None,
+        clipboard_watcher=None,
     ):
         self.engine = engine or SpeechEngine()
         self.capturer = capturer or TextCapturer()
         self.hotkey_mgr = hotkey_mgr or HotkeyManager()
         self._translator = translator
         self._image_describer = image_describer
+        # On-screen images (UI Automation) and clipboard freshness: only real by default with the
+        # real TextCapturer (unit tests with mocked capturers never touch the real screen).
+        self._screen_finder = screen_finder
+        self._clipboard_watcher = clipboard_watcher
+        if self._clipboard_watcher is None and isinstance(self.capturer, TextCapturer):
+            from src.clipboard_watch import ClipboardImageWatcher
+
+            self._clipboard_watcher = ClipboardImageWatcher()
+        if self._clipboard_watcher is not None and hasattr(self.capturer, "clipboard_watcher"):
+            self.capturer.clipboard_watcher = self._clipboard_watcher
         self._keyboard_language = keyboard_language_fn
         self.feedback_beeps = feedback_beeps
         self._active = False
@@ -269,7 +285,7 @@ class ReadAloudService:
 
         # 2. Capture highlighted text (and any images in it) across active window
         text = self.capturer.get_selected_text()
-        image_parts = self._captured_image_parts()
+        image_parts = self._add_screen_images(text, self._captured_image_parts())
         if image_parts:
             self._read_with_images(image_parts)
         elif text and self.capturer.has_speakable_content(text):
@@ -277,6 +293,8 @@ class ReadAloudService:
         else:
             logging.info(f"No valid speakable text captured (raw: {text!r}).")
             if self._announce_capture_failure():
+                return
+            if self._describe_without_selection():
                 return
             if self._current_doc and self._current_doc.total_words > 0:
                 logging.info("Re-reading existing captured document from current position.")
@@ -388,8 +406,81 @@ class ReadAloudService:
         finally:
             self._cue_style(STYLE_SOFT)
 
+    # ------------------------------------------------------------------ images on screen
+    @property
+    def screen_finder(self):
+        if self._screen_finder is None:
+            from src.screen_images import ScreenImageFinder
+
+            if isinstance(self.capturer, TextCapturer):
+                self._screen_finder = ScreenImageFinder()
+            else:  # mocked capturer: never look at the real screen
+                self._screen_finder = ScreenImageFinder(available=lambda: False)
+        return self._screen_finder
+
+    def _add_screen_images(self, text: str, parts: Optional[List]) -> Optional[List]:
+        """Fill in images of the selection whose bytes the copy didn't carry (web pages, Teams,
+        PDF viewers) by capturing them from the screen. Images are located with UI Automation and
+        captured at once, before anything can scroll."""
+        from src.screen_parts import has_unresolved, is_image_host, merge_screen_images
+
+        hwnd = getattr(self.capturer, "last_hwnd", 0)
+        process = getattr(self.capturer, "last_process", "")
+        if not isinstance(hwnd, int) or not isinstance(process, str):
+            return parts
+        if getattr(self.capturer, "last_host", "gui") != "gui":
+            return parts  # terminals / IDEs: no images to look for
+        unresolved = has_unresolved(parts)
+        if not unresolved and not (parts is None and text and is_image_host(process)):
+            return parts
+        finder = self.screen_finder
+        if not finder.available():
+            return parts
+        t0 = time.monotonic()
+        found = finder.selection_images(hwnd)
+        # The first request to a browser page builds its accessibility tree: give it a moment.
+        while not found.images and not found.text and (unresolved or is_image_host(process)) \
+                and time.monotonic() - t0 < SCREEN_LOOKUP_RETRY_SECONDS:
+            time.sleep(0.25)
+            found = finder.selection_images(hwnd)
+        if not found.images:
+            if unresolved and found.text:
+                logging.info("Images of the selection could not be located on screen.")
+                return merge_screen_images(text, parts, found, finder.capture)  # -> off screen
+            return parts
+        merged = merge_screen_images(text, parts, found, finder.capture)
+        logging.info(f"Screen images: {len(found.images)} found in the selection, merged in {time.monotonic() - t0:.2f}s.")
+        return merged if merged is not None else parts
+
+    def _describe_without_selection(self) -> bool:
+        """Ctrl+Alt+R with nothing selected: the image under the mouse pointer, else an image that
+        arrived on the clipboard in the last minute (Win+Shift+S). True if one is being read."""
+        from src.image_utils import make_image
+
+        finder = self.screen_finder
+        if finder.available():
+            target = finder.image_under_cursor()
+            if target is not None:
+                data = finder.capture(target)
+                if data:
+                    img = make_image(data, "screen", target.name)
+                    if not img.too_small:
+                        logging.info(f"Ctrl+Alt+R without a selection: describing the image under the pointer ({img.width}x{img.height}).")
+                        self._describe_single_image(img)
+                        return True
+        watcher = self._clipboard_watcher
+        if watcher is not None and watcher.has_fresh_image():
+            img = self.capturer.get_clipboard_image()
+            if img is not None and hasattr(img, "data"):
+                logging.info(f"Ctrl+Alt+R without a selection: describing the clipboard image from {watcher.fresh_image_age():.0f}s ago.")
+                self._describe_single_image(img)
+                return True
+        return False
+
     @staticmethod
     def _announce_without_bytes(part: ImagePart) -> str:
+        if part.reason == "offscreen":
+            return NOTICE_OFFSCREEN
         return f"Image: {part.alt}." if part.alt else "Image."
 
     @staticmethod
@@ -431,11 +522,17 @@ class ReadAloudService:
         self._current_doc = None
         self._enable_navigation_hotkeys()
         notices: dict = {}
+        offscreen = sum(1 for p in parts if isinstance(p, ImagePart) and p.image is None and p.reason == "offscreen")
         try:
             for i, p in enumerate(parts):
                 if stream.cancelled:
                     break
-                if isinstance(p, TextPart):
+                if isinstance(p, ImagePart) and p.image is None and p.reason == "offscreen" and offscreen > 2:
+                    if notices.get("offscreen"):
+                        continue  # several: said once per read
+                    notices["offscreen"] = True
+                    piece = NOTICE_SEVERAL_OFFSCREEN
+                elif isinstance(p, TextPart):
                     piece = p.text
                 elif i in jobs:
                     res = self._wait_for_description(jobs[i], stream)
@@ -466,8 +563,15 @@ class ReadAloudService:
         if img is None or not hasattr(img, "data"):
             self.engine.say_notice(NOTICE_NO_CLIPBOARD_IMAGE)
             return
+        self._describe_single_image(img)
+
+    def _describe_single_image(self, img) -> None:
+        """Read one image (Ctrl+Alt+I, or Ctrl+Alt+R without a selection) with the same waiting
+        experience, cache and fallbacks as images inside a selection."""
         from src.image_description import STATUS_OFF, STATUS_READY
 
+        if self.engine.is_speaking():
+            self.stop_speech()
         describer = self.image_describer
         status = describer.status()
         stream = self.engine.start_stream()
@@ -681,6 +785,11 @@ class ReadAloudService:
         )
 
         self.hotkey_mgr.start()
+        if self._clipboard_watcher is not None:
+            try:
+                self._clipboard_watcher.start()
+            except Exception as e:
+                logging.error(f"Clipboard watcher could not start: {e!r}")
         # Load the local Hebrew voice in the background so the first read starts quickly.
         warm_up = getattr(self.engine, "warm_up_async", None)
         if callable(warm_up):
@@ -715,6 +824,8 @@ class ReadAloudService:
                 self._image_describer.close()
             except Exception as e:
                 logging.error(f"Image describer shutdown failed: {e!r}")
+        if self._clipboard_watcher is not None:
+            self._clipboard_watcher.stop()
         logging.info("ReadAloudService stopped.")
 
     def is_active(self) -> bool:

@@ -223,6 +223,11 @@ class TextCapturer:
         # None when that selection contained no image. Kept in memory only.
         self.capture_images = capture_images
         self.last_image_parts: Optional[list] = None
+        # Window and process of the most recent capture (used to find images on screen).
+        self.last_hwnd: int = 0
+        self.last_process: str = ""
+        # Optional src.clipboard_watch.ClipboardImageWatcher: told to ignore our own round-trip.
+        self.clipboard_watcher = None
 
     def is_terminal_class(self, class_name: str) -> bool:
         """Check if window class belongs to a Windows Terminal or Console host."""
@@ -594,7 +599,14 @@ class TextCapturer:
         Captures are serialized process-wide (see _CAPTURE_LOCK).
         """
         with _CAPTURE_LOCK:
-            return self._capture_selected_text(timeout_ms)
+            watcher = self.clipboard_watcher
+            if watcher is not None:
+                watcher.pause()
+            try:
+                return self._capture_selected_text(timeout_ms)
+            finally:
+                if watcher is not None:
+                    watcher.resume()
 
     def _capture_selected_text(self, timeout_ms: int) -> str:
         self.last_capture_issue = None
@@ -604,6 +616,8 @@ class TextCapturer:
         process_name = self.get_foreground_process_name(hwnd) if hwnd else ""
         host = classify_host(class_name, process_name)
         self.last_host = host
+        self.last_hwnd = hwnd or 0
+        self.last_process = process_name or ""
         is_terminal = self.is_terminal_class(class_name)  # Hebrew visual-order fix applies
         combos = COPY_STRATEGIES[host]
         logging.debug(f"Capture: window class={class_name!r} process={process_name!r} host={host} keys={combos}")

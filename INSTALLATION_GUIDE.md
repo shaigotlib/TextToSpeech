@@ -143,7 +143,7 @@ powershell -ExecutionPolicy Bypass -File tools\verify_uninstall.ps1 -After
 - **"Diagram reading is not installed."**: run `install.bat` again and answer `y` to *Install diagram reading?*. The labels are read meanwhile.
 - **"Diagram reading is off. Reading labels only."**: `settings.json` has `"image_description": {"engine": "off"}`; remove it (or set `"local"`) to use the diagram model.
 - **"Diagram description failed."** or slow descriptions with an NVIDIA card: see `read_aloud.log` and `%LOCALAPPDATA%\TextToSpeech\diagram\llama_server_*.log` (they say whether the card was verified, or why the processor was used, for example a driver older than CUDA 12.4).
-- **Web page / Teams / PDF images are only "Image."**: those apps don't copy the image itself. Use `Win + Shift + S`, then `Ctrl + Alt + I`.
+- **"Image off screen, skipped."** (web pages, Teams, PDFs): those pictures are taken from the screen, so they must be visible in the window when you press `Ctrl + Alt + R`; scroll them into view and press it again. If a picture is never found (for example in the Adobe Acrobat desktop app), use `Win + Shift + S` and then `Ctrl + Alt + R` within a minute (or `Ctrl + Alt + I`). "Image." only (no description) means the `image-labels` component (which includes the screen-reading support) is not installed.
 
 ---
 

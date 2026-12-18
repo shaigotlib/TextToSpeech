@@ -83,7 +83,7 @@
     },
     "image-labels": {
       "title": "Image label reading (offline, Windows OCR)",
-      "description": "Reads the text labels of images and diagrams in your selection on this computer ('Image with labels: A, B, C'), using the OCR built into Windows. Nothing is sent anywhere.",
+      "description": "Reads the text labels of images and diagrams in your selection on this computer ('Image with labels: A, B, C'), using the OCR built into Windows, and finds pictures on web pages and in PDF viewers on screen (UI Automation). Nothing is sent anywhere.",
       "models": [],
       "packages": [
         "winrt-runtime",
@@ -92,16 +92,18 @@
         "winrt-Windows.Globalization",
         "winrt-Windows.Graphics.Imaging",
         "winrt-Windows.Media.Ocr",
-        "winrt-Windows.Storage.Streams"
+        "winrt-Windows.Storage.Streams",
+        "comtypes"
       ],
       "verify_imports": [
         "winrt.windows.media.ocr",
         "winrt.windows.graphics.imaging",
         "winrt.windows.storage.streams",
-        "winrt.windows.globalization"
+        "winrt.windows.globalization",
+        "comtypes"
       ],
       "pip_download_mb": 2,
-      "license_note": "Python projections for Windows APIs (pywinrt): MIT. Windows OCR is part of Windows.",
+      "license_note": "Python projections for Windows APIs (pywinrt): MIT. comtypes: MIT. Windows OCR and UI Automation are part of Windows.",
       "default": true
     },
     "diagram-reading": {
@@ -112,10 +114,12 @@
         "llama-cpp-b13465-cpu"
       ],
       "packages": [
-        "pillow"
+        "pillow",
+        "comtypes"
       ],
       "verify_imports": [
-        "PIL"
+        "PIL",
+        "comtypes"
       ],
       "ram_mb": 4000,
       "speed_note": "about 8-20 seconds per diagram on the processor (about 1-2 seconds with a supported NVIDIA graphics card, +1.4 GB extra download)",

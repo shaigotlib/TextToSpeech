@@ -1,13 +1,99 @@
 import time
 import re
 import ctypes
-from typing import Dict, Any, Optional, Tuple
+import logging
+from typing import Dict, Any, List, Optional, Tuple
 import win32clipboard
 import win32con
 import win32gui
 
 # Unique sentinel string used to detect fresh clipboard copy events
 CLIPBOARD_SENTINEL = "__READ_ALOUD_CLIPBOARD_SENTINEL_TOKEN_V2__"
+
+# Clipboard formats whose data is NOT a plain memory block (GDI/metafile handles, owner-drawn
+# or private formats). They cannot be duplicated byte-for-byte, so they are skipped (logged).
+# Windows re-synthesizes CF_BITMAP from CF_DIB/CF_DIBV5 and CF_METAFILEPICT from
+# CF_ENHMETAFILE on demand, so images survive through their DIB/PNG forms.
+CF_BITMAP = 2
+CF_METAFILEPICT = 3
+CF_PALETTE = 9
+CF_ENHMETAFILE = 14
+CF_OWNERDISPLAY = 0x0080
+CF_DSPBITMAP = 0x0082
+CF_DSPMETAFILEPICT = 0x0083
+CF_DSPENHMETAFILE = 0x008E
+CF_PRIVATEFIRST, CF_PRIVATELAST = 0x0200, 0x02FF
+CF_GDIOBJFIRST, CF_GDIOBJLAST = 0x0300, 0x03FF
+NON_MEMORY_FORMATS = {
+    CF_BITMAP, CF_METAFILEPICT, CF_PALETTE, CF_ENHMETAFILE,
+    CF_OWNERDISPLAY, CF_DSPBITMAP, CF_DSPMETAFILEPICT, CF_DSPENHMETAFILE,
+}
+# Safety cap for a single clipboard backup (e.g. a huge screenshot in several formats).
+CLIPBOARD_BACKUP_MAX_BYTES = 256 * 1024 * 1024
+
+
+def is_copyable_format(fmt: int) -> bool:
+    """True for clipboard formats whose data is an HGLOBAL memory block we can duplicate."""
+    if fmt in NON_MEMORY_FORMATS:
+        return False
+    if CF_PRIVATEFIRST <= fmt <= CF_PRIVATELAST or CF_GDIOBJFIRST <= fmt <= CF_GDIOBJLAST:
+        return False
+    return True
+
+
+class Win32ClipboardAPI:
+    """Raw clipboard access: enumerates formats and copies each HGLOBAL's exact bytes."""
+
+    def __init__(self):
+        self._k32 = ctypes.windll.kernel32
+        self._k32.GlobalSize.restype = ctypes.c_size_t
+        self._k32.GlobalSize.argtypes = [ctypes.c_void_p]
+        self._k32.GlobalLock.restype = ctypes.c_void_p
+        self._k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        self._k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+    def open(self) -> None:
+        win32clipboard.OpenClipboard()
+
+    def close(self) -> None:
+        win32clipboard.CloseClipboard()
+
+    def formats(self) -> List[int]:
+        out, fmt = [], 0
+        while True:
+            fmt = win32clipboard.EnumClipboardFormats(fmt)
+            if not fmt:
+                return out
+            out.append(fmt)
+
+    def format_name(self, fmt: int) -> str:
+        try:
+            return win32clipboard.GetClipboardFormatName(fmt)
+        except Exception:
+            return str(fmt)
+
+    def get_bytes(self, fmt: int) -> Optional[bytes]:
+        """Exact bytes of the format's memory block, or None if the data cannot be obtained
+        (for example a delayed-rendering owner that failed to render it)."""
+        handle = win32clipboard.GetClipboardDataHandle(fmt)
+        if not handle:
+            return None
+        size = self._k32.GlobalSize(handle)
+        ptr = self._k32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.string_at(ptr, size)
+        finally:
+            self._k32.GlobalUnlock(handle)
+
+    def empty(self) -> None:
+        win32clipboard.EmptyClipboard()
+
+    def set_bytes(self, fmt: int, data: bytes) -> None:
+        # Raw bytes are copied into a new HGLOBAL by pywin32 for every format.
+        win32clipboard.SetClipboardData(fmt, data)
+
 
 # Known console and terminal window class names
 TERMINAL_WINDOW_CLASSES = {
@@ -22,8 +108,9 @@ class TextCapturer:
     while preserving and restoring the user's prior clipboard content.
     """
 
-    def __init__(self):
+    def __init__(self, clipboard_api: Any = None):
         self._user32 = ctypes.windll.user32
+        self._clipboard = clipboard_api if clipboard_api is not None else Win32ClipboardAPI()
 
     def is_terminal_class(self, class_name: str) -> bool:
         """Check if window class belongs to a Windows Terminal or Console host."""
@@ -45,44 +132,127 @@ class TextCapturer:
 
     def get_clipboard_text(self, retries: int = 5, delay: float = 0.02) -> Optional[str]:
         """Read current unicode text from the Windows clipboard safely."""
+        cb = self._clipboard
         for _ in range(retries):
             try:
-                win32clipboard.OpenClipboard()
-                try:
-                    if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-                        data = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-                        return data
-                    return None
-                finally:
-                    win32clipboard.CloseClipboard()
+                cb.open()
             except Exception:
                 time.sleep(delay)
+                continue
+            try:
+                if win32con.CF_UNICODETEXT not in cb.formats():
+                    return None
+                data = cb.get_bytes(win32con.CF_UNICODETEXT)
+                return self._text_from_items([(win32con.CF_UNICODETEXT, data)]) if data is not None else None
+            except Exception:
+                return None
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
         return None
 
     def set_clipboard_text(self, text: Optional[str], retries: int = 5, delay: float = 0.02) -> bool:
-        """Set unicode text into the Windows clipboard safely."""
+        """Set unicode text into the Windows clipboard safely (None empties it)."""
+        cb = self._clipboard
         for _ in range(retries):
             try:
-                win32clipboard.OpenClipboard()
-                try:
-                    win32clipboard.EmptyClipboard()
-                    if text is not None:
-                        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
-                    return True
-                finally:
-                    win32clipboard.CloseClipboard()
+                cb.open()
             except Exception:
                 time.sleep(delay)
+                continue
+            try:
+                cb.empty()
+                if text is not None:
+                    cb.set_bytes(win32con.CF_UNICODETEXT, (text + "\x00").encode("utf-16-le"))
+                return True
+            except Exception:
+                return False
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
         return False
 
-    def backup_clipboard(self) -> Dict[str, Any]:
-        """Save current text clipboard content."""
-        return {"text": self.get_clipboard_text()}
+    def backup_clipboard(self, retries: int = 5, delay: float = 0.02) -> Dict[str, Any]:
+        """Save every clipboard format that can be duplicated (text, images as DIB/DIBV5/PNG,
+        HTML Format, Rich Text Format, file lists, ...), not only text. Formats that are GDI
+        handles, owner-drawn, private, or that fail to render are skipped and logged."""
+        cb = self._clipboard
+        for _ in range(retries):
+            try:
+                cb.open()
+            except Exception:
+                time.sleep(delay)
+                continue
+            try:
+                items: List[Tuple[int, bytes]] = []
+                skipped: List[str] = []
+                total = 0
+                for fmt in cb.formats():
+                    if not is_copyable_format(fmt):
+                        skipped.append(f"{cb.format_name(fmt)} (handle-based)")
+                        continue
+                    try:
+                        data = cb.get_bytes(fmt)
+                    except Exception as e:
+                        data = None
+                        logging.debug(f"Clipboard format {fmt} could not be read: {e!r}")
+                    if data is None:
+                        skipped.append(f"{cb.format_name(fmt)} (not renderable)")
+                        continue
+                    if total + len(data) > CLIPBOARD_BACKUP_MAX_BYTES:
+                        skipped.append(f"{cb.format_name(fmt)} (too large: {len(data)} bytes)")
+                        continue
+                    total += len(data)
+                    items.append((fmt, data))
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
+            if skipped:
+                logging.info(f"Clipboard backup skipped format(s) that cannot be duplicated: {', '.join(skipped)}")
+            return {"text": self._text_from_items(items), "formats": items, "complete": True}
+        logging.warning("Clipboard could not be opened for backup; only text will be restored.")
+        return {"text": self.get_clipboard_text(), "formats": None, "complete": False}
 
-    def restore_clipboard(self, backup: Dict[str, Any]) -> bool:
-        """Restore previously saved clipboard text content."""
-        saved_text = backup.get("text")
-        return self.set_clipboard_text(saved_text)
+    @staticmethod
+    def _text_from_items(items: List[Tuple[int, bytes]]) -> Optional[str]:
+        for fmt, data in items:
+            if fmt == win32con.CF_UNICODETEXT:
+                text = data.decode("utf-16-le", errors="replace")
+                return text.split("\x00", 1)[0]
+        return None
+
+    def restore_clipboard(self, backup: Dict[str, Any], retries: int = 5, delay: float = 0.02) -> bool:
+        """Restore everything saved by backup_clipboard (an empty backup empties the clipboard)."""
+        items = backup.get("formats")
+        if items is None:  # partial (text-only) backup
+            return self.set_clipboard_text(backup.get("text"))
+        cb = self._clipboard
+        for _ in range(retries):
+            try:
+                cb.open()
+            except Exception:
+                time.sleep(delay)
+                continue
+            try:
+                cb.empty()
+                for fmt, data in items:
+                    try:
+                        cb.set_bytes(fmt, data)
+                    except Exception as e:
+                        logging.warning(f"Clipboard format {fmt} could not be restored: {e!r}")
+                return True
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
+        return False
 
     def clean_text(self, text: Optional[str]) -> str:
         """Strip trailing/leading whitespace and non-printable control characters."""

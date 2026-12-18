@@ -5,6 +5,9 @@ from src.text_capturer import TextCapturer
 class TestTextCapturer(unittest.TestCase):
     def setUp(self):
         self.capturer = TextCapturer()
+        # These tests use the real clipboard: keep whatever the user had on it (all formats).
+        saved = self.capturer.backup_clipboard()
+        self.addCleanup(self.capturer.restore_clipboard, saved)
 
     def test_backup_and_restore_clipboard_text(self):
         # Test backup and restore logic using mock/fallback when running in headless session

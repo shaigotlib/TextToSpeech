@@ -9,6 +9,9 @@ from src.read_aloud_service import (
     HOTKEY_ID_SPEED_DOWN,
     HOTKEY_ID_SKIP_FORWARD,
     HOTKEY_ID_SKIP_BACKWARD,
+    HOTKEY_ID_TRANSLATE,
+    NOTICE_NO_HEBREW_VOICE,
+    NOTICE_TRANSLATION_NOT_INSTALLED,
 )
 
 class TestReadAloudServiceIntegration(unittest.TestCase):
@@ -76,10 +79,11 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
         self.mock_engine.set_rate.assert_called_with(1)
 
     def test_service_start_registers_base_four_hotkeys_and_navigation_when_reading(self):
-        # On start, base hotkeys (Read, Pause, Speed Up, Speed Down, Passthrough Toggle x2 for ANSI & ISO) are registered
+        # On start, base hotkeys (Read, Pause, Speed Up, Speed Down, Translate, Passthrough Toggle x2 for ANSI & ISO) are registered
         self.service.start()
         self.assertTrue(self.service.is_active())
-        self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 6)
+        self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 7)
+        self.mock_engine.warm_up_async.assert_called_once()  # Piper warm-up in the background
         self.assertFalse(self.service.is_navigation_hooked())
 
         # When reading text, navigation hotkeys are dynamically hooked
@@ -87,8 +91,8 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
         self.mock_capturer.get_selected_text.return_value = "Word one word two"
         self.service.on_hotkey_pressed()
         self.assertTrue(self.service.is_navigation_hooked())
-        # Total hotkey additions now 8 (6 base + 2 navigation)
-        self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 8)
+        # Total hotkey additions now 9 (7 base + 2 navigation)
+        self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 9)
 
         # When speech stops, navigation hotkeys remain hooked while document is active
         self.mock_engine.is_speaking.return_value = True
@@ -200,6 +204,11 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
         self.mock_hotkey.remove_hotkey.assert_any_call(HOTKEY_ID_PAUSE)
         self.mock_hotkey.remove_hotkey.assert_any_call(HOTKEY_ID_SPEED_UP)
         self.mock_hotkey.remove_hotkey.assert_any_call(HOTKEY_ID_SPEED_DOWN)
+        # Ctrl+Alt+T conflicts with Word (TM symbol) and JetBrains, so passthrough releases it too
+        self.mock_hotkey.remove_hotkey.assert_any_call(HOTKEY_ID_TRANSLATE)
+        registered_t = [c for c in self.mock_hotkey.add_hotkey.call_args_list if c.kwargs.get("hotkey_id") == HOTKEY_ID_TRANSLATE]
+        self.assertEqual(len(registered_t), 1)
+        self.assertEqual(registered_t[0].kwargs["vk_code"], ord("T"))
 
         # Pressing Ctrl+Alt+\ again re-enables all hotkeys
         self.service.on_toggle_passthrough_pressed()
@@ -220,6 +229,162 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
 
         # Word 1 ("עולם")
         self.mock_engine.seek_and_play.assert_called_with(self.service.get_current_doc(), 1)
+
+
+
+class FakeStream:
+    def __init__(self):
+        self.pieces = []
+        self.finished = False
+        self.cancelled = False
+
+    @property
+    def text(self):
+        return " ".join(self.pieces)
+
+    def append(self, piece):
+        self.pieces.append(piece)
+        return True
+
+    def finish(self):
+        self.finished = True
+
+
+class FakeTranslationService:
+    def __init__(self, installed=True, fail=False):
+        self.installed = installed
+        self.fail = fail
+        self.requests = []
+
+    def is_installed(self):
+        return self.installed
+
+    def translate_stream(self, text, source, target, cancelled=lambda: False):
+        self.requests.append((text, source, target))
+        if self.fail:
+            raise RuntimeError("model crashed")
+        yield f"first({source}->{target})"
+        yield "rest"
+
+
+class TestTranslateHotkey(unittest.TestCase):
+    def setUp(self):
+        self.engine = MagicMock()
+        self.engine.is_speaking.return_value = False
+        self.engine.has_hebrew_voice.return_value = True
+        self.engine.is_hebrew.side_effect = lambda t: any("\u0590" <= c <= "\u05ff" for c in t)
+        self.stream = FakeStream()
+        self.engine.start_stream.return_value = self.stream
+        self.capturer = MagicMock()
+        self.capturer.has_speakable_content.side_effect = lambda t: bool(t) and any(c.isalnum() for c in t)
+        self.translator = FakeTranslationService()
+        self.kb = "he"
+        self.events = []
+        self.service = ReadAloudService(
+            engine=self.engine,
+            capturer=self.capturer,
+            hotkey_mgr=MagicMock(),
+            feedback_beeps=False,
+            translator=self.translator,
+            keyboard_language_fn=self._kb,
+        )
+        self.capturer.get_selected_text.side_effect = self._capture
+
+    def _kb(self):
+        self.events.append("layout")
+        return self.kb
+
+    def _capture(self):
+        self.events.append("copy")
+        return self.text
+
+    def test_layout_is_read_before_the_copy(self):
+        self.text = "Hello there."
+        self.service.on_translate_pressed()
+        self.assertEqual(self.events[:2], ["layout", "copy"])
+
+    def test_english_text_with_hebrew_keyboard_is_translated_and_streamed(self):
+        self.text = "Hello there. How are you?"
+        self.kb = "he"
+        self.service.on_translate_pressed()
+        self.assertEqual(self.translator.requests, [(self.text, "en", "he")])
+        self.engine.start_stream.assert_called_once()
+        self.assertEqual(self.stream.pieces, ["first(en->he)", "rest"])
+        self.assertTrue(self.stream.finished)
+        self.engine.speak.assert_not_called()
+        self.assertEqual(self.service.get_current_doc().raw_text, "first(en->he) rest")
+        self.assertTrue(self.service.is_navigation_hooked())  # skip works on translated speech
+
+    def test_hebrew_text_with_english_keyboard_is_translated(self):
+        self.text = "שלום, מה שלומך?"
+        self.kb = "en"
+        self.service.on_translate_pressed()
+        self.assertEqual(self.translator.requests, [(self.text, "he", "en")])
+
+    def test_text_already_in_keyboard_language_is_read_as_is(self):
+        for text, kb in (("שלום לכולם", "he"), ("Hello everyone", "en")):
+            with self.subTest(text=text):
+                self.engine.reset_mock()
+                self.text, self.kb = text, kb
+                self.service.on_translate_pressed()
+                self.engine.speak.assert_called_once_with(text, async_mode=True)
+                self.engine.start_stream.assert_not_called()
+        self.assertEqual(self.translator.requests, [])
+
+    def test_missing_translation_component_is_announced(self):
+        self.translator.installed = False
+        self.text = "Hello there."
+        self.service.on_translate_pressed()
+        self.engine.say_notice.assert_called_once_with(NOTICE_TRANSLATION_NOT_INSTALLED)
+        self.engine.start_stream.assert_not_called()
+        self.engine.speak.assert_not_called()
+
+    def test_missing_component_does_not_block_reading_as_is(self):
+        self.translator.installed = False
+        self.text, self.kb = "Hello there.", "en"
+        self.service.on_translate_pressed()
+        self.engine.speak.assert_called_once()
+        self.engine.say_notice.assert_not_called()
+
+    def test_no_hebrew_voice_is_announced(self):
+        self.engine.has_hebrew_voice.return_value = False
+        self.text, self.kb = "Hello there.", "he"
+        self.service.on_translate_pressed()
+        self.engine.say_notice.assert_called_once_with(NOTICE_NO_HEBREW_VOICE)
+
+    def test_pressing_while_speaking_stops_and_restarts(self):
+        self.engine.is_speaking.return_value = True
+        self.text, self.kb = "Hello there.", "he"
+        self.service.on_translate_pressed()
+        self.engine.stop.assert_called()
+        self.engine.start_stream.assert_called_once()  # ...and starts the new read
+
+    def test_failure_before_any_audio_is_announced(self):
+        self.translator.fail = True
+        self.text, self.kb = "Hello there.", "he"
+        self.service.on_translate_pressed()
+        self.assertTrue(self.stream.finished)
+        self.engine.say_notice.assert_called_once()
+
+    def test_no_selection_does_nothing(self):
+        self.text = ""
+        self.service.on_translate_pressed()
+        self.engine.speak.assert_not_called()
+        self.engine.start_stream.assert_not_called()
+
+
+class TestReadHotkeyNotices(unittest.TestCase):
+    def test_hebrew_without_any_hebrew_voice_is_announced(self):
+        engine = MagicMock()
+        engine.is_speaking.return_value = False
+        engine.is_hebrew.return_value = True
+        engine.has_hebrew_voice.return_value = False
+        capturer = MagicMock()
+        capturer.get_selected_text.return_value = "שלום"
+        service = ReadAloudService(engine=engine, capturer=capturer, hotkey_mgr=MagicMock(), feedback_beeps=False)
+        service.on_hotkey_pressed()
+        engine.say_notice.assert_called_once_with(NOTICE_NO_HEBREW_VOICE)
+        engine.speak.assert_not_called()
 
 
 if __name__ == '__main__':

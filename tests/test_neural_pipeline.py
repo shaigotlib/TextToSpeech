@@ -1,21 +1,27 @@
-"""Neural (Hebrew/bilingual) pipeline tests with a fake synthesizer and a simulated MCI device:
-no network and no audio output."""
+"""Local clip pipeline (Hebrew/bilingual/translated) tests with a fake synthesizer and a
+simulated MCI device: no models, no network and no audio output."""
 
-import asyncio
 import threading
 import time
 import unittest
-from unittest import mock
 
-import src.speech_engine as se
+import wave
+
 from src.processing_cue import ProcessingCue
-from src.speech_engine import (
-    DEFAULT_ENGLISH_NEURAL_VOICE,
-    DEFAULT_HEBREW_VOICE,
-    SpeechEngine,
-    SynthResult,
-)
+from src.speech_engine import SpeechEngine, SynthResult
 from src.text_model import TextDocument
+
+FAKE_RATE = 1000  # "sample rate" of the fake PCM (the payload is the chunk text itself)
+
+
+def read_clip_text(path):
+    """The fake synthesizer stores the chunk text as PCM; the engine appends silence."""
+    with wave.open(path, "rb") as w:
+        data = w.readframes(w.getnframes())
+    try:
+        return data.rstrip(b"\x00").decode("utf-8")
+    except UnicodeDecodeError:  # real audio (tests that run the real local voices)
+        return f"<audio {len(data)} bytes>"
 
 
 class FakePlayer:
@@ -34,8 +40,9 @@ class FakePlayer:
 class FakeMCI:
     """Simulates the subset of MCI string commands the engine uses."""
 
-    def __init__(self, clip_ms=80):
+    def __init__(self, clip_ms=80, wav_lengths=False):
         self.clip_ms = clip_ms
+        self.wav_lengths = wav_lengths  # take each clip's length from its WAV file
         self.aliases = {}
         self.played = []  # chunk texts in play order
         self.on_play = None
@@ -52,7 +59,11 @@ class FakeMCI:
             verb = parts[0]
             if verb == "open":
                 path = cmd.split('"')[1]
-                self.aliases[parts[-1]] = {"path": path, "state": "stopped", "t": 0.0, "pos": 0.0}
+                length = self.clip_ms
+                if self.wav_lengths:
+                    with wave.open(path, "rb") as w:
+                        length = int(w.getnframes() * 1000 / w.getframerate())
+                self.aliases[parts[-1]] = {"path": path, "state": "stopped", "t": 0.0, "pos": 0.0, "len": length}
                 return 0
             alias = parts[1]
             a = self.aliases.get(alias)
@@ -62,8 +73,7 @@ class FakeMCI:
             if a is None:
                 return 263  # MCIERR_INVALID_DEVICE_NAME
             if verb == "play":
-                with open(a["path"], "rb") as f:
-                    self.played.append(f.read().decode("utf-8"))
+                self.played.append(read_clip_text(a["path"]))
                 a["state"], a["t"], a["pos"] = "playing", time.perf_counter(), 0.0
                 if self.on_play:
                     self.on_play(alias)
@@ -76,33 +86,38 @@ class FakeMCI:
             elif verb == "status":
                 what = parts[2]
                 if what == "length":
-                    buf.value = str(self.clip_ms)
+                    buf.value = str(a["len"])
                 elif what == "position":
-                    buf.value = str(int(min(self.clip_ms, self._elapsed(a))))
+                    buf.value = str(int(min(a["len"], self._elapsed(a))))
                 elif what == "mode":
-                    if a["state"] == "playing" and self._elapsed(a) >= self.clip_ms:
-                        a["state"], a["pos"] = "stopped", self.clip_ms
+                    if a["state"] == "playing" and self._elapsed(a) >= a["len"]:
+                        a["state"], a["pos"] = "stopped", a["len"]
                     buf.value = a["state"]
             return 0
 
 
 class FakeSynth:
+    """synthesizer(lang, text, rate) -> SynthResult, called on the engine's synthesis worker."""
+
     def __init__(self, delay=0.0, fail_texts=(), fail_all=False):
         self.delay = delay  # float or callable(text, call_no) -> float
         self.fail_texts = set(fail_texts)
         self.fail_all = fail_all
-        self.calls = []  # (text, voice, rate)
+        self.calls = []  # (lang, text, rate)
         self.lock = threading.Lock()
 
-    async def __call__(self, text, voice, rate):
+    def __call__(self, lang, text, rate):
         with self.lock:
-            self.calls.append((text, voice, rate))
+            self.calls.append((lang, text, rate))
             n = len(self.calls)
         d = self.delay(text, n) if callable(self.delay) else self.delay
-        await asyncio.sleep(d)
+        time.sleep(d)
         if self.fail_all or text in self.fail_texts:
-            raise RuntimeError("NoAudioReceived")
-        return SynthResult(text.encode("utf-8"), [0.0], None)
+            raise RuntimeError("synthesis failed")
+        pcm = text.encode("utf-8")
+        if len(pcm) % 2:
+            pcm += b"\x00"
+        return SynthResult(pcm, FAKE_RATE, [0.0])
 
 
 MIXED = "הקראה מידית: מסמנים טקסט ולוחצים Ctrl + Alt + R כדי לשמוע אותו מיד. הכלי כתוב ב-Python."
@@ -167,9 +182,8 @@ class TestNeuralPipeline(unittest.TestCase):
         engine = self.make_engine(FakeSynth(delay=0.05, fail_all=True))
         fallback = []
         engine._fallback_to_sapi = lambda session, idx: fallback.append(idx)
-        with mock.patch.object(se, "REQUEST_ATTEMPTS", 1):
-            engine.speak("שלום לכולם, זו בדיקה.", async_mode=True)
-            self.assertTrue(engine.wait_until_done(3))
+        engine.speak("שלום לכולם, זו בדיקה.", async_mode=True)
+        self.assertTrue(engine.wait_until_done(3))
         self.assertEqual(fallback, [0])
         self.assertFalse(self.player.playing)
         self.assertFalse(engine.is_speaking())
@@ -177,9 +191,8 @@ class TestNeuralPipeline(unittest.TestCase):
     def test_mid_read_failure_skips_chunk_and_continues(self):
         synth = FakeSynth(delay=0.01, fail_texts={"Ctrl + Alt + R"})
         engine = self.make_engine(synth)
-        with mock.patch.object(se, "REQUEST_ATTEMPTS", 1):
-            engine.speak(MIXED, async_mode=True)
-            self.assertTrue(engine.wait_until_done(3))
+        engine.speak(MIXED, async_mode=True)
+        self.assertTrue(engine.wait_until_done(3))
         self.assertNotIn("Ctrl + Alt + R", self.mci.played)
         self.assertEqual(self.mci.played[-1], "Python.")
         self.assertFalse(self.player.playing)
@@ -200,9 +213,8 @@ class TestNeuralPipeline(unittest.TestCase):
             return orig(cmd, buf, size, cb)
 
         engine._mci_send = spy
-        with mock.patch.object(se, "REQUEST_ATTEMPTS", 1):
-            engine.speak("אחת שתיים שלוש ארבע חמש שש", async_mode=True)
-            self.assertTrue(engine.wait_until_done(5))
+        engine.speak("אחת שתיים שלוש ארבע חמש שש", async_mode=True)
+        self.assertTrue(engine.wait_until_done(5))
         self.assertEqual(self.mci.played, ["אחת שתיים", "חמש שש"])
         self.assertEqual(closed_while_playing, [])
 
@@ -220,10 +232,12 @@ class TestNeuralPipeline(unittest.TestCase):
                 "Python.",
             ],
         )
-        voices = {text: voice for text, voice, _ in synth.calls}
-        self.assertEqual(voices["Ctrl + Alt + R"], DEFAULT_ENGLISH_NEURAL_VOICE)
-        self.assertEqual(voices["Python."], DEFAULT_ENGLISH_NEURAL_VOICE)
-        self.assertEqual(voices["הקראה מידית: מסמנים טקסט ולוחצים"], DEFAULT_HEBREW_VOICE)
+        langs = {text: lang for lang, text, _ in synth.calls}
+        self.assertEqual(langs["Ctrl + Alt + R"], "en")
+        self.assertEqual(langs["Python."], "en")
+        self.assertEqual(langs["הקראה מידית: מסמנים טקסט ולוחצים"], "he")
+        # One synthesis worker: chunks are synthesized in text order.
+        self.assertEqual([t for _, t, _ in synth.calls], self.mci.played)
 
     def test_prefetch_gives_gapless_handoff(self):
         # Synthesis (40ms) is faster than playback (150ms): after the first clip there must
@@ -234,22 +248,6 @@ class TestNeuralPipeline(unittest.TestCase):
         self.assertEqual(len(self.mci.played), 4)
         self.assertEqual(engine.last_session_timings.get("stall_count", 0), 0)
         self.assertEqual(self.player.plays, 1)  # cue only before the first chunk
-
-    def test_first_chunk_is_requested_alone(self):
-        # Parallel requests from a fresh client slow each other down, so nothing else is
-        # requested until the first chunk's audio is ready; then prefetch proceeds.
-        starts = {}
-
-        def delay(text, n):
-            starts[text] = time.perf_counter()
-            return 0.2 if n == 1 else 0.01
-
-        engine = self.make_engine(FakeSynth(delay=delay), clip_ms=100, ramp=(2, 2, 2))
-        t0 = time.perf_counter()
-        engine.speak("אחת שתיים שלוש ארבע חמש שש", async_mode=True)
-        self.assertTrue(engine.wait_until_done(5))
-        self.assertGreaterEqual(starts["שלוש ארבע"] - t0, 0.18)
-        self.assertEqual(len(self.mci.played), 3)
 
     def test_stall_between_chunks_restarts_cue(self):
         def delay(text, n):
@@ -304,17 +302,6 @@ class TestNeuralPipeline(unittest.TestCase):
         self.assertEqual(len(synth.calls), calls)
         self.assertEqual(len(self.mci.played), 2)
 
-    def test_slow_request_is_hedged(self):
-        def delay(text, n):
-            return 3.0 if n == 1 else 0.01  # first request hangs, duplicate is fast
-
-        engine = self.make_engine(FakeSynth(delay=delay))
-        with mock.patch.object(se, "FIRST_CHUNK_HEDGE_AFTER_SECONDS", 0.1):
-            t0 = time.perf_counter()
-            engine.speak("שלום לכולם", async_mode=True)
-            self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1, 2.0))
-            self.assertLess(time.perf_counter() - t0, 1.0)
-
     def test_speed_change_resynthesizes_prefetched_chunks(self):
         synth = FakeSynth(delay=0.02)
         engine = self.make_engine(synth, clip_ms=250, ramp=(2, 2, 2))
@@ -325,9 +312,9 @@ class TestNeuralPipeline(unittest.TestCase):
         engine.set_rate(4)
         self.assertTrue(engine.wait_until_done(5))
         self.assertEqual(len(self.mci.played), 4)
-        rates = {text: rate for text, _, rate in synth.calls}  # last request per text wins
-        self.assertEqual(rates["שבע שמונה"], "+20%")
-        self.assertEqual(rates["חמש שש"], "+20%")
+        rates = {text: rate for _, text, rate in synth.calls}  # last request per text wins
+        self.assertEqual(rates["שבע שמונה"], 4)
+        self.assertEqual(rates["חמש שש"], 4)
 
     def test_seek_keeps_absolute_word_index(self):
         engine = self.make_engine(FakeSynth(delay=0.01), clip_ms=3000)
@@ -342,5 +329,152 @@ class TestNeuralPipeline(unittest.TestCase):
         self.assertGreaterEqual(engine.get_last_word_index(), 3)
 
 
+class TestStreamedSession(unittest.TestCase):
+    """Open-ended reads used by Ctrl+Alt+T: text is appended while earlier text plays."""
+
+    make_engine = TestNeuralPipeline.make_engine
+    wait_for = TestNeuralPipeline.wait_for
+
+    def test_cue_plays_until_text_arrives_then_text_is_read_in_order(self):
+        engine = self.make_engine(FakeSynth(delay=0.01), clip_ms=60)
+        stream = engine.start_stream()
+        self.assertTrue(engine.is_speaking())
+        self.assertTrue(self.wait_for(lambda: self.player.playing, 0.5))  # waiting for translation
+        self.assertTrue(stream.append("Hello there."))
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        self.assertTrue(stream.append("Second sentence, with more words in it."))
+        stream.finish()
+        self.assertTrue(engine.wait_until_done(3))
+        self.assertEqual(self.mci.played, ["Hello there.", "Second sentence, with more words in it."])
+        self.assertFalse(self.player.playing)
+        self.assertFalse(engine.is_speaking())
+        self.assertIn("first_audio", engine.last_session_timings)
+
+    def test_stream_does_not_end_before_finish(self):
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=30)
+        stream = engine.start_stream()
+        stream.append("שלום.")
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        time.sleep(0.2)
+        self.assertTrue(engine.is_speaking())  # still waiting for the rest of the translation
+        stream.append("עוד משפט.")
+        stream.finish()
+        self.assertTrue(engine.wait_until_done(3))
+        self.assertEqual(self.mci.played, ["שלום.", "עוד משפט."])
+
+    def test_stop_cancels_stream_and_rejects_more_text(self):
+        engine = self.make_engine(FakeSynth(delay=0.01), clip_ms=2000)
+        stream = engine.start_stream()
+        stream.append("First part.")
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        engine.stop()
+        self.assertTrue(stream.cancelled)
+        self.assertFalse(stream.append("Too late."))
+        self.assertTrue(engine.wait_until_done(2))
+        self.assertEqual(self.mci.played, ["First part."])
+        self.assertEqual(self.mci.aliases, {})
+
+    def test_pause_and_resume_work_on_streamed_speech(self):
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=400)
+        stream = engine.start_stream()
+        stream.append("One two three.")
+        stream.finish()
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        alias = engine._active_alias()
+        self.assertTrue(engine.pause())
+        self.assertEqual(self.mci.aliases[alias]["state"], "paused")
+        self.assertTrue(engine.resume())
+        self.assertTrue(engine.wait_until_done(3))
+
+    def _seek_mid_stream(self, first, second, seek_word):
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=300)
+        stream = engine.start_stream()
+        stream.append(first)
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        # Ctrl+Alt+Right/Left while the rest is still being translated:
+        self.assertTrue(engine.seek_and_play(TextDocument(stream.text), seek_word))
+        self.assertFalse(stream.cancelled)  # the stream continues in the new read
+        self.assertTrue(stream.append(second))  # a later translated piece still lands
+        stream.finish()
+        self.assertTrue(engine.wait_until_done(5))
+        return engine, stream
+
+    def test_seek_during_a_streamed_translation_keeps_the_rest(self):
+        engine, stream = self._seek_mid_stream("אחת שתיים שלוש ארבע חמש.", "שש שבע שמונה.", 2)
+        self.assertEqual(self.mci.played, ["אחת שתיים שלוש ארבע חמש.", "שלוש ארבע חמש.", "שש שבע שמונה."])
+        self.assertEqual(stream.text, "אחת שתיים שלוש ארבע חמש. שש שבע שמונה.")
+        doc = TextDocument(stream.text)
+        self.assertEqual(doc.spans[engine.get_last_word_index()].text, "שש")  # absolute word index
+
+    def test_seek_during_a_streamed_english_translation_keeps_the_rest(self):
+        # Translated English is pure English: it must stay in the stream, not switch to SAPI.
+        engine, stream = self._seek_mid_stream("One two three four five.", "Six seven eight.", 3)
+        self.assertEqual(self.mci.played, ["One two three four five.", "four five.", "Six seven eight."])
+        self.assertEqual(TextDocument(stream.text).spans[engine.get_last_word_index()].text, "Six")
+
+    def test_seek_after_the_stream_finished_is_a_normal_seek(self):
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=30)
+        stream = engine.start_stream()
+        stream.append("שלום עולם.")
+        stream.finish()
+        self.assertTrue(engine.wait_until_done(3))
+        self.assertTrue(engine.seek_and_play(TextDocument(stream.text), 1))
+        self.assertTrue(engine.wait_until_done(3))
+        self.assertEqual(self.mci.played[-1], "עולם.")
+
+    def test_stream_word_indexes_are_absolute(self):
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=20)
+        stream = engine.start_stream()
+        stream.append("Alpha beta gamma.")
+        stream.append("Delta epsilon.")
+        stream.finish()
+        self.assertTrue(engine.wait_until_done(3))
+        self.assertEqual(stream.text, "Alpha beta gamma. Delta epsilon.")
+        self.assertEqual(TextDocument(stream.text).total_words, 5)
+        self.assertEqual(engine.get_last_word_index(), 3)  # last chunk starts at "Delta"
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTranslateThenNavigate(unittest.TestCase):
+    """Ctrl+Alt+T, then Ctrl+Alt+Right while later sentences are still being translated: the
+    translation must keep going and its later sentences must still be spoken."""
+
+    make_engine = TestNeuralPipeline.make_engine
+    wait_for = TestNeuralPipeline.wait_for
+
+    def test_navigation_mid_translation_does_not_drop_later_sentences(self):
+        from unittest import mock
+
+        from src.read_aloud_service import ReadAloudService
+
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=400)
+        gate = threading.Event()
+
+        class SlowTranslator:
+            def is_installed(self):
+                return True
+
+            def translate_stream(self, text, source, target, cancelled=lambda: False):
+                yield "אחת שתיים שלוש ארבע."
+                gate.wait(5)  # the second sentence is still being translated
+                if not cancelled():
+                    yield "חמש שש שבע."
+
+        capturer = mock.MagicMock()
+        capturer.get_selected_text.return_value = "One two three four. Five six seven."
+        capturer.has_speakable_content.return_value = True
+        service = ReadAloudService(engine=engine, capturer=capturer, hotkey_mgr=mock.MagicMock(),
+                                   feedback_beeps=False, translator=SlowTranslator(),
+                                   keyboard_language_fn=lambda: "he", debounce_delay=0.01)
+        worker = threading.Thread(target=service.on_translate_pressed, daemon=True)
+        worker.start()
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        service._apply_word_navigation(+1)  # Ctrl+Alt+Right, while sentence 2 is pending
+        gate.set()
+        worker.join(5)
+        self.assertTrue(engine.wait_until_done(5))
+        self.assertIn("חמש שש שבע.", self.mci.played)
+        self.assertEqual(service.get_current_doc().raw_text, "אחת שתיים שלוש ארבע. חמש שש שבע.")

@@ -1,9 +1,16 @@
 import logging
 import time
 import winsound
-from typing import Optional
+from typing import Callable, Optional
 from src.speech_engine import SpeechEngine
-from src.text_capturer import TextCapturer
+from src.translation import (
+    TranslationCancelled,
+    TranslationNotInstalled,
+    TranslationService,
+    keyboard_language,
+    plan_translation,
+)
+from src.text_capturer import CAPTURE_ISSUE_NOTHING_COPIED, TextCapturer
 from src.text_model import TextDocument
 from src.navigation_debouncer import NavigationDebouncer
 from src.hotkey_manager import (
@@ -28,13 +35,21 @@ HOTKEY_ID_SKIP_BACKWARD = 1006
 HOTKEY_ID_TOGGLE_PASSTHROUGH_1 = 1007
 HOTKEY_ID_TOGGLE_PASSTHROUGH_2 = 1008
 HOTKEY_ID_TOGGLE_PASSTHROUGH = 1007  # Backward compatibility alias
+HOTKEY_ID_TRANSLATE = 1009
+
+NOTICE_TRANSLATION_NOT_INSTALLED = "Translation is not installed."
+NOTICE_TRANSLATION_FAILED = "Translation failed."
+NOTICE_NO_HEBREW_VOICE = "No Hebrew voice is installed."
+NOTICE_CANT_READ_SELECTION = "Couldn't read the selection in this window."
 
 
 
 class ReadAloudService:
-    """Coordinates hotkey triggering, text capture, and speech synthesis.
+    r"""Coordinates hotkey triggering, text capture, and speech synthesis.
     Shortcuts:
     - Ctrl + Alt + R     : Read highlighted text aloud / Stop speech
+    - Ctrl + Alt + T     : Translate highlighted text into the keyboard language and read it
+                           (text already in the keyboard language is read as-is)
     - Ctrl + Alt + Space : Pause / Resume ongoing speech
     - Ctrl + Alt + Up    : Increase speech speed (+1, max 10)
     - Ctrl + Alt + Down  : Decrease speech speed (-1, min -10)
@@ -50,10 +65,14 @@ class ReadAloudService:
         hotkey_mgr: Optional[HotkeyManager] = None,
         feedback_beeps: bool = True,
         debounce_delay: float = 0.22,
+        translator: Optional[TranslationService] = None,
+        keyboard_language_fn: Callable[[], str] = keyboard_language,
     ):
         self.engine = engine or SpeechEngine()
         self.capturer = capturer or TextCapturer()
         self.hotkey_mgr = hotkey_mgr or HotkeyManager()
+        self._translator = translator
+        self._keyboard_language = keyboard_language_fn
         self.feedback_beeps = feedback_beeps
         self._active = False
         self._passthrough_active = False
@@ -146,12 +165,22 @@ class ReadAloudService:
             callback=self.on_speed_down_pressed,
         )
 
+        # 5. Ctrl + Alt + T : Translate and read (conflicts with Word's TM symbol and JetBrains
+        #    "Surround with", so it is released by passthrough mode like the others)
+        self.hotkey_mgr.add_hotkey(
+            hotkey_id=HOTKEY_ID_TRANSLATE,
+            modifiers=MOD_CONTROL | MOD_ALT,
+            vk_code=ord("T"),
+            callback=self.on_translate_pressed,
+        )
+
     def _unregister_functional_hotkeys(self) -> None:
         """Unregister functional shortcuts so the active app receives them."""
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_READ)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_PAUSE)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_SPEED_UP)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_SPEED_DOWN)
+        self.hotkey_mgr.remove_hotkey(HOTKEY_ID_TRANSLATE)
 
     def _enable_navigation_hotkeys(self) -> None:
         """Dynamically register Ctrl+Alt+Left and Ctrl+Alt+Right arrow hotkeys while reading."""
@@ -205,12 +234,11 @@ class ReadAloudService:
         # 2. Capture highlighted text across active window
         text = self.capturer.get_selected_text()
         if text and self.capturer.has_speakable_content(text):
-            logging.info(f"Speaking captured text ({len(text)} chars): {text[:60]!r}")
-            self._current_doc = TextDocument(text)
-            self._enable_navigation_hotkeys()
-            self.engine.speak(text, async_mode=True)
+            self._read_text(text)
         else:
             logging.info(f"No valid speakable text captured (raw: {text!r}).")
+            if self._announce_capture_failure():
+                return
             if self._current_doc and self._current_doc.total_words > 0:
                 logging.info("Re-reading existing captured document from current position.")
                 self._enable_navigation_hotkeys()
@@ -221,6 +249,105 @@ class ReadAloudService:
                     winsound.MessageBeep(winsound.MB_ICONASTERISK)
                 except Exception:
                     pass
+
+    def _announce_capture_failure(self) -> bool:
+        """In terminals / IDEs the copy may fail (e.g. a terminal program that handles the mouse
+        itself, so nothing is selected): say so instead of failing silently."""
+        if getattr(self.capturer, "last_capture_issue", None) == CAPTURE_ISSUE_NOTHING_COPIED:
+            self.engine.say_notice(NOTICE_CANT_READ_SELECTION)
+            return True
+        return False
+
+    def _read_text(self, text: str) -> None:
+        if self.engine.is_hebrew(text) and not self.engine.has_hebrew_voice():
+            logging.warning("Hebrew text selected but no Hebrew voice is available.")
+            self.engine.say_notice(NOTICE_NO_HEBREW_VOICE)
+            return
+        logging.info(f"Speaking captured text ({len(text)} chars): {text[:60]!r}")
+        self._current_doc = TextDocument(text)
+        self._enable_navigation_hotkeys()
+        self.engine.speak(text, async_mode=True)
+
+    @property
+    def translator(self) -> TranslationService:
+        if self._translator is None:
+            self._translator = TranslationService()
+        return self._translator
+
+    def on_translate_pressed(self) -> None:
+        """Triggered by Ctrl+Alt+T: translate the selection into the current keyboard language
+        and read it. Text already in that language is read as-is. Pressing it while speaking
+        stops the current speech and starts again with the current selection."""
+        # Read the layout at key-press time, before the copy changes focus/input state.
+        kb_lang = self._keyboard_language()
+        logging.info(f"Hotkey Ctrl+Alt+T triggered (keyboard language: {kb_lang}).")
+        if self.engine.is_speaking():
+            self.stop_speech()
+
+        text = self.capturer.get_selected_text()
+        if not text or not self.capturer.has_speakable_content(text):
+            logging.info(f"Ctrl+Alt+T: no valid text captured (raw: {text!r}).")
+            if self._announce_capture_failure():
+                return
+            if self.feedback_beeps:
+                try:
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                except Exception:
+                    pass
+            return
+
+        plan = plan_translation(text, kb_lang)
+        if not plan.translate:
+            logging.info(f"Ctrl+Alt+T: text is already in the keyboard language ({kb_lang}); reading as-is.")
+            self._read_text(text)
+            return
+        if plan.target == "he" and not self.engine.has_hebrew_voice():
+            self.engine.say_notice(NOTICE_NO_HEBREW_VOICE)
+            return
+        if not self.translator.is_installed():
+            logging.warning("Ctrl+Alt+T: the optional translation component is not installed.")
+            self.engine.say_notice(NOTICE_TRANSLATION_NOT_INSTALLED)
+            return
+        self._translate_and_read(text, plan.source, plan.target)
+
+    def _translate_and_read(self, text: str, source: str, target: str) -> None:
+        """Translate sentence by sentence into an open-ended read. No lock is held: a new
+        Ctrl+Alt+T (or Ctrl+Alt+R) cancels this stream, after which this loop stops at once
+        (a running TranslateGemma request is aborted) and can no longer touch the new read."""
+        logging.info(f"Ctrl+Alt+T: translating {len(text)} chars {source}->{target}.")
+        stream = self.engine.start_stream()  # processing cue plays while we translate
+        self._current_doc = None
+        self._enable_navigation_hotkeys()
+        t0 = time.perf_counter()
+        appended = 0
+        try:
+            for piece in self.translator.translate_stream(text, source, target, cancelled=lambda: stream.cancelled):
+                if appended == 0:
+                    logging.info(f"Ctrl+Alt+T: first sentence translated in {time.perf_counter() - t0:.2f}s.")
+                if not stream.append(piece):
+                    break  # cancelled
+                appended += 1
+                doc = TextDocument(stream.text)
+                if not stream.cancelled:
+                    self._current_doc = doc
+        except TranslationCancelled:
+            logging.info("Ctrl+Alt+T: translation cancelled.")
+            return
+        except TranslationNotInstalled:
+            if not stream.cancelled:
+                self.engine.say_notice(NOTICE_TRANSLATION_NOT_INSTALLED)
+            return
+        except Exception as e:
+            logging.error(f"Ctrl+Alt+T: translation failed: {e!r}")
+            if appended == 0 and not stream.cancelled:
+                self.engine.say_notice(NOTICE_TRANSLATION_FAILED)
+            return
+        finally:
+            stream.finish()
+        logging.info(
+            f"Ctrl+Alt+T: translation complete in {time.perf_counter() - t0:.2f}s "
+            f"({appended} piece(s), {len(stream.text)} chars)."
+        )
 
     def on_pause_pressed(self) -> None:
         """Triggered whenever user presses Ctrl+Alt+Space (pause / resume)."""
@@ -316,7 +443,7 @@ class ReadAloudService:
         if self._active:
             return
 
-        # Register functional shortcuts (Read, Pause, SpeedUp, SpeedDown)
+        # Register functional shortcuts (Read, Translate, Pause, SpeedUp, SpeedDown)
         self._register_base_hotkeys()
 
         # 5. Ctrl + Alt + \ : Toggle Passthrough (Register both US ANSI VK_OEM_5 and ISO VK_OEM_102)
@@ -334,10 +461,17 @@ class ReadAloudService:
         )
 
         self.hotkey_mgr.start()
+        # Load the local Hebrew voice in the background so the first read starts quickly.
+        warm_up = getattr(self.engine, "warm_up_async", None)
+        if callable(warm_up):
+            try:
+                warm_up()
+            except Exception as e:
+                logging.error(f"Voice warm-up could not be started: {e!r}")
         self._active = True
         self._passthrough_active = False
         logging.info(
-            "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, and Ctrl+Alt+\\ (Passthrough Toggle)."
+            "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, and Ctrl+Alt+\\ (Passthrough Toggle)."
         )
 
     def stop(self) -> None:
@@ -350,6 +484,12 @@ class ReadAloudService:
         self._disable_navigation_hotkeys()
         self.hotkey_mgr.stop()
         self.engine.stop()
+        if self._translator is not None:
+            # Release translation models and stop the optional TranslateGemma helper process.
+            try:
+                self._translator.unload()
+            except Exception as e:
+                logging.error(f"Translator unload failed: {e!r}")
         logging.info("ReadAloudService stopped.")
 
     def is_active(self) -> bool:

@@ -43,7 +43,7 @@ class TestLanguageRuns(unittest.TestCase):
         self.assertEqual(runs[2], ("he", "עובדת."))
 
     def test_hebrew_prefix_glued_to_english_word_is_split(self):
-        # "ב-Python": the Hebrew prefix is spoken by Hila, "Python" by the English voice.
+        # "ב-Python": the Hebrew prefix is spoken by the Hebrew voice, "Python" by the English voice.
         self.assertEqual(runs_of("כתוב ב-Python"), [("he", "כתוב ב-"), ("en", "Python")])
 
     def test_leading_neutral_tokens_attach_to_first_run(self):

@@ -4,6 +4,7 @@ echo ========================================================
 echo  Starting Read Aloud Desktop Utility in the background
 echo  Hotkeys:
 echo    Read / Stop:          Ctrl + Alt + R
+echo    Translate and read:   Ctrl + Alt + T
 echo    Pause / Resume:       Ctrl + Alt + Space
 echo    Speed Up / Down:      Ctrl + Alt + Up / Down
 echo    Skip Word Next:       Ctrl + Alt + Right

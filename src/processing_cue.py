@@ -1,4 +1,4 @@
-"""Soft, unobtrusive "working" cue played while neural speech is being prepared.
+"""Soft, unobtrusive "working" cue played while speech (or a Ctrl+Alt+T translation) is being prepared.
 
 A gentle low-volume pulse repeats roughly once per second while nothing is playing yet (or
 while playback stalls waiting for the next chunk). It is stopped the moment speech starts,

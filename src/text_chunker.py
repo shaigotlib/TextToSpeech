@@ -27,8 +27,8 @@ _SENTENCE_END_RE = re.compile(r"(?:[.!?…]+[\"'”’)\]]*)$")
 _CLAUSE_END_RE = re.compile(r"[,;:–—]$")
 
 # Default chunk size ramp (max words per chunk by chunk position).
-# Measured: edge-tts latency is ~1.0-1.3s for 3..25 words alike, so tiny chunks gain nothing;
-# a modest first chunk starts fast and larger later chunks keep prosody continuous.
+# A modest first chunk starts fast (local Piper: ~0.1-0.3s to synthesize 10 words);
+# larger later chunks keep prosody continuous and are synthesized while earlier ones play.
 DEFAULT_CHUNK_RAMP: Tuple[int, ...] = (10, 20, 35)
 
 BREAK_NONE = 0
@@ -118,7 +118,7 @@ def plan_speech_chunks(
     - When a run must be cut, the cut is placed at the last sentence end within the limit,
       else at the last clause end (, ; : -), else at the word limit.
     - Chunks are adjacent same-language sentences merged together, so short sentences do
-      not each pay a network roundtrip.
+      not each pay a separate synthesis call and pause.
     """
     if not text or not text.strip():
         return []

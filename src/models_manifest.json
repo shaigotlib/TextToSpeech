@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "_comment": [
+    "Optional components the installer offers. Each one is downloaded ONLY at install time and",
+    "ONLY after the user agrees. The running app never downloads anything.",
+    "Every file is pinned to a Hugging Face commit (or a release URL) and a sha256. Models are installed into",
+    "%LOCALAPPDATA%\\TextToSpeech\\models\\<name>-<version>\\ together with installed.json.",
+    "To add a component later (for example a larger optional translator), add its models",
+    "and a component entry here; the installer lists every component automatically.",
+    "Component keys: models, packages (pip, installed only when chosen), default (prompt default),",
+    "requires (other components that must be installed or chosen too), notes (extra lines shown in the prompt)."
+  ],
+  "components": {
+    "hebrew-voice": {
+      "title": "Natural Hebrew voice (Piper 'shaul' + renikud pronunciation model)",
+      "description": "Neural, fully local Hebrew speech. Without it, Hebrew is read by the Windows voice Asaf (more robotic).",
+      "models": ["piper-he-shaul", "renikud-g2p"],
+      "packages": ["numpy", "onnxruntime>=1.17,<2", "hebrew-num2words==0.1.0"],
+      "verify_imports": ["numpy", "onnxruntime", "hebrew_num2words"],
+      "license_note": "Piper Hebrew voice: SASPEECH, NON-COMMERCIAL use only, IPBC terms (no political or broadcast use). renikud: CC-BY-4.0.",
+      "default": true
+    },
+    "translation": {
+      "title": "Offline translation Hebrew <-> English for Ctrl+Alt+T (Opus-MT)",
+      "description": "Translates selected text into your keyboard language and reads it aloud, fully on this computer.",
+      "models": ["opus-mt-tc-big-he-en", "opus-mt-en-he"],
+      "packages": ["numpy", "ctranslate2>=4.4,<5", "sentencepiece>=0.2"],
+      "verify_imports": ["numpy", "ctranslate2", "sentencepiece"],
+      "license_note": "Opus-MT tc-big he-en: CC-BY-4.0. Opus-MT en-he: Apache-2.0. (c) Helsinki-NLP / University of Helsinki.",
+      "default": true
+    },
+    "translation-gemma": {
+      "title": "Higher-quality English -> Hebrew translation (TranslateGemma-4B, large)",
+      "description": "Better, more fluent Hebrew for Ctrl+Alt+T when translating English into Hebrew. Hebrew -> English keeps using Opus-MT.",
+      "models": ["translategemma-4b-q4km", "llama-cpp-b13171-cpu"],
+      "packages": [],
+      "requires": ["translation"],
+      "notes": [
+        "Uses about 4.6 GB of RAM while translating (released after 10 idle minutes).",
+        "Slower: speech starts about 3-4 s after Ctrl+Alt+T instead of almost instantly.",
+        "Runs as a local helper process on 127.0.0.1 only; if it fails or is too slow, Opus-MT is used."
+      ],
+      "license_note": "TranslateGemma: Gemma Terms of Use (Google). llama.cpp: MIT.",
+      "default": false
+    }
+  },
+  "models": {
+    "translategemma-4b-q4km": {
+      "version": "d37868f7",
+      "kind": "gguf",
+      "repo": "mradermacher/translategemma-4b-it-GGUF",
+      "revision": "d37868f759d2f817a43d28dd80cf9f982ffa62fd",
+      "files": [
+        {"path": "translategemma-4b-it.Q4_K_M.gguf", "size": 2489909760, "sha256": "81200d03e843d2ec1ece6eeafe7d13cb6e5211e1fcd336ade55790b683a08330"}
+      ],
+      "runtime_files": ["translategemma-4b-it.Q4_K_M.gguf"],
+      "direction": "en->he",
+      "license": "Gemma Terms of Use"
+    },
+    "llama-cpp-b13171-cpu": {
+      "version": "b13171",
+      "kind": "llama-cpp-runtime",
+      "convert": "unzip",
+      "keep_all_files": true,
+      "files": [
+        {"path": "llama-b13171-bin-win-cpu-x64.zip", "size": 25741203, "sha256": "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
+         "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cpu-x64.zip"}
+      ],
+      "runtime_files": ["llama-server.exe", "llama-server-impl.dll", "llama.dll", "ggml.dll", "ggml-base.dll"],
+      "disk_bytes": 67541277,
+      "license": "MIT"
+    },
+    "piper-he-shaul": {
+      "version": "ff64ba38",
+      "kind": "piper-voice",
+      "repo": "Phonikud/phonikud-tts-checkpoints",
+      "revision": "ff64ba389a3833c49a85c58fc51a7060a6984b87",
+      "files": [
+        {"path": "shaul.onnx", "size": 63516050, "sha256": "7bcbd364b0bc357df8ef6c7c873e48f22897df16ec6c9d8f9d7ef792f6ae03c9"},
+        {"path": "model.config.json", "size": 7073, "sha256": "7f790dce7e26969a535ecda2715cc7da9c5261269cbf11c213d107b611458679"}
+      ],
+      "runtime_files": ["shaul.onnx", "model.config.json"],
+      "license": "SASPEECH non-commercial (IPBC terms: no political or broadcast use)"
+    },
+    "renikud-g2p": {
+      "version": "a59c632c",
+      "kind": "renikud-g2p",
+      "repo": "renikud/renikud",
+      "revision": "a59c632c8cbac0f8c63f298cad77ef3a3a2547c9",
+      "files": [
+        {"path": "model.onnx", "size": 20620594, "sha256": "8b881a3a8f00283d86c6d1feea44d37e09c1ea6609a4de7d820d937e7f3dbbca"}
+      ],
+      "runtime_files": ["model.onnx"],
+      "license": "CC-BY-4.0"
+    },
+    "opus-mt-tc-big-he-en": {
+      "version": "134c5a85-ct2int8",
+      "kind": "ct2-marian",
+      "repo": "Helsinki-NLP/opus-mt-tc-big-he-en",
+      "revision": "134c5a850dcaa763eec85bd1f4eb25112fecedbb",
+      "convert": "marian-to-ct2-int8",
+      "files": [
+        {"path": "model.safetensors", "size": 476295730, "sha256": "a87ec3a7225963cbc97874f7f39c6faaaa9de869dd5e84485617c6612ceac823"},
+        {"path": "config.json", "size": 1076, "sha256": "1683ad5411d493dd6a912b64a23b05a66685b8b0857968783ded5d69a5caefc9"},
+        {"path": "vocab.json", "size": 2072892, "sha256": "abe93c914993f4dd8c10a7ff9cd97e813fcd1dd28dafb539504b509d8ad6183f"},
+        {"path": "source.spm", "size": 881489, "sha256": "13dabf370542066abcfd660e72887d0ce1296a04e15913d2ec47793656434257"},
+        {"path": "target.spm", "size": 799154, "sha256": "da28ecbe4e59653b716708410b78edbd9fd639978f01002e2a8bc9319b1ee933"}
+      ],
+      "runtime_files": ["model.bin", "config.json", "shared_vocabulary.json", "source.spm", "target.spm"],
+      "disk_bytes": 247300000,
+      "direction": "he->en",
+      "license": "CC-BY-4.0"
+    },
+    "opus-mt-en-he": {
+      "version": "161fed2c-ct2int8",
+      "kind": "ct2-marian",
+      "repo": "Helsinki-NLP/opus-mt-en-he",
+      "revision": "161fed2c2ed58e3a2b3dc70c74eac679c7d4057d",
+      "_revision_note": "refs/pr/2 of the official repo: Hugging Face's safetensors conversion of the main-branch weights (b3df900a).",
+      "convert": "marian-to-ct2-int8",
+      "files": [
+        {"path": "model.safetensors", "size": 313782044, "sha256": "3203caea3edad2a566b587d87ae316c600aade931602594d4153063f820ec52f"},
+        {"path": "config.json", "size": 1381, "sha256": "b36e190a703da93920e504505f743ba90f6c19bb364a57e14167d6cc63afad9e"},
+        {"path": "vocab.json", "size": 2153795, "sha256": "cc36fc104f67548ff398155cd4022418397b0ed3ec5aaac99ec5e3557f5799a1"},
+        {"path": "source.spm", "size": 799290, "sha256": "d390d1e87cfdc0f22eeb61aa787992cd4d622bbf8f5b9ae53eef3e9fda478967"},
+        {"path": "target.spm", "size": 890322, "sha256": "fc2027ba8b1dfda75e44d91c87d203551731c56872c12b0af9b7e1b5de6cd69d"}
+      ],
+      "runtime_files": ["model.bin", "config.json", "shared_vocabulary.json", "source.spm", "target.spm"],
+      "disk_bytes": 83600000,
+      "direction": "en->he",
+      "license": "Apache-2.0"
+    }
+  }
+}

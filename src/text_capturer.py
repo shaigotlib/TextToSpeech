@@ -1,7 +1,9 @@
 import time
 import re
 import ctypes
-from typing import Dict, Any, Optional, Tuple
+import logging
+import threading
+from typing import Dict, Any, List, Optional, Tuple
 import win32clipboard
 import win32con
 import win32gui
@@ -9,12 +11,193 @@ import win32gui
 # Unique sentinel string used to detect fresh clipboard copy events
 CLIPBOARD_SENTINEL = "__READ_ALOUD_CLIPBOARD_SENTINEL_TOKEN_V2__"
 
-# Known console and terminal window class names
+# Clipboard formats whose data is NOT a plain memory block (GDI/metafile handles, owner-drawn
+# or private formats). They cannot be duplicated byte-for-byte, so they are skipped (logged).
+# Windows re-synthesizes CF_BITMAP from CF_DIB/CF_DIBV5 and CF_METAFILEPICT from
+# CF_ENHMETAFILE on demand, so images survive through their DIB/PNG forms.
+CF_BITMAP = 2
+CF_METAFILEPICT = 3
+CF_PALETTE = 9
+CF_ENHMETAFILE = 14
+CF_OWNERDISPLAY = 0x0080
+CF_DSPBITMAP = 0x0082
+CF_DSPMETAFILEPICT = 0x0083
+CF_DSPENHMETAFILE = 0x008E
+CF_PRIVATEFIRST, CF_PRIVATELAST = 0x0200, 0x02FF
+CF_GDIOBJFIRST, CF_GDIOBJLAST = 0x0300, 0x03FF
+NON_MEMORY_FORMATS = {
+    CF_BITMAP, CF_METAFILEPICT, CF_PALETTE, CF_ENHMETAFILE,
+    CF_OWNERDISPLAY, CF_DSPBITMAP, CF_DSPMETAFILEPICT, CF_DSPENHMETAFILE,
+}
+# Safety cap for a single clipboard backup (e.g. a huge screenshot in several formats).
+CLIPBOARD_BACKUP_MAX_BYTES = 256 * 1024 * 1024
+
+
+def is_copyable_format(fmt: int) -> bool:
+    """True for clipboard formats whose data is an HGLOBAL memory block we can duplicate."""
+    if fmt in NON_MEMORY_FORMATS:
+        return False
+    if CF_PRIVATEFIRST <= fmt <= CF_PRIVATELAST or CF_GDIOBJFIRST <= fmt <= CF_GDIOBJLAST:
+        return False
+    return True
+
+
+class Win32ClipboardAPI:
+    """Raw clipboard access: enumerates formats and copies each HGLOBAL's exact bytes."""
+
+    def __init__(self):
+        self._k32 = ctypes.windll.kernel32
+        self._k32.GlobalSize.restype = ctypes.c_size_t
+        self._k32.GlobalSize.argtypes = [ctypes.c_void_p]
+        self._k32.GlobalLock.restype = ctypes.c_void_p
+        self._k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        self._k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+    def open(self) -> None:
+        win32clipboard.OpenClipboard()
+
+    def close(self) -> None:
+        win32clipboard.CloseClipboard()
+
+    def formats(self) -> List[int]:
+        out, fmt = [], 0
+        while True:
+            fmt = win32clipboard.EnumClipboardFormats(fmt)
+            if not fmt:
+                return out
+            out.append(fmt)
+
+    def format_name(self, fmt: int) -> str:
+        try:
+            return win32clipboard.GetClipboardFormatName(fmt)
+        except Exception:
+            return str(fmt)
+
+    def get_bytes(self, fmt: int) -> Optional[bytes]:
+        """Exact bytes of the format's memory block, or None if the data cannot be obtained
+        (for example a delayed-rendering owner that failed to render it)."""
+        handle = win32clipboard.GetClipboardDataHandle(fmt)
+        if not handle:
+            return None
+        size = self._k32.GlobalSize(handle)
+        ptr = self._k32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.string_at(ptr, size)
+        finally:
+            self._k32.GlobalUnlock(handle)
+
+    def empty(self) -> None:
+        win32clipboard.EmptyClipboard()
+
+    def set_bytes(self, fmt: int, data: bytes) -> None:
+        # Raw bytes are copied into a new HGLOBAL by pywin32 for every format.
+        win32clipboard.SetClipboardData(fmt, data)
+
+
+# One capture at a time per process. Hotkey callbacks run on their own threads, and the Windows
+# clipboard is opened per task (not per thread): if two captures overlapped (for example
+# Ctrl+Alt+T and Ctrl+Alt+R pressed together), one thread's CloseClipboard would end the other's
+# session in the middle of its restore and the user's clipboard could be partly lost.
+_CAPTURE_LOCK = threading.Lock()
+
+# Known console and terminal window class names (their copied text may need the Hebrew
+# visual-order fix in normalize_terminal_text)
 TERMINAL_WINDOW_CLASSES = {
     "cascadia_hosting_window_class",  # Windows Terminal
     "consolewindowclass",             # Legacy cmd / powershell console
     "pseudoconsolewindow",            # ConPTY pseudoconsole
 }
+
+# ---------------------------------------------------------------------- copy strategy per host
+# In a terminal, Ctrl+C is NOT copy: it sends SIGINT / '\x03' to the running program, which makes
+# terminal programs such as Claude Code interrupt the current turn or exit. So the app never
+# sends a bare Ctrl+C to a terminal-like window. Ctrl+Insert copies the selection in Windows
+# Terminal, the classic console, VS Code's editor and Chromium/Electron apps; with no selection a
+# terminal passes it to the program as a harmless escape sequence (never an interrupt).
+COPY_CTRL_C = "ctrl+c"
+COPY_CTRL_INSERT = "ctrl+insert"
+COPY_CTRL_SHIFT_C = "ctrl+shift+c"
+
+HOST_GUI = "gui"
+HOST_TERMINAL = "terminal"
+HOST_VSCODE = "vscode"
+HOST_IDE = "ide"
+HOST_AGENT_APP = "agent-app"
+
+# Extra terminal emulators recognized by window class (lower-case).
+OTHER_TERMINAL_CLASSES = {
+    "mintty",                         # Git Bash / Cygwin / MSYS2
+    "virtualconsoleclass",            # ConEmu / Cmder
+    "org.wezfurlong.wezterm",         # WezTerm
+    "puttyconfigbox", "putty", "kitty",
+}
+# ...and by process name (lower-case, without .exe).
+TERMINAL_PROCESSES = {
+    "windowsterminal", "openconsole", "conhost", "mintty", "conemu", "conemu64", "wezterm-gui",
+    "alacritty", "tabby", "hyper", "putty", "kitty", "rio", "warp",
+}
+VSCODE_PROCESSES = {"code", "code - insiders", "codium", "vscodium", "cursor", "windsurf", "positron"}
+IDE_PROCESSES = {  # JetBrains IDEs: Ctrl+Shift+C is "Copy Path", so only Ctrl+Insert
+    "idea64", "idea", "pycharm64", "pycharm", "webstorm64", "clion64", "goland64", "rider64",
+    "phpstorm64", "rubymine64", "datagrip64", "studio64", "fleet",
+}
+AGENT_APP_PROCESSES = {"claude"}  # Claude desktop (Electron); Ctrl+Insert copies there too
+
+COPY_STRATEGIES = {
+    HOST_GUI: (COPY_CTRL_C,),
+    HOST_TERMINAL: (COPY_CTRL_INSERT,),
+    # One window, editor or integrated terminal: Ctrl+Insert copies in the editor; if nothing
+    # was copied the focus is probably the terminal, whose copy key is Ctrl+Shift+C.
+    HOST_VSCODE: (COPY_CTRL_INSERT, COPY_CTRL_SHIFT_C),
+    HOST_IDE: (COPY_CTRL_INSERT,),
+    HOST_AGENT_APP: (COPY_CTRL_INSERT,),
+}
+
+CAPTURE_ISSUE_NOTHING_COPIED = "nothing-copied-in-terminal"
+
+
+def classify_host(class_name: str, process_name: str) -> str:
+    cls = (class_name or "").lower().strip()
+    proc = (process_name or "").lower().strip()
+    if proc.endswith(".exe"):
+        proc = proc[:-4]
+    if cls in TERMINAL_WINDOW_CLASSES or cls in OTHER_TERMINAL_CLASSES or proc in TERMINAL_PROCESSES:
+        return HOST_TERMINAL
+    if proc in VSCODE_PROCESSES:
+        return HOST_VSCODE
+    if proc in IDE_PROCESSES:
+        return HOST_IDE
+    if proc in AGENT_APP_PROCESSES:
+        return HOST_AGENT_APP
+    return HOST_GUI
+
+
+def windows_terminal_copy_on_select(settings_paths: Optional[List[str]] = None) -> bool:
+    """True if Windows Terminal is configured with "copyOnSelect": true (then a selection is
+    already on the clipboard and the previous clipboard text IS the selection)."""
+    import json as _json
+    import os as _os
+
+    local = _os.environ.get("LOCALAPPDATA", "")
+    paths = settings_paths or [
+        _os.path.join(local, "Packages", "Microsoft.WindowsTerminal_8wekyb3d8bbwe", "LocalState", "settings.json"),
+        _os.path.join(local, "Packages", "Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe", "LocalState", "settings.json"),
+        _os.path.join(local, "Microsoft", "Windows Terminal", "settings.json"),
+    ]
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+        except OSError:
+            continue
+        text = re.sub(r"(?m)^\s*//.*$", "", text)  # settings.json allows comments
+        try:
+            return bool(_json.loads(text).get("copyOnSelect", False))
+        except ValueError:
+            return bool(re.search(r'"copyOnSelect"\s*:\s*true', text))
+    return False
 
 
 class TextCapturer:
@@ -22,8 +205,11 @@ class TextCapturer:
     while preserving and restoring the user's prior clipboard content.
     """
 
-    def __init__(self):
+    def __init__(self, clipboard_api: Any = None):
         self._user32 = ctypes.windll.user32
+        self._clipboard = clipboard_api if clipboard_api is not None else Win32ClipboardAPI()
+        self.last_capture_issue: Optional[str] = None
+        self.last_host: str = HOST_GUI
 
     def is_terminal_class(self, class_name: str) -> bool:
         """Check if window class belongs to a Windows Terminal or Console host."""
@@ -43,46 +229,162 @@ class TextCapturer:
         except Exception:
             return hwnd, "", ""
 
+    def get_foreground_process_name(self, hwnd: int) -> str:
+        """Executable name (e.g. 'WindowsTerminal.exe') of the process owning hwnd, or ''."""
+        try:
+            pid = ctypes.c_ulong()
+            self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            k32 = ctypes.windll.kernel32
+            h = k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(1024)
+                size = ctypes.c_ulong(1024)
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                    return buf.value.replace("/", "\\").rsplit("\\", 1)[-1]
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            pass
+        return ""
+
     def get_clipboard_text(self, retries: int = 5, delay: float = 0.02) -> Optional[str]:
         """Read current unicode text from the Windows clipboard safely."""
+        cb = self._clipboard
         for _ in range(retries):
             try:
-                win32clipboard.OpenClipboard()
-                try:
-                    if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
-                        data = win32clipboard.GetClipboardData(win32con.CF_UNICODETEXT)
-                        return data
-                    return None
-                finally:
-                    win32clipboard.CloseClipboard()
+                cb.open()
             except Exception:
                 time.sleep(delay)
+                continue
+            try:
+                if win32con.CF_UNICODETEXT not in cb.formats():
+                    return None
+                data = cb.get_bytes(win32con.CF_UNICODETEXT)
+                return self._text_from_items([(win32con.CF_UNICODETEXT, data)]) if data is not None else None
+            except Exception:
+                return None
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
         return None
 
     def set_clipboard_text(self, text: Optional[str], retries: int = 5, delay: float = 0.02) -> bool:
-        """Set unicode text into the Windows clipboard safely."""
+        """Set unicode text into the Windows clipboard safely (None empties it)."""
+        cb = self._clipboard
         for _ in range(retries):
             try:
-                win32clipboard.OpenClipboard()
-                try:
-                    win32clipboard.EmptyClipboard()
-                    if text is not None:
-                        win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
-                    return True
-                finally:
-                    win32clipboard.CloseClipboard()
+                cb.open()
             except Exception:
                 time.sleep(delay)
+                continue
+            try:
+                cb.empty()
+                if text is not None:
+                    cb.set_bytes(win32con.CF_UNICODETEXT, (text + "\x00").encode("utf-16-le"))
+                return True
+            except Exception:
+                return False
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
         return False
 
-    def backup_clipboard(self) -> Dict[str, Any]:
-        """Save current text clipboard content."""
-        return {"text": self.get_clipboard_text()}
+    def backup_clipboard(self, retries: int = 5, delay: float = 0.02) -> Dict[str, Any]:
+        """Save every clipboard format that can be duplicated (text, images as DIB/DIBV5/PNG,
+        HTML Format, Rich Text Format, file lists, ...), not only text. Formats that are GDI
+        handles, owner-drawn, private, or that fail to render are skipped and logged."""
+        cb = self._clipboard
+        for _ in range(retries):
+            try:
+                cb.open()
+            except Exception:
+                time.sleep(delay)
+                continue
+            try:
+                items: List[Tuple[int, bytes]] = []
+                skipped: List[str] = []
+                total = 0
+                for fmt in cb.formats():
+                    if not is_copyable_format(fmt):
+                        skipped.append(f"{cb.format_name(fmt)} (handle-based)")
+                        continue
+                    try:
+                        data = cb.get_bytes(fmt)
+                    except Exception as e:
+                        data = None
+                        logging.debug(f"Clipboard format {fmt} could not be read: {e!r}")
+                    if data is None:
+                        skipped.append(f"{cb.format_name(fmt)} (not renderable)")
+                        continue
+                    if total + len(data) > CLIPBOARD_BACKUP_MAX_BYTES:
+                        skipped.append(f"{cb.format_name(fmt)} (too large: {len(data)} bytes)")
+                        continue
+                    total += len(data)
+                    items.append((fmt, data))
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
+            if skipped:
+                logging.info(f"Clipboard backup skipped format(s) that cannot be duplicated: {', '.join(skipped)}")
+            return {"text": self._text_from_items(items), "formats": items, "complete": True}
+        logging.warning("Clipboard could not be opened for backup; only text will be restored.")
+        return {"text": self.get_clipboard_text(), "formats": None, "complete": False}
 
-    def restore_clipboard(self, backup: Dict[str, Any]) -> bool:
-        """Restore previously saved clipboard text content."""
-        saved_text = backup.get("text")
-        return self.set_clipboard_text(saved_text)
+    @staticmethod
+    def _text_from_items(items: List[Tuple[int, bytes]]) -> Optional[str]:
+        for fmt, data in items:
+            if fmt == win32con.CF_UNICODETEXT:
+                text = data.decode("utf-16-le", errors="replace")
+                return text.split("\x00", 1)[0]
+        return None
+
+    def restore_clipboard(self, backup: Dict[str, Any], retries: int = 5, delay: float = 0.02) -> bool:
+        """Restore everything saved by backup_clipboard (an empty backup empties the clipboard)."""
+        items = backup.get("formats")
+        if items is None:  # partial (text-only) backup
+            return self.set_clipboard_text(backup.get("text"))
+        # The whole restore (open, empty, set every format, close) is one transaction: if any
+        # format fails (e.g. error 1418 "Thread does not have a clipboard open" because another
+        # program took the clipboard mid-restore) the transaction is retried from the start, so
+        # the user never ends up with a partial clipboard.
+        cb = self._clipboard
+        failed: List[str] = []
+        for _ in range(retries):
+            try:
+                cb.open()
+            except Exception:
+                time.sleep(delay)
+                continue
+            failed = []
+            try:
+                cb.empty()
+                for fmt, data in items:
+                    try:
+                        cb.set_bytes(fmt, data)
+                    except Exception as e:
+                        failed.append(f"{fmt} ({e!r})")
+            except Exception as e:
+                failed.append(f"empty ({e!r})")
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
+            if not failed:
+                return True
+            logging.debug(f"Clipboard restore incomplete, retrying: {failed}")
+            time.sleep(delay)
+        if failed:
+            logging.warning(f"Clipboard format(s) could not be restored: {', '.join(failed)}")
+        return False
 
     def clean_text(self, text: Optional[str]) -> str:
         """Strip trailing/leading whitespace and non-printable control characters."""
@@ -134,46 +436,36 @@ class TextCapturer:
             return False
         return any(c.isalnum() for c in text)
 
-    def simulate_copy(self, is_terminal: bool = False) -> None:
-        """Release physically held hotkeys and trigger application copy sequence via native Win32 input."""
+    def release_hotkey_keys(self) -> None:
+        """Release the physically held hotkey keys (Ctrl, Alt, Shift, R, T) before sending our
+        own keys, so the target app sees a clean copy shortcut."""
         KEYEVENTF_KEYUP = 0x0002
-        VK_R = 0x52
-        VK_MENU = 0x12     # Alt
-        VK_SHIFT = 0x10
-        VK_CONTROL = 0x11
-        VK_C = 0x43
+        for vk in (0x52, 0x54, 0x12, 0x10, 0x11):  # R, T, Alt, Shift, Ctrl
+            self._user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.02)
 
+    def send_copy_keys(self, combo: str) -> None:
+        """Send one copy shortcut. Never called with Ctrl+C for terminal-like hosts."""
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x0001, 0x0002
+        VK_CONTROL, VK_SHIFT, VK_C, VK_INSERT = 0x11, 0x10, 0x43, 0x2D
+        keys = {
+            COPY_CTRL_C: [(VK_CONTROL, 0), (VK_C, 0)],
+            COPY_CTRL_INSERT: [(VK_CONTROL, 0), (VK_INSERT, KEYEVENTF_EXTENDEDKEY)],
+            COPY_CTRL_SHIFT_C: [(VK_CONTROL, 0), (VK_SHIFT, 0), (VK_C, 0)],
+        }[combo]
         try:
-            # Release all physical modifier keys involved in Ctrl+Alt+R
-            for vk in (VK_R, VK_MENU, VK_SHIFT, VK_CONTROL):
-                self._user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+            for vk, flags in keys:
+                self._user32.keybd_event(vk, 0, flags, 0)
             time.sleep(0.02)
-
-            if is_terminal:
-                # In Windows Terminal, Ctrl+Shift+C copies selection without aborting
-                self._user32.keybd_event(VK_CONTROL, 0, 0, 0)
-                self._user32.keybd_event(VK_SHIFT, 0, 0, 0)
-                self._user32.keybd_event(VK_C, 0, 0, 0)
-                time.sleep(0.02)
-                self._user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
-                self._user32.keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0)
-                self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-                time.sleep(0.02)
-                # Fallback standard Ctrl+C
-                self._user32.keybd_event(VK_CONTROL, 0, 0, 0)
-                self._user32.keybd_event(VK_C, 0, 0, 0)
-                time.sleep(0.02)
-                self._user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
-                self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-            else:
-                # Standard Windows copy shortcut across Notepad, Chrome, Word, Outlook, etc.
-                self._user32.keybd_event(VK_CONTROL, 0, 0, 0)
-                self._user32.keybd_event(VK_C, 0, 0, 0)
-                time.sleep(0.02)
-                self._user32.keybd_event(VK_C, 0, KEYEVENTF_KEYUP, 0)
-                self._user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+            for vk, flags in reversed(keys):
+                self._user32.keybd_event(vk, 0, flags | KEYEVENTF_KEYUP, 0)
         except Exception:
             pass
+
+    def simulate_copy(self, is_terminal: bool = False, combo: Optional[str] = None) -> None:
+        """Release the hotkey keys and send a copy shortcut (Ctrl+Insert for terminals)."""
+        self.release_hotkey_keys()
+        self.send_copy_keys(combo or (COPY_CTRL_INSERT if is_terminal else COPY_CTRL_C))
 
     def get_selected_text(self, timeout_ms: int = 400) -> str:
         """Capture highlighted text across the active application window:
@@ -184,41 +476,56 @@ class TextCapturer:
         5. Polls clipboard for newly copied content.
         6. Restores original clipboard.
         7. Returns the captured text.
+        Captures are serialized process-wide (see _CAPTURE_LOCK).
         """
+        with _CAPTURE_LOCK:
+            return self._capture_selected_text(timeout_ms)
+
+    def _capture_selected_text(self, timeout_ms: int) -> str:
+        self.last_capture_issue = None
         backup = self.backup_clipboard()
         hwnd, class_name, _ = self.get_foreground_window_info()
-        is_terminal = self.is_terminal_class(class_name)
+        process_name = self.get_foreground_process_name(hwnd) if hwnd else ""
+        host = classify_host(class_name, process_name)
+        self.last_host = host
+        is_terminal = self.is_terminal_class(class_name)  # Hebrew visual-order fix applies
+        combos = COPY_STRATEGIES[host]
+        logging.debug(f"Capture: window class={class_name!r} process={process_name!r} host={host} keys={combos}")
 
         # Set sentinel marker so we can distinguish freshly copied text from pre-existing
         self.set_clipboard_text(CLIPBOARD_SENTINEL)
         time.sleep(0.02)
 
-        # Trigger application copy
-        self.simulate_copy(is_terminal=is_terminal)
-
-        # Poll for new content arriving in clipboard
-        start = time.time()
-        timeout_sec = timeout_ms / 1000.0
         selected = ""
-
-        while (time.time() - start) < timeout_sec:
-            time.sleep(0.03)
-            copied = self.get_clipboard_text()
-            if copied and copied != CLIPBOARD_SENTINEL:
-                selected = copied
+        self.release_hotkey_keys()
+        per_try = (timeout_ms / 1000.0) / max(1, len(combos))
+        for combo in combos:
+            self.send_copy_keys(combo)
+            start = time.time()
+            while (time.time() - start) < per_try:
+                time.sleep(0.03)
+                copied = self.get_clipboard_text()
+                if copied and copied != CLIPBOARD_SENTINEL:
+                    selected = copied
+                    break
+            if selected:
                 break
 
         # Always restore the original clipboard
         self.restore_clipboard(backup)
 
-        # Fallback for Windows Terminal with "Copy on select":
-        if not selected and is_terminal and backup.get("text"):
-            prev = backup["text"]
+        # Windows Terminal with "copyOnSelect": the selection is already the clipboard text.
+        if (not selected and host == HOST_TERMINAL and class_name.lower() == "cascadia_hosting_window_class"
+                and windows_terminal_copy_on_select()):
+            prev = backup.get("text")
             if prev and prev != CLIPBOARD_SENTINEL and self.has_speakable_content(prev):
                 selected = prev
 
         cleaned = self.clean_text(selected)
         if not self.has_speakable_content(cleaned):
+            if host != HOST_GUI:
+                self.last_capture_issue = CAPTURE_ISSUE_NOTHING_COPIED
+                logging.info(f"Nothing could be copied from this {host} window ({process_name or class_name}).")
             return ""
 
         # Normalize terminal visual Hebrew order if copied from console/terminal

@@ -138,15 +138,22 @@ class _ClipSession:
         self.finished = not open_ended
         self.lock = threading.Lock()  # guards text/chunks appends of open-ended sessions
         self.t0 = time.perf_counter()
+        self.base_word_index = 0  # document word index of the first word of `text`
 
 
 class StreamHandle:
     """Feeds text into an open-ended read (used by Ctrl+Alt+T: translated sentences are
-    appended as they are produced while earlier ones are already playing)."""
+    appended as they are produced while earlier ones are already playing).
+
+    Word navigation during the stream does not end it: the engine moves the handle to the new
+    read that starts at the seek point (see SpeechEngine.seek_and_play), so text appended later
+    still lands in the read that is playing. `text` is always the whole translated text."""
 
     def __init__(self, engine: "SpeechEngine", session: _ClipSession):
         self._engine = engine
         self._session = session
+        self._prefix = ""  # text before the current session's start (after a seek)
+        self._lock = threading.Lock()
 
     @property
     def cancelled(self) -> bool:
@@ -154,17 +161,22 @@ class StreamHandle:
 
     @property
     def text(self) -> str:
-        return self._session.text
+        return self._prefix + self._session.text
 
     def append(self, text: str) -> bool:
-        return self._engine._append_to_session(self._session, text)
+        with self._lock:
+            return self._engine._append_to_session(self._session, text)
 
     def finish(self) -> None:
-        with self._session.lock:
-            self._session.finished = True
+        with self._lock:
+            with self._session.lock:
+                self._session.finished = True
 
     def timings(self) -> Dict[str, float]:
         return dict(self._session.timings)
+
+    def _owns(self, session: Optional[_ClipSession]) -> bool:
+        return session is not None and session is self._session and not session.finished
 
 
 class SpeechEngine:
@@ -212,6 +224,7 @@ class SpeechEngine:
         self._cache_lock = threading.Lock()
         self._session: Optional[_ClipSession] = None
         self._session_lock = threading.Lock()
+        self._stream: Optional[StreamHandle] = None  # the latest Ctrl+Alt+T stream
         self._worker: Optional[threading.Thread] = None
         self.last_session_timings: Dict[str, float] = {}
 
@@ -482,6 +495,11 @@ class SpeechEngine:
         self._last_word_index = clamped_idx
         char_offset = doc.get_char_offset_for_word_index(clamped_idx)
 
+        # A Ctrl+Alt+T translation is still streaming in: continue the stream from the seek
+        # point instead of ending it (otherwise the untranslated rest would be dropped).
+        if self._seek_within_stream(doc, clamped_idx):
+            return True
+
         # Hebrew / bilingual document (local clip pipeline)
         if self.uses_clip_pipeline(doc.raw_text):
             self.stop()
@@ -500,6 +518,28 @@ class SpeechEngine:
                 pass
             self._voice.Speak(slice_text, SVS_PURGE_BEFORE_SPEAK | SVS_FLAGS_ASYNC)
         self._is_paused = False
+        return True
+
+    def _seek_within_stream(self, doc: Any, word_index: int) -> bool:
+        handle = self._stream
+        if handle is None:
+            return False
+        with handle._lock:  # no append can slip between reading the text and moving the stream
+            old = self._session
+            if not handle._owns(old):
+                return False
+            full = handle.text
+            if not full.startswith(doc.raw_text):
+                return False  # the document is not this stream's text
+            char_offset = doc.get_char_offset_for_word_index(word_index)
+            new = self._build_session(full[char_offset:], word_index)
+            new.open_ended, new.finished = True, False
+            handle._session = new
+            handle._prefix = full[:char_offset]
+            self.stop()  # ends the old read only; the handle already points at the new one
+            self._activate(new, async_mode=True)
+        self._last_word_index = word_index
+        logging.info(f"Seek to word {word_index} inside a translation that is still streaming.")
         return True
 
     # ------------------------------------------------------------------ synthesis
@@ -560,7 +600,9 @@ class SpeechEngine:
     def _build_session(self, text: str, base_word_index: int) -> _ClipSession:
         chunks = self.plan_chunks(text)
         word_starts, word_counts = self._plan_word_ranges(text, chunks, base_word_index)
-        return _ClipSession(text, chunks, word_starts, word_counts)
+        session = _ClipSession(text, chunks, word_starts, word_counts)
+        session.base_word_index = base_word_index
+        return session
 
     def _activate(self, session: _ClipSession, async_mode: bool) -> None:
         self._fresh_executor_if_busy()
@@ -585,8 +627,10 @@ class SpeechEngine:
         self._sapi_base_char_offset = 0
         self._last_word_index = 0
         session = _ClipSession("", [], [], [], open_ended=True)
+        handle = StreamHandle(self, session)
+        self._stream = handle
         self._activate(session, async_mode=True)
-        return StreamHandle(self, session)
+        return handle
 
     def _append_to_session(self, session: _ClipSession, text: str) -> bool:
         text = (text or "").strip()
@@ -602,7 +646,7 @@ class SpeechEngine:
             shifted = [
                 SpeechChunk(c.lang, c.text, c.char_start + offset, c.char_end + offset, c.break_after) for c in planned
             ]
-            starts, counts = self._plan_word_ranges(full, shifted, 0)
+            starts, counts = self._plan_word_ranges(full, shifted, session.base_word_index)
             session.text = full
             session.chunks.extend(shifted)
             session.word_starts.extend(starts)

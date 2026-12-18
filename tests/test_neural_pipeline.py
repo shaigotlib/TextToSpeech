@@ -386,6 +386,42 @@ class TestStreamedSession(unittest.TestCase):
         self.assertTrue(engine.resume())
         self.assertTrue(engine.wait_until_done(3))
 
+    def _seek_mid_stream(self, first, second, seek_word):
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=300)
+        stream = engine.start_stream()
+        stream.append(first)
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        # Ctrl+Alt+Right/Left while the rest is still being translated:
+        self.assertTrue(engine.seek_and_play(TextDocument(stream.text), seek_word))
+        self.assertFalse(stream.cancelled)  # the stream continues in the new read
+        self.assertTrue(stream.append(second))  # a later translated piece still lands
+        stream.finish()
+        self.assertTrue(engine.wait_until_done(5))
+        return engine, stream
+
+    def test_seek_during_a_streamed_translation_keeps_the_rest(self):
+        engine, stream = self._seek_mid_stream("אחת שתיים שלוש ארבע חמש.", "שש שבע שמונה.", 2)
+        self.assertEqual(self.mci.played, ["אחת שתיים שלוש ארבע חמש.", "שלוש ארבע חמש.", "שש שבע שמונה."])
+        self.assertEqual(stream.text, "אחת שתיים שלוש ארבע חמש. שש שבע שמונה.")
+        doc = TextDocument(stream.text)
+        self.assertEqual(doc.spans[engine.get_last_word_index()].text, "שש")  # absolute word index
+
+    def test_seek_during_a_streamed_english_translation_keeps_the_rest(self):
+        # Translated English is pure English: it must stay in the stream, not switch to SAPI.
+        engine, stream = self._seek_mid_stream("One two three four five.", "Six seven eight.", 3)
+        self.assertEqual(self.mci.played, ["One two three four five.", "four five.", "Six seven eight."])
+        self.assertEqual(TextDocument(stream.text).spans[engine.get_last_word_index()].text, "Six")
+
+    def test_seek_after_the_stream_finished_is_a_normal_seek(self):
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=30)
+        stream = engine.start_stream()
+        stream.append("שלום עולם.")
+        stream.finish()
+        self.assertTrue(engine.wait_until_done(3))
+        self.assertTrue(engine.seek_and_play(TextDocument(stream.text), 1))
+        self.assertTrue(engine.wait_until_done(3))
+        self.assertEqual(self.mci.played[-1], "עולם.")
+
     def test_stream_word_indexes_are_absolute(self):
         engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=20)
         stream = engine.start_stream()
@@ -400,3 +436,45 @@ class TestStreamedSession(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTranslateThenNavigate(unittest.TestCase):
+    """Ctrl+Alt+T, then Ctrl+Alt+Right while later sentences are still being translated: the
+    translation must keep going and its later sentences must still be spoken."""
+
+    make_engine = TestNeuralPipeline.make_engine
+    wait_for = TestNeuralPipeline.wait_for
+
+    def test_navigation_mid_translation_does_not_drop_later_sentences(self):
+        from unittest import mock
+
+        from src.read_aloud_service import ReadAloudService
+
+        engine = self.make_engine(FakeSynth(delay=0.0), clip_ms=400)
+        gate = threading.Event()
+
+        class SlowTranslator:
+            def is_installed(self):
+                return True
+
+            def translate_stream(self, text, source, target, cancelled=lambda: False):
+                yield "אחת שתיים שלוש ארבע."
+                gate.wait(5)  # the second sentence is still being translated
+                if not cancelled():
+                    yield "חמש שש שבע."
+
+        capturer = mock.MagicMock()
+        capturer.get_selected_text.return_value = "One two three four. Five six seven."
+        capturer.has_speakable_content.return_value = True
+        service = ReadAloudService(engine=engine, capturer=capturer, hotkey_mgr=mock.MagicMock(),
+                                   feedback_beeps=False, translator=SlowTranslator(),
+                                   keyboard_language_fn=lambda: "he", debounce_delay=0.01)
+        worker = threading.Thread(target=service.on_translate_pressed, daemon=True)
+        worker.start()
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        service._apply_word_navigation(+1)  # Ctrl+Alt+Right, while sentence 2 is pending
+        gate.set()
+        worker.join(5)
+        self.assertTrue(engine.wait_until_done(5))
+        self.assertIn("חמש שש שבע.", self.mci.played)
+        self.assertEqual(service.get_current_doc().raw_text, "אחת שתיים שלוש ארבע. חמש שש שבע.")

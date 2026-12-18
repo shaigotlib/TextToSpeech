@@ -132,7 +132,11 @@ foreach ($path in $now.entries.Keys) {
     $size = Get-Size $path
     $line = "{0,10:N1} MB  {1}" -f ($size / 1MB), $path
     if (Matches-Any $name $OurPatterns) { $fail += $line }
-    elseif ((Matches-Any $name $PythonPatterns) -or $path -like "*\Programs\Python*") { $pythonKept += $line }
+    elseif ((Matches-Any $name $PythonPatterns) -or $path -like "*\Programs\Python*" -or
+            ($name -eq "Programs" -and @(Get-ChildItem -LiteralPath $path -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "Python" }).Count -eq 0)) {
+        $pythonKept += $line
+    }
+    elseif ($name -eq "Package Cache") { $pythonKept += ($line + "   (Windows installer cache, used to uninstall Python later)") }
     else { $noise += $line }
 }
 foreach ($name in $now.run_values.Keys) {
@@ -142,7 +146,13 @@ foreach ($py in $now.pip.Keys) {
     $prevNames = @()  # (not $before: PowerShell names are case-insensitive and -Before is a switch)
     if ($old.pip.PSObject.Properties.Name -contains $py) { $prevNames = @($old.pip.$py) }
     $new = @($now.pip[$py] | Where-Object { $prevNames -notcontains $_ })
-    if ($old.pip.PSObject.Properties.Name -contains $py -and $new.Count -gt 0) {
+    if (-not ($old.pip.PSObject.Properties.Name -contains $py)) {
+        # A Python that did not exist before (installed by the Read Aloud installer): it is kept,
+        # but every package the installer added to it must be gone again.
+        $new = @($new | Where-Object { @("pip", "setuptools", "wheel") -notcontains $_ })
+        $pythonKept += "  (Python installed since the snapshot: $py)"
+    }
+    if ($new.Count -gt 0) {
         $fail += "  pip       $py : packages added and not removed: $($new -join ', ')"
     }
 }

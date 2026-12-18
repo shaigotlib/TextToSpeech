@@ -298,6 +298,10 @@ class GemmaTranslator(Translator):
 
     def close(self) -> None:
         self.server.stop()
+        try:
+            atexit.unregister(self.close)  # re-created after each idle unload: don't accumulate
+        except Exception:
+            pass
 
 
 def gemma_factory(models, settings: Optional[Dict] = None) -> Optional[Translator]:

@@ -87,6 +87,26 @@ class TestSpeedChangeMidClip(SpeedTestBase):
         # Heard within ~0.5 s, long before the 2 s clip would have ended.
         self.assertLess(switched_after, 0.8)
 
+    def test_switch_does_not_wait_behind_an_old_speed_prefetch(self):
+        """The next chunk's old-speed synthesis is still running (it cannot be interrupted):
+        the re-synthesized rest of the playing clip must not queue behind it."""
+
+        class SlowSecondChunk(RateSynth):
+            def __call__(self, lang, text, rate):
+                if text.startswith("תשע") and rate == 0:
+                    time.sleep(3.0)  # old-speed prefetch of chunk 2
+                return super().__call__(lang, text, rate)
+
+        engine = self.make_engine(SlowSecondChunk(), ramp=(8, 8, 8))
+        engine.speak(HEBREW_8 + " תשע עשר אחת-עשרה שתים-עשרה", async_mode=True)
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 1))
+        time.sleep(0.4)  # chunk 2 is being prefetched at the old speed now
+        t_change = time.perf_counter()
+        engine.set_rate(10)
+        self.assertTrue(self.wait_for(lambda: len(self.mci.played) == 2, 3.0))
+        self.assertLess(time.perf_counter() - t_change, 1.0)
+        engine.stop()
+
     def test_word_tracking_continues_correctly_after_the_switch(self):
         engine = self.make_engine(RateSynth())
         doc = TextDocument(HEBREW_8)

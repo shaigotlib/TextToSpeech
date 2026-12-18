@@ -769,6 +769,9 @@ class SpeechEngine:
                         for fut, _ in futures.values():
                             fut.cancel()
                         futures.clear()  # chunk indices after the playing one have shifted
+                        # An old-speed synthesis may still be running (it cannot be interrupted):
+                        # do not let the new-speed remainder queue behind it.
+                        self._fresh_executor_if_busy()
                         if session.prepared is not None:
                             self._close_clip(session.prepared)
                             session.prepared = None

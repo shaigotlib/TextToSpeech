@@ -1007,6 +1007,7 @@ if ($listAfter.ExitCode -eq 0 -and $listAfter.Stdout) {
             if ($c.installed) {
                 $installedComponents += $c.name
                 foreach ($d in $c.model_dirs) { $componentDirs += (Join-Path $ModelsRoot $d) }
+                foreach ($d in $c.data_paths) { $componentDirs += (Join-Path $DataRoot $d) }  # runtime data (e.g. the diagram self-test)
             }
         }
     } catch {}

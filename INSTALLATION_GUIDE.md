@@ -1,179 +1,109 @@
-# Read Aloud Desktop Utility - Installation & User Guide
+# Read Aloud Desktop Utility - Installation Guide
 
-A lightweight background Windows utility that reads aloud any selected text across your applications whenever you press **`Ctrl + Alt + R`**.
+A lightweight background Windows utility that reads aloud any selected text with **`Ctrl + Alt + R`**, and translates it between Hebrew and English and reads the translation with **`Ctrl + Alt + T`**. Everything runs on your computer: the app makes no network calls. Only the installer downloads anything, and only what you approve.
 
----
-
-## 🚀 Key Features
-
-- **Global Shortcuts (Consistent `Ctrl + Alt` Family):**
-  - **`Ctrl + Alt + R`**: Read selected text aloud / Stop speech.
-  - **`Ctrl + Alt + Space`**: Pause / Resume ongoing speech.
-  - **`Ctrl + Alt + Up`**: Increase speech speed (+1).
-  - **`Ctrl + Alt + Down`**: Decrease speech speed (-1).
-  - **`Ctrl + Alt + Right`**: Skip one word forward (active while reading; accumulates multi-clicks).
-  - **`Ctrl + Alt + Left`**: Move back one word and re-read it (active while reading; accumulates multi-clicks).
-  - **`Ctrl + Alt + \`**: **Toggle Shortcut Passthrough Mode** — When toggled, all tool shortcuts (such as `Ctrl+Alt+R`, `Ctrl+Alt+Space`, etc.) are released and passed directly to your focused application so they can be handled by it. Pressing `Ctrl + Alt + \` again restores capturing so `Ctrl+Alt+R` reads text aloud again.
-  - **Zero App Interference:** Arrow navigation shortcuts (`Ctrl+Alt+Left/Right`) are dynamically hooked **only while reading text** and automatically released back to VS Code and other applications when reading is not active, or via "Release Navigation Keys" in the tray menu.
-- **Laptop Lid / Sleep & Wake Robustness:** Uses the native Windows kernel `RegisterHotKey` subsystem together with automatic `WM_POWERBROADCAST` (sleep/wake/resume) and `WM_WTSSESSION_CHANGE` (screen lock/unlock/logon) listeners. Closing your laptop lid, sleeping, or locking will never break the hotkeys — they are verified and re-registered upon opening and unlocking.
-- **Bilingual Hebrew & English Support with Native Pronunciation:**
-  - **Automatic Language Detection:** Seamlessly handles pure Hebrew, pure English, and mixed Hebrew/English sentences.
-  - **Fluent Hebrew Speech (sentence-sized chunks, no gaps):** When Hebrew text is included, the engine reads it with Microsoft's online neural voices (needs internet; see **Privacy & Internet Use** below) in natural sentence/clause sized chunks with continuous prosody. The first chunk is kept short so speech starts in about 1-1.5 seconds; the next chunks are synthesized in the background while the current one plays and are handed off seamlessly (the silence that neural clips carry at their end is trimmed). Slow or failed network requests are automatically retried and duplicated, and text you re-read is served from a small in-memory cache. Stop (`Ctrl+Alt+R`), Pause (`Ctrl+Alt+Space`), Speed (`Ctrl+Alt+Up/Down`, applied from the next chunk) and Word Navigation (`Ctrl+Alt+Left/Right`) stay responsive at all times.
-  - **Soft "working" sound:** While Hebrew speech is being prepared and nothing is playing yet (or if the network stalls between chunks), a quiet, gentle tick repeats about once a second so you know the tool is busy. It stops the moment speech starts, and immediately on Stop, Pause, or any error.
-  - **Native English Pronunciation inside Hebrew text:** Mixed text is split into language runs: English runs (technical words, product names, shortcuts like `Ctrl + Alt + R`) are spoken by a native English online neural voice (`Jenny`) and Hebrew runs by the natural Hebrew neural voice (`Hila`), in the original reading order. Symbols and numbers stay with the words around them (so `Ctrl + Alt + R` is read as one English phrase), and language switches inside a sentence are joined with only a very short pause.
-  - **PowerShell / Terminal Visual Reversal Correction:** Windows PowerShell and console windows store Hebrew text in visual left-to-right buffer order. The tool detects when text is captured from terminal/console windows and restores the true right-to-left logical reading order while keeping standard GUI apps (Notepad, Chrome, Teams, Outlook, Word) 100% untouched.
-- **Universal Application Support:**
-  - **PowerShell / Windows Terminal / CMD**
-  - **Notepad & Notepad++**
-  - **Microsoft Outlook** (both Classic and New Outlook emails)
-  - **Web Browsers:** Google Chrome, Microsoft Edge
-  - **Microsoft Office:** Word, Excel, PowerPoint
-  - **Collaboration:** Microsoft Teams, Slack
-  - Any standard Windows window or text field.
-- **Toggle to Stop:** Pressing **`Ctrl + Alt + R`** again while speech is playing immediately cancels and stops speech.
-- **Audible Feedback:**
-  - If you press read without any text selected, a subtle chime sounds.
-  - Pressing Speed Up/Down gives an immediate confirmation click/tone.
-- **Clipboard Safe:** Captures highlighted text without overwriting or losing your previous clipboard contents.
-- **Privacy & Internet Use (what stays on your computer):**
-  - **Pure English text is 100% local and offline:** It is spoken by the built-in Windows speech synthesis (SAPI5) and is never sent anywhere. No cloud keys, no fees, no internet needed. The same applies to text with only numbers, punctuation or symbols (no Hebrew letters).
-  - **Hebrew and mixed Hebrew/English text is sent online:** Whenever the selected text contains a Hebrew letter, the whole selection, including its English words, numbers and symbols, is sent to Microsoft's online neural voice service (through the `edge-tts` library) to be spoken by the natural `Hila` / `Jenny` voices. This needs an internet connection, and that text leaves your computer. Don't read Hebrew text aloud with this tool if you're not comfortable sending it to Microsoft.
-  - **Without internet:** If the online voice service can't be reached when a Hebrew/mixed read starts, the tool retries (the soft "working" sound plays meanwhile; usually a couple of seconds, up to about a minute if the network hangs instead of failing) and then reads the text with the local Windows SAPI5 voice instead. The standard Windows voices are English-only and make no sound for Hebrew words, so you'll hear only the English words and numbers unless a Hebrew SAPI5 voice is installed. If the connection drops in the middle of a read, the parts that can't be fetched are skipped silently, with no notice. See [Known Limitations](README.md#known-limitations). If the `edge-tts` package isn't installed, all text, Hebrew included, is read by the local SAPI5 voice.
-- **Zero-Distraction Background Execution:** Runs silently via `pythonw.exe` without an open terminal window.
-- **Automatic Startup:** Starts automatically every time your laptop restarts or you log in.
+For the full feature list, shortcuts, privacy details and known limitations, see the [README](README.md).
 
 ---
 
-## 🛠️ Quick Installation (1-Click)
+## 1. Requirements
+
+- Windows 10 or 11.
+- Python 3.10 or newer (the installer offers to install it if it is missing).
+- About 10 MB for the app itself, plus the optional components you choose (below).
+- Internet access **during installation only** (for Python packages and the optional models you choose). After that the app works fully offline.
+
+---
+
+## 2. Install
 
 ### Option A: Double-Click (Easiest)
-Simply double-click **`install.bat`** in this folder. It automatically bypasses PowerShell execution policies and configures everything.
+Double-click **`install.bat`** in the project folder. It bypasses PowerShell execution policies for this one run and walks you through everything.
 
 ### Option B: PowerShell
-1. Open **PowerShell** in this project directory:
+1. Open **PowerShell** in the project folder, for example:
    ```powershell
-   cd "C:\Users\shai.gotlib\AI Prompts Projects\TextToSpeach"
+   cd "$HOME\TextToSpeech"
    ```
-
-2. Run the automated installer:
+2. Run the installer:
    ```powershell
    .\install.ps1
    ```
-   *(If prompted about script execution, run: `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
+   *(If script execution is blocked: `powershell -ExecutionPolicy Bypass -File .\install.ps1`)*
 
-The script will:
-- **Empty Computer Support (Zero-Dependency Initial Setup)**: If Python is not installed at all, the installer detects this, clearly explains that Python 3.10+ is required, and asks your permission: `"Would you like to install Python 3.10 now? [Y/n]"`. Upon approval, it installs Python automatically via `winget` or downloads the official installer directly from python.org. If declined, it exits cleanly without making any system changes.
-- **Older Python Detection & Upgrade Prompt**: If an older Python version (such as Python 3.8 or 3.9) is installed, the installer detects that it is below the minimum required version (3.10), explains why (for async neural speech and typing support), and asks your permission: `"Would you like to install/upgrade to Python 3.10+ alongside your existing Python? [Y/n]"`. It will never upgrade or replace your Python environment without explicit user approval.
-- **Dependency Verification & Permission**: Checks for required Python packages (`pywin32`, `edge-tts`). If any are missing, it asks permission before installing them via pip.
-- **Windows Speech Engine Check**: Verifies that Windows Speech Synthesis (SAPI5) voices are available.
-- **Dual-Layer Auto-Start**: Configures auto-start via both the Windows Startup folder (`shell:startup`) and User Registry Run key (`HKCU\...\Run`).
-- **Running Instance Management**: Terminates any previous instances cleanly before starting the updated service.
-- **Optional Updates**: Supports `.\install.ps1 -UpdateDependencies` to check and prompt for updating existing packages.
+### What the installer does, step by step
 
----
+1. **Python**: finds Python 3.10+; if it is missing or older, it asks before installing Python 3.10 (via `winget`, or the official python.org installer). It never replaces your existing Python.
+2. **pip and `pywin32`**: checks them and asks before installing anything missing.
+3. **Windows voices**: checks that the Windows speech engine (SAPI5) has voices.
+4. **Optional offline components**: for each one it shows what it does, the download size, the disk size, the extra Python packages and the license, then asks you:
 
-## 🏃 Manual Launch & Management Scripts
+   | Component | What it adds | Download | On disk | Default answer |
+   |---|---|---|---|---|
+   | `hebrew-voice` | Natural Hebrew voice (Piper "shaul" + renikud pronunciation model). Without it Hebrew is read by the Windows voice Asaf. | 84 MB | ~195 MB (models 81 MB + onnxruntime/numpy) | Yes |
+   | `translation` | `Ctrl+Alt+T` translation Hebrew ↔ English (Opus-MT). Without it, `Ctrl+Alt+T` says "Translation is not installed." | 798 MB (converted on your computer to 331 MB) | ~390 MB (models 316 MB + ctranslate2/sentencepiece) | Yes |
+   | `translation-gemma` | Higher-quality English → Hebrew translation (TranslateGemma-4B, run by a local llama.cpp helper). Needs `translation`. Uses about **4.6 GB of RAM** while translating (released after 10 idle minutes), and speech starts about **3-6 s** after `Ctrl+Alt+T` instead of about 1 s. | 2.5 GB | ~2.6 GB | **No** |
 
-- **Start Utility (One-Click Launch)**:
-  - Double-click **`start.bat`** (or run `pythonw main.pyw` in PowerShell).
-  - Starts the background service immediately without an open console window.
-- **Stop Specific Running Instance (Without Uninstalling)**:
-  - Double-click **`stop.bat`** (or run `.\stop.ps1` in PowerShell).
-  - Stops any currently active Read Aloud processes immediately.
-  - Leaves auto-start and shortcuts intact so it still runs automatically after reboot.
-- **Uninstall / Clean Removal (Stop & Remove from Startup)**:
-  - Double-click **`uninstall.bat`** (or run `.\uninstall.ps1` in PowerShell).
-  - Terminates all running instances, removes the Startup folder shortcut (`ReadAloudTTS.lnk`), and deletes the `HKCU\...\Run` registry key so it will no longer launch automatically on reboot.
+   Every file is downloaded from a pinned source (a fixed Hugging Face commit, or the llama.cpp GitHub release) and verified against a sha256 checksum before use. Models go to `%LOCALAPPDATA%\TextToSpeech\models\<name>-<version>\`. If a download fails, the app still installs and works without that component.
+5. **Deploys the app** to `%LOCALAPPDATA%\ReadAloudTTS` and sets up **auto-start** (Startup folder shortcut `ReadAloudTTS.lnk` and the `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` key).
+6. **Restarts** any running instance with the new version.
 
----
+### Adding or changing components later
+Run `install.bat` again. Installed components are shown as "Already installed"; answer **Yes** for any you want to add.
 
-## 🔄 How Automatic Launch on Laptop Restart Works
-
-When you install, the utility configures dual-layer startup protection:
-1. **Startup Folder Shortcut**: `ReadAloudTTS.lnk` in:
-   ```
-   %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\ReadAloudTTS.lnk
-   ```
-2. **Registry Autostart Key**:
-   ```
-   HKCU\Software\Microsoft\Windows\CurrentVersion\Run -> ReadAloudTTS
-   ```
-
-Every time you log into Windows or reboot your laptop, Windows automatically starts the utility silently using `pythonw.exe` without popping up any black console windows. A single-instance mutex prevents duplicate background instances from running simultaneously.
-
-To verify or view your Startup folder at any time:
-1. Press `Win + R` on your keyboard.
-2. Type `shell:startup` and press Enter.
-3. You will see `ReadAloudTTS.lnk` present and enabled.
+### Unattended installs
+- `.\install.ps1 -NonInteractive` approves the required steps but **never downloads optional components**.
+- Choose components explicitly: `.\install.ps1 -NonInteractive -Components hebrew-voice,translation` (or `-Components none`).
+- `.\install.ps1 -UpdateDependencies` offers to update already-installed Python packages.
 
 ---
 
-## 🎧 How to Use
+## 3. Check that it works
 
-1. **Highlight / Select Text** in any application:
-   - In **PowerShell / Terminal**: Select text with your mouse.
-   - In **Outlook**: Highlight text in any received email or draft.
-   - In **Notepad / Notepad++**: Select lines or words.
-   - In **Chrome / Edge / Teams / Slack**: Highlight any chat message or webpage text.
-2. **Press `Ctrl + Alt + R`**: The computer reads the selected text aloud immediately.
-3. **Pause / Resume**: Press **`Ctrl + Alt + Space`** to pause speech at any moment, and press it again to resume right where it left off.
-4. **Adjust Speed**:
-   - Press **`Ctrl + Alt + Up`** to speed up speech on the fly.
-   - Press **`Ctrl + Alt + Down`** to slow down speech on the fly.
-5. **Navigate Words (Forward & Backward)**:
-   - Press **`Ctrl + Alt + Right`** to skip one word forward.
-   - Press **`Ctrl + Alt + Left`** to move back one word and re-read it.
-   - **Sequence of Clicks**: Rapid successive clicks accumulate automatically (e.g. 3 rapid clicks = jump 3 words forward or backward) without stuttering or restarting audio repeatedly.
-   - **Persistent Re-reading**: Even after speech completes or is stopped, you can press **`Ctrl + Alt + Left`** to move back word-by-word into the previously read text up until a new text selection is captured.
-   - **Bilingual Parity**: Word navigation works identically in Hebrew and English.
-6. **Stop Speech**: If you want to interrupt or stop speech completely, press **`Ctrl + Alt + R`** again.
-7. **Toggle Passthrough to Focused Application (`Ctrl + Alt + \`)**:
-   - If your active application (IDE, terminal, text editor) uses `Ctrl + Alt + R` or any other tool shortcut, press **`Ctrl + Alt + \`**.
-   - A descending dual-tone chime confirms that **Passthrough Mode is ON**. All shortcuts (except `Ctrl + Alt + \`) are released immediately and handled directly by your focused application.
-   - Press **`Ctrl + Alt + \`** again whenever you want to return to text-to-speech reading mode. An ascending dual-tone chime confirms that capturing is active again.
+1. Select some text in any app and press **`Ctrl + Alt + R`**.
+2. Select an English sentence, switch your keyboard to Hebrew, and press **`Ctrl + Alt + T`**: you should hear it in Hebrew.
+3. `read_aloud.log` in `%LOCALAPPDATA%\ReadAloudTTS` records which Hebrew voice (Piper or Asaf) and which translator were loaded.
+
+If Hebrew sounds robotic, the `hebrew-voice` component isn't installed (or failed to load): Asaf is being used. If you hear "No Hebrew voice is installed.", add the Windows Hebrew voice in **Settings → Time & language → Speech → Add voices**, or install the `hebrew-voice` component.
 
 ---
 
-## ⚙️ System Tray Controls
+## 4. Start, stop and auto-start
 
-Look at your Windows taskbar system tray (bottom-right corner, near the clock):
-- You will see the **Read Aloud** tray icon.
-- **Right-click** the icon to open the menu:
-  - **Disable / Enable Hotkeys (Passthrough Mode)**: Toggle between passing hotkeys to applications vs reading aloud (equivalent to `Ctrl + Alt + \`).
-  - **Test Speech**: Plays a quick test greeting.
-  - **Speech Speed**: Switch between Slower (-3), Normal (0), and Faster (+3).
-  - **Release Navigation Keys**: Instantly unhooks the arrow keys and clears reading state, giving full control back to VS Code.
-  - **Exit**: Cleanly shuts down the utility.
-
-## 🔧 Troubleshooting
-
-If the utility ever stops responding (for example, after your laptop resumes from prolonged deep sleep or **Hibernate** mode):
-1. **Quick Restart**:
-   - Double-click **`stop.bat`** (or run `.\stop.ps1` in PowerShell).
-   - Then double-click **`start.bat`** (or run `pythonw main.pyw`).
-   - The tool will immediately reload and re-register all hotkeys.
-2. **Reboot**:
-   - If a background process or audio device was locked by Windows during hibernation, simply rebooting your computer will cleanly launch the tool fresh on startup.
-3. **Check Passthrough Mode**:
-   - If `Ctrl + Alt + R` is passing keystrokes directly to your application without reading, you may have accidentally toggled Passthrough Mode on. Press **`Ctrl + Alt + \`** to switch capturing back on (or right-click the system tray icon and click **Enable Hotkeys**).
+- **Start**: double-click `start.bat` (or run `pythonw main.pyw`).
+- **Stop without uninstalling**: double-click `stop.bat` (or run `.\stop.ps1`). Auto-start stays configured.
+- **Auto-start** uses both the Startup folder shortcut and the registry Run key; a single-instance lock prevents duplicates. To see the shortcut: `Win + R` → `shell:startup`.
 
 ---
 
-## 🗑️ How to Uninstall
+## 5. Optional settings
 
-To remove the utility from auto-startup, stop any running instances, and clean the application directory:
-```powershell
-.\uninstall.ps1
+Advanced options live in `%LOCALAPPDATA%\TextToSpeech\settings.json` (all keys optional; restart the app after editing). For example, to keep an installed TranslateGemma unused:
+```json
+{"translation_gemma_enabled": false}
 ```
+The available keys and their defaults are listed in `src/settings.py`.
 
 ---
 
-## ⚖️ License & Disclaimer
+## 6. Uninstall
 
-This project is licensed under a strict **Free Non-Commercial License** (see `LICENSE` for the complete legal text):
-- **Free for Use**: You are free to use, modify, and share this tool for personal and educational non-commercial purposes.
-- **Strictly Non-Commercial**: Charging money, selling, or commercializing this software or its derivative works is strictly prohibited.
-- **No Liability / As-Is**: The software is provided **"AS IS" WITHOUT WARRANTY OF ANY KIND**. The author assumes **no responsibility or liability** for any issues, malfunctions, or results arising from the use of this software. Each user uses it entirely at their own risk.
+Double-click **`uninstall.bat`** (or run `.\uninstall.ps1`). It stops the app, removes the auto-start shortcut and registry key, deletes `%LOCALAPPDATA%\ReadAloudTTS`, and deletes the downloaded models in `%LOCALAPPDATA%\TextToSpeech`. Python and the pip packages are left in place.
+
+---
+
+## 7. Troubleshooting
+
+- **Hotkeys stopped working after hibernate**: run `stop.bat`, then `start.bat` (or reboot).
+- **`Ctrl+Alt+R` / `Ctrl+Alt+T` go to the app instead of reading**: Passthrough Mode is on. Press `Ctrl + Alt + \` again (or use the tray icon's **Enable Hotkeys**).
+- **`Ctrl+Alt+T` inserts ™ in Word / opens "Surround with" in JetBrains IDEs**: press `Ctrl + Alt + \` to hand the shortcut to that app, and again to take it back.
+- **"Translation is not installed."**: run `install.bat` again and choose the `translation` component.
+
+---
+
+## ⚖️ License
+
+The project itself is free for **non-commercial** use (see `LICENSE`). The optional models have their own licenses, listed in the README. In particular the Piper Hebrew voice is **non-commercial only, under the IPBC terms (no political or broadcast use)**, Opus-MT is CC-BY-4.0 / Apache-2.0, and TranslateGemma is under the Gemma Terms of Use.
 
 ---
 

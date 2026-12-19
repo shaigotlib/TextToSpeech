@@ -2,7 +2,7 @@
 """
 Read Aloud Desktop Utility (main.pyw)
 Runs quietly in the background without a console window.
-Listens for Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+I, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, Ctrl+Alt+Right, and Ctrl+Alt+Left across any active Windows application.
+Listens for Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, Ctrl+Alt+Right, and Ctrl+Alt+Left across any active Windows application.
 Everything (speech, translation, image labels and diagram descriptions) runs locally: the app
 makes no network calls (the optional local model helpers are reached on 127.0.0.1 only).
 """
@@ -34,16 +34,14 @@ enforce_offline_environment()  # before any model library is imported
 from src.read_aloud_service import ReadAloudService
 from src.tray_icon import TrayIcon
 
-MUTEX_NAME = "Local\\ReadAloudTTS_SingleInstance_Mutex_v3"
+from src import single_instance
 
 
 def acquire_single_instance_mutex():
-    """Ensure only one instance runs at a time using a named Win32 mutex."""
-    kernel32 = ctypes.windll.kernel32
-    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    last_error = kernel32.GetLastError()
-    # 183 = ERROR_ALREADY_EXISTS
-    if last_error == 183:
+    """Ensure only one instance runs at a time (a named Win32 mutex, released by Windows when the
+    holder exits or crashes, so a crash never blocks the next start)."""
+    handle = single_instance.acquire()
+    if handle is None:
         logging.warning("Another instance of Read Aloud is already running. Exiting duplicate.")
         sys.exit(0)
     return handle
@@ -120,8 +118,7 @@ def main():
             service.stop()
         except Exception:
             pass
-        if mutex_handle:
-            ctypes.windll.kernel32.CloseHandle(mutex_handle)
+        single_instance.release(mutex_handle)
 
 
 if __name__ == "__main__":

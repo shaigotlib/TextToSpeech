@@ -30,7 +30,7 @@ Translate = Callable[[str, str, str], Optional[str]]
 
 WORDS = {
     LANG_EN: {
-        "diagram": "Diagram.", "image": "Image.", "text": "Image with text.",
+        "diagram": "Diagram.", "image": "Image.", "text": "Image with text.", "small_image": "Small image.",
         "connections": "Connections:", "leads_to": "{src} leads to {dst}", "labeled": ", labeled {label}",
         "labels": "Image with labels: {labels}", "no_labels": "Image.",
         # Said while the type is not known yet: neutral (the result then starts with its type).
@@ -43,7 +43,7 @@ WORDS = {
         "cant_describe": "Couldn't describe this image.",
     },
     LANG_HE: {
-        "diagram": "תרשים.", "image": "תמונה.", "text": "תמונה עם טקסט.",
+        "diagram": "תרשים.", "image": "תמונה.", "text": "תמונה עם טקסט.", "small_image": "תמונה קטנה.",
         "connections": "חיבורים:", "leads_to": "{src} מוביל אל {dst}", "labeled": ", בתווית {label}",
         "labels": "תמונה עם התוויות: {labels}", "no_labels": "תמונה.",
         "describing": "מתאר תמונה...", "still_working": "עדיין עובד על התמונה.",
@@ -236,7 +236,8 @@ def localize(desc, language: str, translate: Optional[Translate] = None, transla
     if language == LANG_HE:
         summary = HEBREW_GLOSS.sub(lambda m: m.group(1), summary)
     summary = translate_sentences(summary, LANG_EN, language, translate, labels=labels)
-    head = w["diagram"] if desc.kind == "diagram" else w["image"]
+    head = w["diagram"] if desc.kind == "diagram" else (
+        w["small_image"] if getattr(desc, "small", False) else w["image"])  # a thumbnail: said so
     parts = [head, _sentence(summary) if summary else ""]
     if desc.connections:
         parts.append(w["connections"] + " " + connections_text(desc.connections, language))

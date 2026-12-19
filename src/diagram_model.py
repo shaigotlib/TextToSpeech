@@ -69,6 +69,14 @@ COMBINED_PROMPT = (
     "If PHOTO: write one line 'Summary:' with one or two sentences in English describing it."
 )
 
+# Added for pictures smaller than UPSCALE_BELOW (thumbnails, e.g. Google Images results): they are
+# enlarged before describing, and the model is told so (measured on 250 px thumbnails: never just
+# the TYPE line, and a little more detail on tables and photos).
+SMALL_HINT = (
+    "\nThis picture is a small, low-resolution thumbnail that was enlarged: it may be blurry. Describe what you "
+    "can see anyway (at least one sentence); never answer with the TYPE line alone."
+)
+
 OCR_HINT = (
     "\nAn OCR program already read the text in this image (it may contain mistakes, missing words or a wrong "
     "order, especially on busy backgrounds):\n<<<\n{ocr}\n>>>\nIf the image is TEXT, use the OCR text to get "

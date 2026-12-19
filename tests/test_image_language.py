@@ -190,6 +190,7 @@ class FakeModel:
         self.device = device
         self.answers = list(answers)
         self.calls = []
+        self.prompts = []
         self.stops = []
         self.budgets = []
 
@@ -198,6 +199,7 @@ class FakeModel:
 
     def describe_raw(self, media, data, cancelled=None, prompt="", max_tokens=0, stop=None):
         self.calls.append((max(image_size(data)), "OCR program already read" in prompt))
+        self.prompts.append(prompt)
         self.stops.append(stop)
         self.budgets.append(max_tokens)
         return self.answers.pop(0)
@@ -293,6 +295,32 @@ class TestEngineRouting(unittest.TestCase):
         model = FakeModel("cuda", [DIAGRAM_ANSWER])
         self.engine(model, None).describe(img(1, 257, 249), [], Token())
         self.assertEqual(model.calls[0][0], 768)  # 257 px thumbnail sent at 768 px
+
+    def test_thumbnails_get_the_low_res_hint_and_are_called_small(self):
+        """Google Images thumbnail (257x249, the live report): enlarged, told it is a thumbnail,
+        and a photo is announced as 'Small image.' / 'תמונה קטנה.'."""
+        from src.diagram_model import SMALL_HINT
+
+        model = FakeModel("cuda", ["TYPE: PHOTO\nSummary: A cat on a sofa."])
+        desc = self.engine(model, "").describe(img(1, 257, 249), [], Token())
+        self.assertIn(SMALL_HINT, model.prompts[0])
+        self.assertTrue(desc.small)
+        self.assertEqual(localize(desc, LANG_EN), "Small image. A cat on a sofa.")
+        self.assertEqual(localize(desc, LANG_HE, None), "תמונה קטנה. A cat on a sofa.")
+
+    def test_full_size_pictures_get_no_thumbnail_hint(self):
+        from src.diagram_model import SMALL_HINT
+
+        model = FakeModel("cuda", ["TYPE: PHOTO\nSummary: A cat."])
+        desc = self.engine(model, "").describe(img(1, 900, 620), [], Token())
+        self.assertNotIn(SMALL_HINT, model.prompts[0])
+        self.assertFalse(desc.small)
+        self.assertEqual(localize(desc, LANG_EN), "Image. A cat.")
+
+    def test_small_diagrams_and_text_keep_their_type(self):
+        model = FakeModel("cuda", [DIAGRAM_ANSWER])
+        desc = self.engine(model, None).describe(img(1, 224, 249), [], Token())
+        self.assertTrue(localize(desc, LANG_EN).startswith("Diagram."))
 
     def test_large_pictures_are_not_enlarged(self):
         model = FakeModel("cuda", [DIAGRAM_ANSWER])

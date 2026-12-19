@@ -53,6 +53,7 @@ class EngineDescription:
     connections: List[Tuple[str, str, str]] = field(default_factory=list)  # diagram arrows, labels as written
     text_lines: List[str] = field(default_factory=list)  # text images: transcription, in reading order
     visual: str = ""  # text images: one English sentence about a picture, if any
+    small: bool = False  # described from a small picture (a thumbnail): said as "Small image."
 
     def spoken(self) -> str:
         """English wording (kept for callers that don't localize)."""
@@ -216,8 +217,8 @@ class LocalModelEngine(DescriptionEngine):
         description prompt at 1024 px, and is an EngineError("empty") only if that is empty too
         (the reader then says so: it is never silent)."""
         from src.diagram_model import (
-            COMBINED_PROMPT, INPUT_EDGE, MAX_TOKENS, OCR_HINT, PROMPT, TEXT_EDGE, TEXT_MAX_TOKENS, DescribeCancelled,
-            parse_combined,
+            COMBINED_PROMPT, INPUT_EDGE, MAX_TOKENS, OCR_HINT, PROMPT, SMALL_HINT, TEXT_EDGE, TEXT_MAX_TOKENS,
+            DescribeCancelled, parse_combined,
         )
 
         import time
@@ -249,10 +250,12 @@ class LocalModelEngine(DescriptionEngine):
             t0 = time.perf_counter()
             hint = self._ocr_hint(image)
             timings.append(f"ocr {time.perf_counter() - t0:.1f}s")
-            hinted = COMBINED_PROMPT + (OCR_HINT.format(ocr=hint) if hint else "")
+            small = 0 < max(image.width or 0, image.height or 0) < UPSCALE_BELOW
+            combined = COMBINED_PROMPT + (SMALL_HINT if small else "")
+            hinted = combined + (OCR_HINT.format(ocr=hint) if hint else "")
             # Without a hint stage 1 is also the final transcription of a text picture: give it room.
             t1 = time.perf_counter()
-            result = parse_combined(ask(INPUT_EDGE, COMBINED_PROMPT, MAX_TOKENS if hint else TEXT_MAX_TOKENS))
+            result = parse_combined(ask(INPUT_EDGE, combined, MAX_TOKENS if hint else TEXT_MAX_TOKENS))
             stage1 = time.perf_counter() - t1
             if result.kind == "text" and hint:
                 if callable(note):
@@ -266,7 +269,7 @@ class LocalModelEngine(DescriptionEngine):
                 # Nothing usable (for example only 'TYPE: PHOTO'): ask once more, the other way -
                 # the plain description prompt at the other resolution.
                 logging.info("Diagram model gave an empty answer; asking once more with the description prompt.")
-                result = parse_combined(ask(TEXT_EDGE, PROMPT, MAX_TOKENS))
+                result = parse_combined(ask(TEXT_EDGE, PROMPT + (SMALL_HINT if small else ""), MAX_TOKENS))
             logging.info(f"Diagram model stages ({'cuda' if gpu else 'cpu'}, {result.kind}): {', '.join(timings)}.")
         except EngineError:
             raise
@@ -277,12 +280,12 @@ class LocalModelEngine(DescriptionEngine):
         if result.kind == "text":
             if not result.text_lines:
                 raise EngineError("empty")
-            return EngineDescription("text", text_lines=result.text_lines, visual=result.visual)
+            return EngineDescription("text", text_lines=result.text_lines, visual=result.visual, small=small)
         parsed = result.parsed
         if not parsed.summary and not parsed.connections:
             raise EngineError("empty")
         return EngineDescription(parsed.kind, summary=parsed.summary, connections=list(parsed.connections),
-                                 details="" if parsed.connections else parsed.extra)
+                                 details="" if parsed.connections else parsed.extra, small=small)
 
     def reset(self) -> None:
         with self._lock:

@@ -116,8 +116,9 @@ class ModelManager:
             models = self.component_models(component)
         except KeyError:
             return False
+        imports = self.manifest["components"][component].get("verify_imports", [])
         if not models:
-            # pip-only component (e.g. image-labels): installed when its modules can be imported.
-            imports = self.manifest["components"][component].get("verify_imports", [])
+            # pip-only component: installed when its modules can be imported.
             return bool(imports) and all(_importable(m) for m in imports)
-        return all(self.model_dir(m) is not None for m in models)
+        # Models AND their Python packages (for example Tesseract's models need tesserocr).
+        return all(self.model_dir(m) is not None for m in models) and all(_importable(m) for m in imports)

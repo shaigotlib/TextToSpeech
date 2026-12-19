@@ -164,9 +164,12 @@ def _scaled(w: int, h: int, max_edge: int) -> Tuple[int, int]:
     return max(1, round(w * scale)), max(1, round(h * scale))
 
 
-def prepare_for_upload(img: ImageData, max_edge: int = MAX_LONG_EDGE) -> Optional[Tuple[str, bytes]]:
-    """(media_type, bytes) ready for the online description, or None if the image cannot be
-    converted (for example EMF vector pictures)."""
+def prepare_for_upload(img: ImageData, max_edge: int = MAX_LONG_EDGE,
+                       upscale_below: int = 0) -> Optional[Tuple[str, bytes]]:
+    """(media_type, bytes) ready for the description model, or None if the image cannot be
+    converted (for example EMF vector pictures). Pictures whose long edge is under
+    ``upscale_below`` are enlarged to ``max_edge``: the vision model reads a 250 px thumbnail
+    far better enlarged (measured: Hebrew labels and flyer text right instead of invented)."""
     try:
         from PIL import Image  # optional; installed together with the online component
     except Exception:
@@ -176,10 +179,12 @@ def prepare_for_upload(img: ImageData, max_edge: int = MAX_LONG_EDGE) -> Optiona
             with Image.open(io.BytesIO(img.data)) as im:
                 im.load()
                 w, h = im.size
-                if img.fmt in UPLOADABLE and max(w, h) <= max_edge:
+                small = 0 < max(w, h) < upscale_below
+                if img.fmt in UPLOADABLE and max(w, h) <= max_edge and not small:
                     return MEDIA_TYPES[img.fmt], img.data
-                if max(w, h) > max_edge:
-                    im = im.resize(_scaled(w, h, max_edge), Image.LANCZOS)
+                if max(w, h) > max_edge or small:
+                    k = max_edge / max(w, h)
+                    im = im.resize((max(1, round(w * k)), max(1, round(h * k))), Image.LANCZOS)
                 if im.mode not in ("RGB", "RGBA", "L", "LA"):
                     im = im.convert("RGBA" if "A" in im.mode or im.mode == "P" else "RGB")
                 out = io.BytesIO()

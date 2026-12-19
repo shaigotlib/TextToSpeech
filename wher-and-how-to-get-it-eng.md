@@ -84,7 +84,7 @@ The script will automatically:
 
 ## 🖼️ Images and Diagrams (`Ctrl + Alt + R`, `Ctrl + Alt + T`)
 
-- Images inside a selection copied from **Word or Outlook** are read in place. Without the diagram model you hear their labels: "Image with labels: A, B, C." (Windows OCR, optional `image-labels` component), and once per read "Diagram reading is not installed.".
+- Images inside a selection copied from **Word or Outlook** are read in place. Without the diagram model you hear their labels: "Image with labels: A, B, C." (Tesseract OCR, Hebrew and English, optional `image-labels` component), and once per read "Diagram reading is not installed.".
 - **Optional diagram reading (offline, default No in the installer, about 3.5 GB):** a local AI model (Qwen3.5-4B) with Tesseract OCR recognizes each picture and reads it:
   - a picture that is **mostly text** (an HR flyer, an announcement, a screenshot): "Image with text." and **all its text** in reading order, in its own languages, with dates, times, phone numbers and links exact;
   - a **diagram**: "Diagram.", a short summary, then every connection ("Start leads to Read user input. Input valid? leads to Show error, labeled No."), labels as written;

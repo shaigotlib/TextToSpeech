@@ -532,7 +532,8 @@ class ReadAloudService:
                 if img is not None:
                     if not img.too_small:
                         logging.info(f"{hotkey} without a selection: describing the image under the pointer "
-                                     f"({img.width}x{img.height}, {language}).")
+                                     f"({img.width}x{img.height}, {language}; process={self._diagnostics_context()[0] or '-'} "
+                                     f"class={self._diagnostics_context()[1] or '-'}).")
                         self._describe_single_image(img, language, translate_text)
                         return True
         watcher = self._clipboard_watcher

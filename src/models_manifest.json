@@ -82,28 +82,23 @@
       "default": false
     },
     "image-labels": {
-      "title": "Image label reading (offline, Windows OCR)",
-      "description": "Reads the text labels of images and diagrams in your selection on this computer ('Image with labels: A, B, C'), using the OCR built into Windows, and finds pictures on web pages and in PDF viewers on screen (UI Automation). Nothing is sent anywhere.",
-      "models": [],
+      "title": "Image label reading (offline, Tesseract OCR: Hebrew and English)",
+      "description": "Reads the text in images and diagrams in your selection on this computer ('Image with labels: A, B, C'), in Hebrew and English, with Tesseract OCR, and finds pictures on web pages and in PDF viewers on screen (UI Automation). Nothing is sent anywhere.",
+      "models": [
+        "tessdata-best-heb-eng"
+      ],
       "packages": [
-        "winrt-runtime",
-        "winrt-Windows.Foundation",
-        "winrt-Windows.Foundation.Collections",
-        "winrt-Windows.Globalization",
-        "winrt-Windows.Graphics.Imaging",
-        "winrt-Windows.Media.Ocr",
-        "winrt-Windows.Storage.Streams",
-        "comtypes"
+        "pillow",
+        "comtypes",
+        "tesserocr==2.13.0"
       ],
       "verify_imports": [
-        "winrt.windows.media.ocr",
-        "winrt.windows.graphics.imaging",
-        "winrt.windows.storage.streams",
-        "winrt.windows.globalization",
-        "comtypes"
+        "PIL",
+        "comtypes",
+        "tesserocr"
       ],
-      "pip_download_mb": 2,
-      "license_note": "Python projections for Windows APIs (pywinrt): MIT. comtypes: MIT. Windows OCR and UI Automation are part of Windows.",
+      "pip_download_mb": 25,
+      "license_note": "Tesseract OCR engine and tessdata_best models: Apache-2.0; tesserocr binding: MIT. comtypes: MIT. Pillow: MIT-CMU (HPND). UI Automation is part of Windows.",
       "default": true
     },
     "diagram-reading": {

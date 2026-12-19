@@ -40,6 +40,7 @@ WORDS = {
         "failed": "Image description failed.", "not_installed": "Diagram reading is not installed.",
         "off": "Diagram reading is off. Reading labels only.",
         "labels_not_installed": "Image label reading is not installed.",
+        "cant_describe": "Couldn't describe this image.",
     },
     LANG_HE: {
         "diagram": "תרשים.", "image": "תמונה.", "text": "תמונה עם טקסט.",
@@ -51,6 +52,7 @@ WORDS = {
         "failed": "תיאור התמונה נכשל.", "not_installed": "קריאת תרשימים אינה מותקנת.",
         "off": "קריאת תרשימים כבויה. מקריא רק את התוויות.",
         "labels_not_installed": "קריאת תוויות בתמונות אינה מותקנת.",
+        "cant_describe": "לא הצלחתי לתאר את התמונה.",
     },
 }
 

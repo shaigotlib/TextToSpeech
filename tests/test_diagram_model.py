@@ -326,12 +326,19 @@ class TestComponents(unittest.TestCase):
                 self.assertGreater(f["size"], 0)
         self.assertNotIn("Vulkan".lower(), json.dumps(self.manifest).lower().replace("vulkan or", ""))
 
-    def test_image_labels_is_a_pip_only_component(self):
-        mm = ModelManager(root=tempfile.gettempdir(), manifest=self.manifest)
-        with mock.patch("src.model_manager._importable", return_value=False):
-            self.assertFalse(mm.is_component_installed("image-labels"))
+    def test_image_labels_needs_tesseract_and_its_models(self):
+        """image-labels = Tesseract (tesserocr + the pinned heb/eng models), no Windows OCR."""
+        mm = ModelManager(root=tempfile.mkdtemp(), manifest=self.manifest)
+        self.addCleanup(shutil.rmtree, mm.root, True)
+        self.assertEqual(self.manifest["components"]["image-labels"]["models"], ["tessdata-best-heb-eng"])
         with mock.patch("src.model_manager._importable", return_value=True):
+            self.assertFalse(mm.is_component_installed("image-labels"))  # models missing
+        with mock.patch("src.model_manager._importable", return_value=True), \
+                mock.patch.object(mm, "model_dir", return_value=mm.root):
             self.assertTrue(mm.is_component_installed("image-labels"))
+        with mock.patch("src.model_manager._importable", return_value=False), \
+                mock.patch.object(mm, "model_dir", return_value=mm.root):
+            self.assertFalse(mm.is_component_installed("image-labels"))  # tesserocr missing
 
     def test_installer_list_reports_eligibility_and_prompt_fields(self):
         sys.path.insert(0, os.path.join(BASE_DIR, "tools"))

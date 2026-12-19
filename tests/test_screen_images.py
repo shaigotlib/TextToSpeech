@@ -271,6 +271,33 @@ class TestUiaBackendWithMockedTree(unittest.TestCase):
             self.assertIsNone(b.image_at(900, 50))  # not over any image
 
 
+    def test_windows_photos_picture_without_image_element(self):
+        """Photos shows the picture as a Custom element (599x665 for a 900x1000 file) inside
+        'MediaViewerPage', with no Image element at all: the element under the pointer is used."""
+        window = El(50032, "hebrew_flowchart.png", hwnd=5151)
+        viewer = El(50026, "MediaViewerPage", (4, 82, 1916, 799), parent=window)
+        picture = El(50025, "", (660, 108, 1259, 773), parent=viewer)
+        window.children = [viewer]
+        viewer.children = [picture]
+        b = self.backend(None, window, hit=picture)
+        with mock.patch("src.screen_images.root_window", side_effect=lambda h: h):
+            window.CurrentNativeWindowHandle = 5151
+            found = b.image_at(950, 400)
+            self.assertEqual(found.rect, (660, 108, 1259, 773))
+            self.assertEqual(found.hwnd, 5151)
+            b = self.backend(None, window, hit=viewer)  # pointer on the dark background
+            self.assertIsNone(b.image_at(100, 400))
+
+    def test_small_viewer_elements_are_not_pictures(self):
+        window = El(50032, "x.png", hwnd=5151)
+        viewer = El(50026, "MediaViewerPage", (0, 0, 1900, 800), parent=window)
+        button = El(50000, "Zoom", (10, 10, 42, 42), parent=viewer)
+        window.children = [viewer]
+        with mock.patch("src.screen_images.root_window", side_effect=lambda h: h):
+            window.CurrentNativeWindowHandle = 5151
+            self.assertIsNone(self.backend(None, window, hit=button).image_at(20, 20))
+
+
 # ---------------------------------------------------------------------------------- merging
 def screen_found(names, text=""):
     return SelectionImages([ScreenImage(n, (0, 0, 300, 200), hwnd=1, position=i) for i, n in enumerate(names)], text)

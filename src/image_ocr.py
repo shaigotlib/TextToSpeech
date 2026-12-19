@@ -1,9 +1,10 @@
-"""Offline label readout for images: Windows' built-in OCR (Windows.Media.Ocr, English).
+"""Offline label readout for images: Tesseract OCR (Hebrew + English), on this computer.
 
-Used whenever online diagram reading is off, not set up, offline or failing: the listener hears
-"Image with labels: A, B, C." (or just "Image." when no text is found). Runs entirely on this
-computer, in ~20-50 ms per diagram. Needs the small ``winrt-Windows.Media.Ocr`` family of Python
-projection packages (installed with the app); without them every image is simply "Image.".
+Used when diagram reading is off, not installed or fails: the listener hears "Image with labels:
+A, B, C." (or just "Image." when no text is found). Uses the ``tesserocr`` wheel and the pinned
+``tessdata_best`` Hebrew + English models (src/text_ocr.py), installed with the optional
+"image-labels" and "diagram-reading" components. Windows' own OCR is no longer used: it has no
+Hebrew and needed the separate ``winrt-*`` packages.
 """
 
 import logging
@@ -15,94 +16,55 @@ MAX_LABELS = 12
 MAX_LABEL_CHARS = 60
 
 
-def _wait(op):
-    """Result of a WinRT async operation, blocking (call from a worker thread, not an STA)."""
-    return op.get()
+class TesseractLabels:
+    """The OCR behind "Image with labels: ...": available() and lines(image_bytes)."""
 
-
-class WindowsOcr:
-    def __init__(self, language: str = "en-US"):
-        self.language = language
-        self._engine = None
+    def __init__(self, models=None, ocr_factory=None):
+        self._models = models
+        self._ocr_factory = ocr_factory  # () -> TesseractOcr-like or None (tests)
+        self._ocr = None
+        self._checked = False
         self._lock = threading.Lock()
-        self._unavailable_logged = False
 
-    def _get_engine(self):
-        if self._engine is not None:
-            return self._engine
-        from winrt.windows.globalization import Language
-        from winrt.windows.media.ocr import OcrEngine
+    def _get(self):
+        with self._lock:
+            if not self._checked:
+                self._checked = True
+                try:
+                    if self._ocr_factory is not None:
+                        self._ocr = self._ocr_factory()
+                    else:
+                        from src.model_manager import ModelManager
+                        from src.text_ocr import tesseract_for
 
-        engine = OcrEngine.try_create_from_language(Language(self.language))
-        if engine is None:
-            engine = OcrEngine.try_create_from_user_profile_languages()
-        if engine is None:
-            raise RuntimeError("no Windows OCR language is installed")
-        self._engine = engine
-        return engine
+                        self._ocr = tesseract_for(self._models or ModelManager())
+                except Exception as e:
+                    logging.warning(f"Tesseract could not be loaded: {e!r}")
+                    self._ocr = None
+                if self._ocr is None:
+                    logging.warning("Image label reading is not installed (Tesseract OCR with Hebrew and English): "
+                                    "images are announced without labels.")
+            return self._ocr
 
     def available(self) -> bool:
-        try:
-            with self._lock:
-                self._get_engine()
-            return True
-        except Exception as e:
-            self._log_unavailable(e)
-            return False
-
-    def _log_unavailable(self, e: Exception) -> None:
-        if not self._unavailable_logged:
-            self._unavailable_logged = True
-            logging.warning(f"Windows OCR is not available, images are announced without labels: {e!r}")
+        return self._get() is not None
 
     def lines(self, image_bytes: bytes) -> List[str]:
-        """Recognized text lines in reading order (top to bottom, left to right)."""
-        try:
-            from winrt.windows.graphics.imaging import BitmapDecoder
-            from winrt.windows.media.ocr import OcrEngine
-            from winrt.windows.storage.streams import DataWriter, InMemoryRandomAccessStream
-
-            with self._lock:
-                engine = self._get_engine()
-            stream = InMemoryRandomAccessStream()
-            writer = DataWriter(stream)
-            writer.write_bytes(image_bytes)
-            _wait(writer.store_async())
-            _wait(writer.flush_async())
-            writer.detach_stream()
-            stream.seek(0)
-            decoder = _wait(BitmapDecoder.create_async(stream))
-            limit = OcrEngine.max_image_dimension
-            if decoder.pixel_width > limit or decoder.pixel_height > limit:
-                logging.info("Image is larger than the OCR limit; announced without labels.")
-                return []
-            bitmap = _wait(decoder.get_software_bitmap_async())
-            result = _wait(engine.recognize_async(bitmap))
-        except Exception as e:
-            self._log_unavailable(e)
+        """Recognized text lines in reading order (Hebrew lines in logical order)."""
+        ocr = self._get()
+        if ocr is None:
             return []
-        found = []
-        for line in result.lines:
-            words = list(line.words)
-            if not words:
-                continue
-            x = min(w.bounding_rect.x for w in words)
-            y = min(w.bounding_rect.y for w in words)
-            h = max(w.bounding_rect.height for w in words)
-            found.append((y, x, h, line.text))
-        # Group lines whose tops are within half a line height into the same row.
-        found.sort(key=lambda t: (t[0], t[1]))
-        rows, current, row_y = [], [], None
-        for y, x, h, text in found:
-            if row_y is not None and y - row_y > max(4.0, h * 0.5):
-                rows.append(current)
-                current = []
-            if not current:
-                row_y = y
-            current.append((x, text))
-        if current:
-            rows.append(current)
-        return [text for row in rows for _, text in sorted(row)]
+        try:
+            return [l for l in ocr.text(image_bytes).splitlines() if l.strip()]
+        except Exception as e:
+            logging.warning(f"Tesseract failed on an image: {e!r}")
+            return []
+
+    def close(self) -> None:
+        with self._lock:
+            ocr, self._ocr, self._checked = self._ocr, None, False
+        if ocr is not None and hasattr(ocr, "close"):
+            ocr.close()
 
 
 def labels_from_lines(lines: List[str]) -> List[str]:

@@ -13,7 +13,7 @@ fallback and the no-network guarantee - is engine-independent (src/image_descrip
 src/read_aloud_service.py).
 
 Engines:
-- OcrLabelsEngine: Windows OCR labels ("Image with labels: A, B."). Always the fallback.
+- OcrLabelsEngine: Tesseract OCR labels (Hebrew + English) ("Image with labels: A, B."). Always the fallback.
 - LocalModelEngine ("local"): Qwen3.5-4B via a local llama-server helper (src/diagram_model.py),
   from the optional "diagram-reading" component (+ "diagram-reading-cuda" for NVIDIA GPUs).
 """
@@ -30,8 +30,8 @@ ENGINE_OFF = "off"
 ENGINE_LOCAL = "local"
 
 NOTICE_NOT_INSTALLED = "Diagram reading is not installed."
-# Qwen3.5 with reasoning off writes its answer, a stray '</think>', then the answer again.
-STOP_SEQUENCES = ["</think>"]
+# Pictures smaller than this (thumbnails, small web pictures) are enlarged before describing.
+UPSCALE_BELOW = 512
 TEXT_STAGE_FACTOR = 1.5
 TEXT_STAGE_MARGIN_S = 10.0
 
@@ -212,11 +212,12 @@ class LocalModelEngine(DescriptionEngine):
            hint (character error 0.03, dates/times/numbers exact). The reader is told (note
            "text") so it waits up to TEXT_IMAGE_WAIT_SECONDS.
         GPU: 2-6 s per picture. CPU: ~20 s for stage 1, ~30 s more for a text picture.
-        Generation stops at the stray '</think>' after which Qwen repeats its answer (halves the
-        time; measured 45/46 replies put the answer first)."""
+        Small pictures are enlarged first; an empty answer is asked once more with the plain
+        description prompt at 1024 px, and is an EngineError("empty") only if that is empty too
+        (the reader then says so: it is never silent)."""
         from src.diagram_model import (
-            COMBINED_PROMPT, INPUT_EDGE, MAX_TOKENS, OCR_HINT, TEXT_EDGE, TEXT_MAX_TOKENS, DescribeCancelled,
-            final_answer, parse_combined,
+            COMBINED_PROMPT, INPUT_EDGE, MAX_TOKENS, OCR_HINT, PROMPT, TEXT_EDGE, TEXT_MAX_TOKENS, DescribeCancelled,
+            parse_combined,
         )
 
         import time
@@ -225,17 +226,19 @@ class LocalModelEngine(DescriptionEngine):
         timings = []
 
         def ask(edge: int, prompt: str, max_tokens: int):
-            prepared = prepare_for_upload(image, max_edge=edge)
+            prepared = prepare_for_upload(image, max_edge=edge, upscale_below=UPSCALE_BELOW)
             if prepared is None:
                 raise EngineError("unsupported", f"image format {image.fmt}")
             t0 = time.perf_counter()
             raw = model.describe_raw(prepared[0], prepared[1], cancelled=cancelled, prompt=prompt,
-                                     max_tokens=max_tokens, stop=STOP_SEQUENCES)
-            if not final_answer(raw):  # the rare reply that starts with '</think>': ask once more
-                raw = model.describe_raw(prepared[0], prepared[1], cancelled=cancelled, prompt=prompt,
-                                         max_tokens=max_tokens)
+                                     max_tokens=max_tokens)
             timings.append(f"{edge}px {time.perf_counter() - t0:.1f}s")
             return raw
+
+        def empty(r) -> bool:
+            if r.kind == "text":
+                return not r.text_lines
+            return not (r.parsed.summary or r.parsed.connections or r.parsed.extra)
 
         try:
             model = self._get_model()
@@ -259,6 +262,11 @@ class LocalModelEngine(DescriptionEngine):
                 second = parse_combined(ask(TEXT_EDGE, hinted, TEXT_MAX_TOKENS))
                 if second.kind == "text" and second.text_lines:
                     result = second
+            if empty(result):
+                # Nothing usable (for example only 'TYPE: PHOTO'): ask once more, the other way -
+                # the plain description prompt at the other resolution.
+                logging.info("Diagram model gave an empty answer; asking once more with the description prompt.")
+                result = parse_combined(ask(TEXT_EDGE, PROMPT, MAX_TOKENS))
             logging.info(f"Diagram model stages ({'cuda' if gpu else 'cpu'}, {result.kind}): {', '.join(timings)}.")
         except EngineError:
             raise

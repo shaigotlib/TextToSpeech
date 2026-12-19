@@ -4,7 +4,7 @@ Everything runs on this computer.
 The describing ENGINE is pluggable (src/description_engines.py) and chosen in settings.json
 ``image_description.engine``:
 - "local" (default): the optional local diagram model (Qwen3.5-4B, "diagram-reading" component)
-  when installed; otherwise Windows OCR reads the labels ("Image with labels: ...") and the reader
+  when installed; otherwise Tesseract OCR reads the labels ("Image with labels: ...") and the reader
   says "Diagram reading is not installed." once per read.
 - "off": always just the OCR labels.
 Settings written by older versions may say "online" (a removed option): treated as "local" when
@@ -36,8 +36,8 @@ from src.description_engines import (
     LocalModelEngine,
     OcrLabelsEngine,
 )
-from src.image_language import LANG_EN, Translate, labels_readout, localize, norm_lang
-from src.image_ocr import WindowsOcr, labels_from_lines
+from src.image_language import LANG_EN, Translate, labels_readout, localize, norm_lang, words
+from src.image_ocr import TesseractLabels, labels_from_lines
 from src.image_utils import ImageData
 from src.settings import LEGACY_ONLINE_ENGINE, image_description_settings
 
@@ -104,7 +104,7 @@ class ImageDescriber:
     def __init__(
         self,
         settings_loader: Callable[[], Dict[str, Any]] = image_description_settings,
-        ocr: Optional[WindowsOcr] = None,
+        ocr: Optional[TesseractLabels] = None,
         engines: Optional[Dict[str, DescriptionEngine]] = None,
         translate: Optional[Translate] = None,
     ):
@@ -112,7 +112,7 @@ class ImageDescriber:
         # translate(text, source, target) -> text or None: the local translator, used to word
         # descriptions in Hebrew and to translate text images for Ctrl+Alt+T (None: not installed).
         self.translate: Optional[Translate] = translate
-        self.ocr = ocr or WindowsOcr()
+        self.ocr = ocr or TesseractLabels()
         self.labels = OcrLabelsEngine(self.ocr)
         self.engines: Dict[str, DescriptionEngine] = {ENGINE_LOCAL: LocalModelEngine()}
         self.engines.update(engines or {})
@@ -197,7 +197,7 @@ class ImageDescriber:
         return cached
 
     def offline_readout(self, img: ImageData, language: str = LANG_EN) -> str:
-        """'Image with labels: A, B.' in ``language`` (labels as written; Windows OCR reads English)."""
+        """'Image with labels: A, B.' in ``language`` (labels as written; Tesseract reads Hebrew and English)."""
         language = norm_lang(language)
         if not self.labels_available():
             return labels_readout([], language)
@@ -240,7 +240,16 @@ class ImageDescriber:
                 reason = getattr(e, "reason", type(e).__name__)
                 if reason == "cancelled" or cancelled():
                     return DescriptionResult("", engine=engine.name, reason="cancelled")
-                logging.warning(f"Image description ({engine.name}) failed after {time.perf_counter() - t0:.2f}s: {e}")
+                logging.warning(f"Image description ({engine.name}) failed after {time.perf_counter() - t0:.2f}s: {e} "
+                                f"({img.width}x{img.height} {img.source})")
+                if reason == "empty":
+                    # The model saw nothing to describe even after a second try (a blank or
+                    # tiny capture): say so - never silence - then any labels OCR finds.
+                    labels = self._labels(img) if self.labels_available() else []
+                    text = words(language)["cant_describe"]
+                    if labels:
+                        text += " " + labels_readout(labels, language)
+                    return DescriptionResult(text, engine=engine.name, reason="empty")
                 return self._offline(img, language, engine_failed=True, reason=str(reason))
             logging.info(f"Image description ({engine.name}, {desc.kind}) in {time.perf_counter() - t0:.2f}s.")
             self._cache_put(seen_key, desc)

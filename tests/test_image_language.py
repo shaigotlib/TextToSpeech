@@ -264,19 +264,40 @@ class TestEngineRouting(unittest.TestCase):
         self.assertEqual(model.calls, [(768, False)])
         self.assertEqual(desc.kind, "diagram")
 
-    def test_generation_stops_at_the_repeated_answer_and_budgets(self):
+    def test_no_stop_sequence_and_budgets(self):
+        """Regression (live bug 2026-12-19): with stop=['</think>'] llama-server returned an EMPTY
+        reply every time (Qwen opens its answer with the empty thinking block)."""
         from src.diagram_model import MAX_TOKENS, TEXT_MAX_TOKENS
 
         model = FakeModel("cuda", ["TYPE: TEXT\nx", TEXT_ANSWER])
         self.engine(model, OCR_TEXT).describe(img(1, 2000, 1200), [], Token())
-        self.assertEqual(model.stops, [["</think>"], ["</think>"]])
+        self.assertEqual(model.stops, [None, None])
         self.assertEqual(model.budgets, [MAX_TOKENS, TEXT_MAX_TOKENS])  # long budget only to transcribe
 
-    def test_empty_reply_with_stop_is_asked_again_without_it(self):
-        model = FakeModel("cuda", ["</think>", DIAGRAM_ANSWER])
-        desc = self.engine(model, None).describe(img(1, 2000, 1200), [], Token())
-        self.assertEqual(model.stops, [["</think>"], None])
-        self.assertEqual(desc.kind, "diagram")
+    def test_empty_answer_is_asked_again_with_the_description_prompt(self):
+        """Live bug: a 257x249 picture got only 'TYPE: PHOTO' and the read stayed silent."""
+        model = FakeModel("cuda", ["TYPE: PHOTO", "Summary: A small chart with two boxes."])
+        desc = self.engine(model, "").describe(img(1, 257, 249), [], Token())
+        self.assertEqual([c[0] for c in model.calls], [768, 1024])
+        self.assertEqual((desc.kind, desc.summary), ("image", "A small chart with two boxes."))
+
+    def test_still_empty_is_an_empty_error(self):
+        from src.description_engines import EngineError
+
+        model = FakeModel("cuda", ["TYPE: PHOTO", ""])
+        with self.assertRaises(EngineError) as ctx:
+            self.engine(model, "").describe(img(1, 257, 249), [], Token())
+        self.assertEqual(ctx.exception.reason, "empty")
+
+    def test_small_pictures_are_enlarged_before_describing(self):
+        model = FakeModel("cuda", [DIAGRAM_ANSWER])
+        self.engine(model, None).describe(img(1, 257, 249), [], Token())
+        self.assertEqual(model.calls[0][0], 768)  # 257 px thumbnail sent at 768 px
+
+    def test_large_pictures_are_not_enlarged(self):
+        model = FakeModel("cuda", [DIAGRAM_ANSWER])
+        self.engine(model, None).describe(img(1, 600, 400), [], Token())
+        self.assertEqual(model.calls[0][0], 600)
 
     def test_without_tesseract_the_model_reads_alone(self):
         model = FakeModel("cuda", [TEXT_ANSWER])
@@ -308,6 +329,79 @@ class CountingEngine(DescriptionEngine):
     def describe(self, image, ocr_labels, cancelled=lambda: False):
         self.calls += 1
         return self.desc
+
+
+class TestNeverSilent(unittest.TestCase):
+    """An empty description is spoken as 'Couldn't describe this image.' (Hebrew too), with any
+    labels Tesseract finds, never as silence."""
+
+    class EmptyEngine(DescriptionEngine):
+        name = "local"
+
+        def is_available(self):
+            return True
+
+        def describe(self, image, ocr_labels, cancelled=lambda: False):
+            from src.description_engines import EngineError
+
+            raise EngineError("empty")
+
+    def describer(self, labels):
+        d = ImageDescriber(settings_loader=lambda: {"engine": "local"}, ocr=FakeOcr(labels),
+                           engines={"local": self.EmptyEngine()})
+        self.addCleanup(d.close)
+        return d
+
+    def test_english_and_hebrew_messages(self):
+        d = self.describer([])
+        self.assertEqual(d.describe(img(21), language="en").text, "Couldn't describe this image.")
+        self.assertEqual(d.describe(img(21), language="he").text, "לא הצלחתי לתאר את התמונה.")
+
+    def test_labels_follow_the_message(self):
+        d = self.describer(["התחלה", "סוף"])
+        res = d.describe(img(22), language="he")
+        self.assertEqual(res.text, "לא הצלחתי לתאר את התמונה. תמונה עם התוויות: התחלה, סוף.")
+        self.assertFalse(res.engine_failed)  # not 'Image description failed.' on top
+        self.assertEqual(res.reason, "empty")
+
+
+class TestTesseractLabels(unittest.TestCase):
+    """The labels fallback is Tesseract (Hebrew + English); Windows OCR / winrt is gone."""
+
+    def test_lines_and_availability(self):
+        from src.image_ocr import TesseractLabels
+
+        class Fake:
+            def text(self, data):
+                return "התחלה\n\nStart\n"
+
+        t = TesseractLabels(ocr_factory=Fake)
+        self.assertTrue(t.available())
+        self.assertEqual(t.lines(b"x"), ["התחלה", "Start"])
+
+    def test_not_installed_is_logged_once_and_reads_nothing(self):
+        from src.image_ocr import TesseractLabels
+
+        t = TesseractLabels(ocr_factory=lambda: None)
+        with self.assertLogs(level="WARNING") as logs:
+            self.assertFalse(t.available())
+            self.assertFalse(t.available())
+            self.assertEqual(t.lines(b"x"), [])
+        self.assertEqual(len(logs.output), 1)
+        self.assertNotIn("winrt", logs.output[0])
+
+    def test_no_winrt_anywhere(self):
+        import json
+        import os
+
+        import src.image_ocr as m
+
+        code = open(m.__file__, encoding="utf-8").read()
+        self.assertNotIn("import winrt", code)
+        self.assertNotIn("from winrt", code)
+        manifest = json.load(open(os.path.join(os.path.dirname(m.__file__), "models_manifest.json"), encoding="utf-8"))
+        for name, c in manifest["components"].items():
+            self.assertFalse(any("winrt" in p for p in c.get("packages", []) + c.get("verify_imports", [])), name)
 
 
 class TestCacheKeys(unittest.TestCase):

@@ -49,7 +49,7 @@ class TestInstaller(unittest.TestCase):
         self.assertIn("Nothing is sent over the internet", out)
         self.assertIn("Memory while in use: about 4 GB", out)
         self.assertIn("Speed: about 8-20 seconds per diagram and 50-80 seconds per picture full of text on the processor", out)
-        self.assertIn("Image label reading (offline, Windows OCR)", out)
+        self.assertIn("Image label reading (offline, Tesseract OCR: Hebrew and English)", out)
         # The NVIDIA add-on is either not offered (no suitable GPU) or needs diagram-reading first.
         cuda = out.split("NVIDIA acceleration for diagram reading")[1].split("[OK]")[0]
         self.assertTrue("Not offered:" in cuda or "requires the 'diagram-reading' component" in cuda, cuda)

@@ -44,6 +44,10 @@ HIDE_SELECTION_REPAINT_SECONDS = 0.15
 # Windows whose web content tints selected pictures (Chrome, Edge, new Outlook, Teams, Electron).
 TINTING_WINDOW_CLASSES = ("Chrome_WidgetWin_1", "Chrome_WidgetWin_0")
 BETWEEN_WORDS = 3
+# Picture viewers whose picture is not an Image element: the element under the pointer inside
+# this page IS the picture (Windows Photos: a Custom element sized exactly like the picture).
+VIEWER_PAGES = ("MediaViewerPage",)
+MIN_VIEWER_PICTURE = 128
 SCROLLBAR_STRIP = 24  # px at the right edge of a page band ignored when trimming  # words of text before / after an image used to find it on screen
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 MIN_VISIBLE_FRACTION = 0.6  # an image less than 60% visible counts as off screen
@@ -497,7 +501,22 @@ class UiaBackend:
             r = self._rect(e)
             if contains(r, x, y) and not e.CurrentIsOffscreen and (best is None or area(r) < area(best.rect)):
                 best = ScreenImage(e.CurrentName or "", r, False, hwnd)
-        return best
+        return best or self._viewer_picture(hit, walker, hwnd, x, y)
+
+    def _viewer_picture(self, hit, walker, hwnd: int, x: int, y: int) -> Optional[ScreenImage]:
+        """The picture shown by a viewer that doesn't expose it as an Image (Windows Photos)."""
+        e = hit
+        for _ in range(6):
+            if not e:
+                return None
+            if (e.CurrentName or "") in VIEWER_PAGES:
+                r = self._rect(hit)
+                if contains(r, x, y) and width(r) >= MIN_VIEWER_PICTURE and height(r) >= MIN_VIEWER_PICTURE \
+                        and hit is not e:
+                    return ScreenImage("", r, False, hwnd)
+                return None
+            e = walker.GetParentElement(e)
+        return None
 
 
 def cursor_pos() -> Tuple[int, int]:

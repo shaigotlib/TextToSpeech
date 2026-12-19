@@ -84,7 +84,7 @@ Everything the installer creates or adds is recorded in `%LOCALAPPDATA%\TextToSp
 ## 3. Check that it works
 
 1. Select some text in any app and press **`Ctrl + Alt + R`**.
-2. Select an English sentence, switch your keyboard to Hebrew, and press **`Ctrl + Alt + T`**: you should hear it in Hebrew.
+2. Select an English sentence, switch your keyboard to Hebrew, and press **`Ctrl + Alt + T`**: you should hear it in Hebrew. Press **`Ctrl + Alt + T`** again while it speaks: it stops (like `Ctrl + Alt + R`) and does not start a new translation.
 3. Copy a diagram with `Win + Shift + S` and, with nothing selected, press **`Ctrl + Alt + R`** within a minute: you should hear its labels, or, with diagram reading installed, *"Describing image..."* (on the processor) and then *"Diagram."* with a summary and every connection. A flyer full of text is read as *"Image with text."* followed by all its text.
 4. `read_aloud.log` in `%LOCALAPPDATA%\ReadAloudTTS` records which Hebrew voice (Piper or Asaf) and which translator were loaded.
 

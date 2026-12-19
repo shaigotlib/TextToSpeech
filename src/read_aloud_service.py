@@ -704,13 +704,18 @@ class ReadAloudService:
 
     def on_translate_pressed(self) -> None:
         """Triggered by Ctrl+Alt+T: translate the selection into the current keyboard language
-        and read it. Text already in that language is read as-is. Pressing it while speaking
-        stops the current speech and starts again with the current selection."""
+        and read it. Text already in that language is read as-is. Like Ctrl+Alt+R it toggles:
+        pressing it while anything is speaking or being prepared (a translation, a picture
+        description or its waiting cue, a Ctrl+Alt+R read) only stops it."""
         # Read the layout at key-press time, before the copy changes focus/input state.
         kb_lang = self._keyboard_language()
         logging.info(f"Hotkey Ctrl+Alt+T triggered (keyboard language: {kb_lang}).")
         if self.engine.is_speaking():
-            self.stop_speech()
+            # Same as Ctrl+Alt+R: stopping cancels the stream, so a running translation or
+            # description and the waiting cue end at once and nothing is spoken later.
+            logging.info("Currently speaking - stopping speech.")
+            self.engine.stop()
+            return
 
         text = self.capturer.get_selected_text()
         image_parts = self._add_screen_images(text, self._captured_image_parts())
@@ -759,8 +764,8 @@ class ReadAloudService:
         self._read_with_images(parts, languages=[target] * len(parts), translate_to=target)
 
     def _translate_and_read(self, text: str, source: str, target: str) -> None:
-        """Translate sentence by sentence into an open-ended read. No lock is held: a new
-        Ctrl+Alt+T (or Ctrl+Alt+R) cancels this stream, after which this loop stops at once
+        """Translate sentence by sentence into an open-ended read. No lock is held: pressing
+        Ctrl+Alt+T (or Ctrl+Alt+R) again cancels this stream, after which this loop stops at once
         (a running TranslateGemma request is aborted) and can no longer touch the new read."""
         logging.info(f"Ctrl+Alt+T: translating {len(text)} chars {source}->{target}.")
         stream = self.engine.start_stream()  # processing cue plays while we translate

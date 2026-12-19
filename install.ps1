@@ -566,12 +566,34 @@ function Get-PipPackageNames {
     return ,$names
 }
 
+# Packages THIS installer's own pip commands installed (pip's "Successfully installed ..." line).
+# Only these are recorded for the uninstaller: a before/after diff of the whole environment would
+# also catch packages that something else (another program, a test run) installed meanwhile.
+$script:PipInstalledByUs = @()
+
+function Get-PipInstalledNames([string[]]$Lines) {
+    $names = @()
+    foreach ($line in $Lines) {
+        if ("$line" -match '^\s*Successfully installed (.+)$') {
+            foreach ($tok in ($Matches[1] -split '\s+')) {
+                if (-not $tok) { continue }
+                $n = if ($tok -match '^(.+?)-(\d[^-]*)$') { $Matches[1] } else { $tok }
+                $names += (($n -replace '[-_.]+', '-').ToLower())
+            }
+        }
+    }
+    return $names
+}
+
 function Install-PipPackage([string[]]$Specs) {
     # No pip cache (nothing left behind), --user unless Python is a virtual environment.
     $pipArgs = @("-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check")
     if (-not $PythonIsVenv) { $pipArgs += "--user" }
-    & "$PythonExe" @pipArgs @Specs | Out-Host  # keep pip's output out of the return value
-    return ($LASTEXITCODE -eq 0)
+    $lines = @(& "$PythonExe" @pipArgs @Specs)  # stdout only (stderr goes to the console as before)
+    $ok = ($LASTEXITCODE -eq 0)
+    $lines | Out-Host  # keep pip's output out of the return value
+    $script:PipInstalledByUs = @($script:PipInstalledByUs) + @(Get-PipInstalledNames $lines)
+    return $ok
 }
 
 function Read-InstallState {
@@ -591,6 +613,22 @@ if ($PreviousState -and $PreviousState.pip_packages_preexisting) {
     $PipPreexisting = $PipBefore
 }
 $PipAddedPrevious = if ($PreviousState -and $PreviousState.pip_packages_added) { @($PreviousState.pip_packages_added) } else { @() }
+# An older install without install-state.json: our earlier tools kept their own record of the
+# packages they added in ReadAloudTTS-backup-*\pip_packages_added.txt. Import those that are still
+# installed and that nothing else needs, so the uninstaller can remove them.
+if (-not $PreviousState) {
+    $legacyRoot = if ($SandboxRoot) { $SandboxRoot } else { $LocalAppData }
+    $recordTool = Join-Path $ScriptDir "tools\pip_records.py"
+    if ((Test-Path $recordTool) -and (Get-ChildItem -Path $legacyRoot -Filter "ReadAloudTTS-backup-*" -Directory -ErrorAction SilentlyContinue)) {
+        $legacy = Invoke-ProcessCapture -FilePath $PythonExe -Arguments "`"$recordTool`" legacy `"$legacyRoot`"" -TimeoutMs 60000
+        $legacyNames = @(if ($legacy.ExitCode -eq 0 -and $legacy.Stdout) { $legacy.Stdout -split "`r?`n" | Where-Object { $_ } })
+        if ($legacyNames.Count -gt 0) {
+            Write-Host "[OK] Earlier install record found: $($legacyNames.Count) pip package(s) added by this app before ($($legacyNames -join ', '))." -ForegroundColor Green
+            $PipAddedPrevious = @($PipAddedPrevious) + $legacyNames
+            $PipPreexisting = @($PipPreexisting | Where-Object { $legacyNames -notcontains $_ })
+        }
+    }
+}
 $CreatedPaths = [ordered]@{}
 if ($PreviousState -and $PreviousState.created_paths) {
     foreach ($p in $PreviousState.created_paths.PSObject.Properties) { $CreatedPaths[$p.Name] = $p.Value }
@@ -601,8 +639,9 @@ function Add-CreatedPath([string]$Path, [string]$Kind, [string]$Why) {
 
 function Save-InstallState([string[]]$InstalledComponents, [object[]]$ComponentDirs) {
     $pipAfter = Get-PipPackageNames
-    $added = @($PipAddedPrevious) + @($pipAfter | Where-Object { $PipBefore -notcontains $_ })
-    $added = @($added | Where-Object { $_ -and ($PipPreexisting -notcontains $_) -and ($NeverRemovePackages -notcontains $_) } | Sort-Object -Unique)
+    # Previously recorded + what our own pip commands installed now, if still installed.
+    $added = @($PipAddedPrevious) + @($script:PipInstalledByUs)
+    $added = @($added | Where-Object { $_ -and ($pipAfter -contains $_) -and ($PipPreexisting -notcontains $_) -and ($NeverRemovePackages -notcontains $_) } | Sort-Object -Unique)
     $prevPython = if ($PreviousState -and $PreviousState.python) { $PreviousState.python } else { $null }
     $state = [ordered]@{
         schema = 1
@@ -888,6 +927,11 @@ foreach ($name in $requested) {
 # added by the installer are recorded and later removed.
 if ($SandboxRoot -and $env:READALOUD_TEST_EXTRA_WHEEL) {
     Install-PipPackage $env:READALOUD_TEST_EXTRA_WHEEL | Out-Null
+}
+# ...and one installed by "someone else" at the same time (not through Install-PipPackage): it
+# must NOT be recorded as added by this app.
+if ($SandboxRoot -and $env:READALOUD_TEST_FOREIGN_WHEEL) {
+    & "$PythonExe" -m pip install -q --no-index --no-deps --disable-pip-version-check $env:READALOUD_TEST_FOREIGN_WHEEL | Out-Host
 }
 
 foreach ($comp in $selected) {

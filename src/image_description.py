@@ -12,8 +12,13 @@ the model is installed, else "off".
 
 Engine-independent, the same for every engine: background prefetch (submit), one description at a
 time in document order, cancellation of descriptions a stopped read no longer needs, the in-memory
-cache keyed by engine + SHA-256 of the image bytes (never written to disk), and the fallback to
-the OCR labels whenever the engine is unavailable or fails (``engine_failed``).
+caches (never written to disk) and the fallback to the OCR labels whenever the engine is
+unavailable or fails (``engine_failed``).
+
+Caches: what the engine SAW is cached by engine + SHA-256 of the image bytes; what is SPOKEN is
+cached by engine + SHA-256 + description language + mode ("read" for Ctrl+Alt+R, "translate" for
+Ctrl+Alt+T), so the same image is never described twice and a Hebrew or translated wording is
+never served for an English read (src/image_language.py words the description).
 """
 
 import concurrent.futures
@@ -31,7 +36,8 @@ from src.description_engines import (
     LocalModelEngine,
     OcrLabelsEngine,
 )
-from src.image_ocr import WindowsOcr
+from src.image_language import LANG_EN, Translate, labels_readout, localize, norm_lang
+from src.image_ocr import WindowsOcr, labels_from_lines
 from src.image_utils import ImageData
 from src.settings import LEGACY_ONLINE_ENGINE, image_description_settings
 
@@ -40,6 +46,13 @@ STATUS_NOT_SET_UP = "not_set_up"  # an engine is selected but not installed
 STATUS_READY = "ready"
 
 CACHE_MAX_ENTRIES = 256
+
+MODE_READ = "read"  # Ctrl+Alt+R: text images as written
+MODE_TRANSLATE = "translate"  # Ctrl+Alt+T: text images translated into the description language
+
+
+def spoken_cache_key(engine_id: str, sha256: str, language: str, translate_text: bool) -> str:
+    return f"{engine_id}:{sha256}:{norm_lang(language)}:{MODE_TRANSLATE if translate_text else MODE_READ}"
 
 
 @dataclass
@@ -58,10 +71,33 @@ class DescriptionFuture(concurrent.futures.Future):
     def __init__(self):
         super().__init__()
         self.cancel_event = threading.Event()
+        self.stage = ""  # progress reported by the engine (CancelToken.note)
+        self.stage_expected_until = 0.0  # time.monotonic() by which the engine expects to finish
 
     def cancel(self) -> bool:
         self.cancel_event.set()
         return super().cancel()
+
+
+class CancelToken:
+    """The ``cancelled`` callable handed to an engine. Engines may also call ``note(stage)`` to
+    report progress: "text" = transcribing a text image (the reader then waits longer)."""
+
+    def __init__(self, future: Optional[DescriptionFuture] = None):
+        self.future = future
+        self.stage = ""
+
+    def __call__(self) -> bool:
+        return self.future is not None and self.future.cancel_event.is_set()
+
+    def note(self, stage: str, expected_seconds: float = 0.0) -> None:
+        """``expected_seconds``: how long the engine expects the new stage to take (measured
+        from its previous stage), so the reader can wait for it."""
+        self.stage = stage
+        if self.future is not None:
+            self.future.stage = stage
+            if expected_seconds > 0:
+                self.future.stage_expected_until = time.monotonic() + expected_seconds
 
 
 class ImageDescriber:
@@ -70,14 +106,18 @@ class ImageDescriber:
         settings_loader: Callable[[], Dict[str, Any]] = image_description_settings,
         ocr: Optional[WindowsOcr] = None,
         engines: Optional[Dict[str, DescriptionEngine]] = None,
+        translate: Optional[Translate] = None,
     ):
         self._settings_loader = settings_loader
+        # translate(text, source, target) -> text or None: the local translator, used to word
+        # descriptions in Hebrew and to translate text images for Ctrl+Alt+T (None: not installed).
+        self.translate: Optional[Translate] = translate
         self.ocr = ocr or WindowsOcr()
         self.labels = OcrLabelsEngine(self.ocr)
         self.engines: Dict[str, DescriptionEngine] = {ENGINE_LOCAL: LocalModelEngine()}
         self.engines.update(engines or {})
         self._lock = threading.Lock()
-        self._cache: "OrderedDict[str, DescriptionResult]" = OrderedDict()
+        self._cache: "OrderedDict[str, Any]" = OrderedDict()
         # One worker: descriptions run one at a time, in the order they were requested.
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="ImageDescribe")
 
@@ -117,14 +157,14 @@ class ImageDescriber:
             engine.reset()
 
     # ------------------------------------------------------------------ cache
-    def _cache_get(self, key: str) -> Optional[DescriptionResult]:
+    def _cache_get(self, key: str) -> Any:
         with self._lock:
             res = self._cache.get(key)
             if res is not None:
                 self._cache.move_to_end(key)
             return res
 
-    def _cache_put(self, key: str, res: DescriptionResult) -> None:
+    def _cache_put(self, key: str, res: Any) -> None:
         with self._lock:
             self._cache[key] = res
             self._cache.move_to_end(key)
@@ -148,63 +188,85 @@ class ImageDescriber:
         logging.info(f"OCR in {time.perf_counter() - t0:.3f}s ({img.width}x{img.height} {img.fmt}).")
         return lines
 
-    def offline_readout(self, img: ImageData) -> str:
+    def _labels(self, img: ImageData) -> List[str]:
         key = "ocr:" + img.sha256
         cached = self._cache_get(key)
-        if cached is not None:
-            return cached.text
-        if not self.labels_available():
-            return "Image."
-        text = self.labels.readout(self.ocr_labels(img))
-        self._cache_put(key, DescriptionResult(text))
-        return text
+        if cached is None:
+            cached = labels_from_lines(self.ocr_labels(img))
+            self._cache_put(key, cached)
+        return cached
 
-    def _offline(self, img: ImageData, **kw) -> DescriptionResult:
-        text = self.offline_readout(img)
+    def offline_readout(self, img: ImageData, language: str = LANG_EN) -> str:
+        """'Image with labels: A, B.' in ``language`` (labels as written; Windows OCR reads English)."""
+        language = norm_lang(language)
+        if not self.labels_available():
+            return labels_readout([], language)
+        return labels_readout(self._labels(img), language)
+
+    def _offline(self, img: ImageData, language: str = LANG_EN, **kw) -> DescriptionResult:
+        text = self.offline_readout(img, language)
         return DescriptionResult(text, labels_unavailable=not self.labels_available(), **kw)
 
     def describe(self, img: ImageData, allow_engine: bool = True,
-                 cancelled: Callable[[], bool] = lambda: False) -> DescriptionResult:
-        """Blocking. Never raises: falls back to the offline label readout."""
+                 cancelled: Callable[[], bool] = lambda: False, language: str = LANG_EN,
+                 translate_text: bool = False) -> DescriptionResult:
+        """Blocking. Never raises: falls back to the offline label readout. ``language``: the
+        description language; ``translate_text``: Ctrl+Alt+T (text images are translated)."""
         try:
             engine = self.selected_engine()
             if allow_engine and engine is not None and engine.is_available():
-                return self._describe_with(engine, img, cancelled)
-            return self._offline(img)
+                return self._describe_with(engine, img, cancelled, language, translate_text)
+            return self._offline(img, language)
         except Exception as e:
             logging.error(f"Image description failed unexpectedly: {e!r}")
-            return DescriptionResult("Image.", reason="error")
+            return DescriptionResult(labels_readout([], norm_lang(language)), reason="error")
 
-    def _describe_with(self, engine: DescriptionEngine, img: ImageData,
-                       cancelled: Callable[[], bool]) -> DescriptionResult:
-        key = f"{engine.cache_id()}:{img.sha256}"
-        cached = self._cache_get(key)
+    def _describe_with(self, engine: DescriptionEngine, img: ImageData, cancelled: Callable[[], bool],
+                       language: str = LANG_EN, translate_text: bool = False) -> DescriptionResult:
+        language = norm_lang(language)
+        spoken_key = spoken_cache_key(engine.cache_id(), img.sha256, language, translate_text)
+        cached = self._cache_get(spoken_key)
         if cached is not None:
             logging.info("Image description served from the in-memory cache.")
             return cached
+        seen_key = f"{engine.cache_id()}:{img.sha256}"
+        desc = self._cache_get(seen_key)
+        if desc is None:
+            t0 = time.perf_counter()
+            try:
+                labels = self.ocr_labels(img) if engine.uses_ocr_labels else []
+                desc = engine.describe(img, labels, cancelled)
+            except Exception as e:
+                reason = getattr(e, "reason", type(e).__name__)
+                if reason == "cancelled" or cancelled():
+                    return DescriptionResult("", engine=engine.name, reason="cancelled")
+                logging.warning(f"Image description ({engine.name}) failed after {time.perf_counter() - t0:.2f}s: {e}")
+                return self._offline(img, language, engine_failed=True, reason=str(reason))
+            logging.info(f"Image description ({engine.name}, {desc.kind}) in {time.perf_counter() - t0:.2f}s.")
+            self._cache_put(seen_key, desc)
         t0 = time.perf_counter()
         try:
-            labels = self.ocr_labels(img) if engine.uses_ocr_labels else []
-            desc = engine.describe(img, labels, cancelled)
-        except Exception as e:
-            reason = getattr(e, "reason", type(e).__name__)
-            if reason == "cancelled" or cancelled():
-                return DescriptionResult("", engine=engine.name, reason="cancelled")
-            logging.warning(f"Image description ({engine.name}) failed after {time.perf_counter() - t0:.2f}s: {e}")
-            return self._offline(img, engine_failed=True, reason=str(reason))
-        logging.info(f"Image description ({engine.name}, {desc.kind}) in {time.perf_counter() - t0:.2f}s.")
-        res = DescriptionResult(desc.spoken(), engine=engine.name)
-        self._cache_put(key, res)
+            text = localize(desc, language, self.translate, translate_text)
+        except Exception as e:  # wording never loses the description: English as a last resort
+            logging.warning(f"Wording the description in {language} failed: {e!r}")
+            text = localize(desc, LANG_EN)
+        if language != LANG_EN or translate_text:
+            logging.info(f"Description worded in {language} ({'translate' if translate_text else 'read'}) "
+                         f"in {time.perf_counter() - t0:.2f}s.")
+        res = DescriptionResult(text, engine=engine.name)
+        self._cache_put(spoken_key, res)
         return res
 
-    def submit(self, img: ImageData, allow_engine: bool = True) -> DescriptionFuture:
+    def submit(self, img: ImageData, allow_engine: bool = True, language: str = LANG_EN,
+               translate_text: bool = False) -> DescriptionFuture:
         fut = DescriptionFuture()
 
         def run() -> None:
             if not fut.set_running_or_notify_cancel():
                 return
             try:
-                fut.set_result(self.describe(img, allow_engine, cancelled=fut.cancel_event.is_set))
+                fut.set_result(self.describe(img, allow_engine, cancelled=CancelToken(fut),
+                                             language=language, translate_text=translate_text))
             except BaseException as e:  # describe() never raises; belt and braces
                 fut.set_exception(e)
 

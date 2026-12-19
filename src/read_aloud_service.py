@@ -4,6 +4,7 @@ import time
 import winsound
 from typing import Callable, List, Optional
 from src.clipboard_images import ImagePart, TextPart
+from src.image_language import LANG_EN, LANG_HE, image_languages, norm_lang, words
 from src.speech_engine import SpeechEngine
 from src.translation import (
     TranslationCancelled,
@@ -38,7 +39,6 @@ HOTKEY_ID_TOGGLE_PASSTHROUGH_1 = 1007
 HOTKEY_ID_TOGGLE_PASSTHROUGH_2 = 1008
 HOTKEY_ID_TOGGLE_PASSTHROUGH = 1007  # Backward compatibility alias
 HOTKEY_ID_TRANSLATE = 1009
-HOTKEY_ID_DESCRIBE_IMAGE = 1010
 
 # Waiting at an image whose description is not ready yet (describing takes ~8-20 s on a CPU):
 # - while earlier text is still being read, wait silently (descriptions start at capture time);
@@ -46,21 +46,27 @@ HOTKEY_ID_DESCRIBE_IMAGE = 1010
 # - every STILL_WORKING_EVERY_SECONDS say NOTICE_STILL_WORKING;
 # - after IMAGE_WAIT_SECONDS at the image, say NOTICE_IMAGE_SKIPPED and continue.
 IMAGE_WAIT_SECONDS = 45.0
+# Text images (flyers, screenshots) are transcribed in a second, longer pass (CPU: 24-39 s
+# measured for the whole description): once the engine reports that stage, allow this long.
+TEXT_IMAGE_WAIT_SECONDS = 75.0
+# ... or longer when the engine's own estimate (from its measured first pass) says so, up to this.
+TEXT_IMAGE_MAX_WAIT_SECONDS = 150.0
 STILL_WORKING_EVERY_SECONDS = 10.0
 # A description finishing within this time after reading reaches the image is read without the
-# "Describing diagram..." announcement (cached results and OCR labels take milliseconds).
+# "Describing image..." announcement (cached results and OCR labels take milliseconds).
 ANNOUNCE_GRACE_SECONDS = 0.4
 
 NOTICE_TRANSLATION_NOT_INSTALLED = "Translation is not installed."
 NOTICE_TRANSLATION_FAILED = "Translation failed."
 NOTICE_NO_HEBREW_VOICE = "No Hebrew voice is installed."
 NOTICE_CANT_READ_SELECTION = "Couldn't read the selection in this window."
-NOTICE_DESCRIBING = "Describing diagram..."
-NOTICE_STILL_WORKING = "Still working on the diagram."
-NOTICE_IMAGE_SKIPPED = "Diagram skipped."
-NOTICE_IMAGE_UNAVAILABLE = "Diagram description failed."
+# Said while the image's type is not known yet, so they are neutral; the description itself then
+# starts with the type ("Diagram." / "Image with text." / "Image.").
+NOTICE_DESCRIBING = "Describing image..."
+NOTICE_STILL_WORKING = "Still working on the image."
+NOTICE_IMAGE_SKIPPED = "Image skipped."
+NOTICE_IMAGE_UNAVAILABLE = "Image description failed."
 NOTICE_IMAGES_OFF = "Diagram reading is off. Reading labels only."
-NOTICE_NO_CLIPBOARD_IMAGE = "There is no image on the clipboard."
 NOTICE_IMAGE_LABELS_NOT_INSTALLED = "Image label reading is not installed."
 NOTICE_OFFSCREEN = "Image off screen, skipped."
 NOTICE_SEVERAL_OFFSCREEN = "Some images are off screen and are skipped."
@@ -80,11 +86,11 @@ class ReadAloudService:
     - Ctrl + Alt + Down  : Decrease speech speed (-1, min -10)
     - Ctrl + Alt + Right : Skip one word forward (accumulates on sequence of clicks)
     - Ctrl + Alt + Left  : Move back one word and re-read it (accumulates on sequence of clicks)
-    - Ctrl + Alt + I     : Describe the image on the clipboard (e.g. after Win+Shift+S)
     - Ctrl + Alt + \     : Toggle shortcut passthrough mode (release all hotkeys to focused app)
 
-    Images inside a selection read with Ctrl+Alt+R are described in place (online only if the
-    user opted in; otherwise their labels are read with the offline Windows OCR).
+    Images inside a selection are described in place, on this computer (src/image_language.py
+    has the language rule). With nothing selected, Ctrl+Alt+R / Ctrl+Alt+T describe the image
+    under the mouse pointer, else a picture copied to the clipboard in the last minute.
     """
 
     def __init__(
@@ -217,14 +223,6 @@ class ReadAloudService:
             callback=self.on_translate_pressed,
         )
 
-        # 6. Ctrl + Alt + I : Describe the image on the clipboard (released by passthrough too)
-        self.hotkey_mgr.add_hotkey(
-            hotkey_id=HOTKEY_ID_DESCRIBE_IMAGE,
-            modifiers=MOD_CONTROL | MOD_ALT,
-            vk_code=ord("I"),
-            callback=self.on_describe_clipboard_image_pressed,
-        )
-
     def _unregister_functional_hotkeys(self) -> None:
         """Unregister functional shortcuts so the active app receives them."""
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_READ)
@@ -232,7 +230,6 @@ class ReadAloudService:
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_SPEED_UP)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_SPEED_DOWN)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_TRANSLATE)
-        self.hotkey_mgr.remove_hotkey(HOTKEY_ID_DESCRIBE_IMAGE)
 
     def _enable_navigation_hotkeys(self) -> None:
         """Dynamically register Ctrl+Alt+Left and Ctrl+Alt+Right arrow hotkeys while reading."""
@@ -287,14 +284,15 @@ class ReadAloudService:
         text = self.capturer.get_selected_text()
         image_parts = self._add_screen_images(text, self._captured_image_parts())
         if image_parts:
-            self._read_with_images(image_parts)
+            # Each image in the language of the text around it (src/image_language.py).
+            self._read_with_images(image_parts, languages=image_languages(image_parts))
         elif text and self.capturer.has_speakable_content(text):
             self._read_text(text)
         else:
             logging.info(f"No valid speakable text captured (raw: {text!r}).")
             if self._announce_capture_failure():
                 return
-            if self._describe_without_selection():
+            if self._describe_without_selection(language=self._keyboard_language()):
                 return
             if self._current_doc and self._current_doc.total_words > 0:
                 logging.info("Re-reading existing captured document from current position.")
@@ -332,7 +330,27 @@ class ReadAloudService:
             from src.image_description import ImageDescriber
 
             self._image_describer = ImageDescriber()
+        if getattr(self._image_describer, "translate", False) is None:
+            self._image_describer.translate = self._translate_for_images
         return self._image_describer
+
+    def _translate_for_images(self, text: str, source: str, target: str) -> Optional[str]:
+        """Translator for image descriptions (Hebrew wording, Ctrl+Alt+T text images); None when
+        the optional translation component is not installed."""
+        try:
+            if not self.translator.is_installed():
+                return None
+            return " ".join(piece.strip() for piece in self.translator.translate_stream(text, source, target))
+        except Exception as e:
+            logging.warning(f"Translating an image description failed: {e!r}")
+            return None
+
+    def _image_language(self, language: Optional[str]) -> str:
+        """Hebrew descriptions need a Hebrew voice; without one they are spoken in English."""
+        language = norm_lang(language)
+        if language == LANG_HE and not self.engine.has_hebrew_voice():
+            return LANG_EN
+        return language
 
     def _captured_image_parts(self) -> Optional[List]:
         """Image parts of the copy just made by get_selected_text(), if the capturer provides them."""
@@ -354,14 +372,16 @@ class ReadAloudService:
             except Exception as e:
                 logging.debug(f"Cue style could not be changed: {e!r}")
 
-    def _wait_for_description(self, future: concurrent.futures.Future, stream) -> Optional[object]:
+    def _wait_for_description(self, future: concurrent.futures.Future, stream,
+                              language: str = LANG_EN) -> Optional[object]:
         """Wait for an image description at the point where it is read.
 
         1. While earlier text is still being spoken, wait silently.
         2. When reading reaches the image and the description isn't ready (after a short grace),
-           say "Describing diagram..." and switch to the distinct waiting sound; say "Still
-           working on the diagram." every STILL_WORKING_EVERY_SECONDS.
-        3. Give up after IMAGE_WAIT_SECONDS at the image (the running description is cancelled).
+           say "Describing image..." and switch to the distinct waiting sound; say "Still
+           working on the image." every STILL_WORKING_EVERY_SECONDS.
+        3. Give up after IMAGE_WAIT_SECONDS at the image (TEXT_IMAGE_WAIT_SECONDS once the engine
+           reports it is transcribing a text image); the running description is cancelled.
         Returns the result, or None when skipped or when the read was cancelled."""
 
         def poll(timeout: float):
@@ -385,7 +405,8 @@ class ReadAloudService:
             return res
         from src.processing_cue import STYLE_SOFT, STYLE_WAITING
 
-        stream.append(NOTICE_DESCRIBING)
+        w = words(language)
+        stream.append(w["describing"])
         self._cue_style(STYLE_WAITING)
         reached = time.monotonic()
         next_note = reached + STILL_WORKING_EVERY_SECONDS
@@ -395,12 +416,19 @@ class ReadAloudService:
                 if done:
                     return res
                 now = time.monotonic()
-                if now - reached >= IMAGE_WAIT_SECONDS:
-                    logging.warning(f"Image description not ready after {IMAGE_WAIT_SECONDS:.0f} s at the image; skipped.")
+                cap = IMAGE_WAIT_SECONDS
+                if getattr(future, "stage", "") == "text":
+                    expected = float(getattr(future, "stage_expected_until", 0.0) or 0.0) - reached
+                    cap = min(max(TEXT_IMAGE_WAIT_SECONDS, expected), TEXT_IMAGE_MAX_WAIT_SECONDS)
+                if now - reached >= cap:
+                    logging.warning(f"Image description not ready after {cap:.0f} s at the image; skipped.")
+                    from src.image_diagnostics import REASON_TIMEOUT, log_unreadable
+
+                    log_unreadable(*self._diagnostics_context(), "describe", REASON_TIMEOUT)
                     future.cancel()
                     return None
                 if now >= next_note:
-                    stream.append(NOTICE_STILL_WORKING)
+                    stream.append(w["still_working"])
                     next_note += STILL_WORKING_EVERY_SECONDS
             return None
         finally:
@@ -418,7 +446,24 @@ class ReadAloudService:
                 self._screen_finder = ScreenImageFinder(available=lambda: False)
         return self._screen_finder
 
+    def _diagnostics_context(self):
+        """(process, window class) of the last capture, for the no-content diagnostic log."""
+        process = getattr(self.capturer, "last_process", "")
+        window_class = getattr(self.capturer, "last_class", "")
+        return (process if isinstance(process, str) else "", window_class if isinstance(window_class, str) else "")
+
     def _add_screen_images(self, text: str, parts: Optional[List]) -> Optional[List]:
+        """Images of the selection, completed from the screen where needed; every image that
+        still can't be read is logged (process, window class, path, reason - no content)."""
+        from src import image_diagnostics
+
+        self._capture_path = "clipboard"
+        merged = self._merge_screen_images(text, parts)
+        process, window_class = self._diagnostics_context()
+        image_diagnostics.report(process, window_class, self._capture_path, merged or [])
+        return merged
+
+    def _merge_screen_images(self, text: str, parts: Optional[List]) -> Optional[List]:
         """Fill in images of the selection whose bytes the copy didn't carry (web pages, Teams,
         PDF viewers) by capturing them from the screen. Images are located with UI Automation and
         captured at once, before anything can scroll."""
@@ -435,7 +480,10 @@ class ReadAloudService:
             return parts
         finder = self.screen_finder
         if not finder.available():
+            if unresolved:
+                self._capture_path = "clipboard+screen_unavailable"
             return parts
+        self._capture_path = "clipboard+screen"
         t0 = time.monotonic()
         found = finder.selection_images(hwnd)
         # The first request to a browser page builds its accessibility tree: give it a moment.
@@ -443,81 +491,141 @@ class ReadAloudService:
                 and time.monotonic() - t0 < SCREEN_LOOKUP_RETRY_SECONDS:
             time.sleep(0.25)
             found = finder.selection_images(hwnd)
+        def between(before: str, after: str):
+            return finder.image_between(hwnd, before, after)
+
+        from src.screen_images import TINTING_WINDOW_CLASSES
+
+        capturing = None
+        if getattr(self.capturer, "last_class", "") in TINTING_WINDOW_CLASSES and hasattr(finder, "capturing"):
+            def capturing():
+                return finder.capturing(hwnd)
+
         if not found.images:
             if unresolved and found.text:
-                logging.info("Images of the selection could not be located on screen.")
-                return merge_screen_images(text, parts, found, finder.capture)  # -> off screen
+                logging.info("Images of the selection are not in the accessibility tree; looking between the text.")
+                return merge_screen_images(text, parts, found, finder.capture, between, capturing)
             return parts
-        merged = merge_screen_images(text, parts, found, finder.capture)
+        merged = merge_screen_images(text, parts, found, finder.capture, between, capturing)
         logging.info(f"Screen images: {len(found.images)} found in the selection, merged in {time.monotonic() - t0:.2f}s.")
         return merged if merged is not None else parts
 
-    def _describe_without_selection(self) -> bool:
-        """Ctrl+Alt+R with nothing selected: the image under the mouse pointer, else an image that
-        arrived on the clipboard in the last minute (Win+Shift+S). True if one is being read."""
+    def _describe_without_selection(self, language: str = LANG_EN, translate_text: bool = False) -> bool:
+        """Ctrl+Alt+R / Ctrl+Alt+T with nothing selected: the image under the mouse pointer, else an
+        image that arrived on the clipboard in the last minute (Win+Shift+S), described in the
+        keyboard language (``language``). True if one is being read."""
+        hotkey = "Ctrl+Alt+T" if translate_text else "Ctrl+Alt+R"
         from src.image_utils import make_image
 
         finder = self.screen_finder
         if finder.available():
             target = finder.image_under_cursor()
             if target is not None:
+                from src import image_diagnostics as diag
+
                 data = finder.capture(target)
-                if data:
-                    img = make_image(data, "screen", target.name)
+                img = make_image(data, "screen", target.name) if data else None
+                if img is None or img.too_small:
+                    reason = (diag.REASON_TOO_SMALL if img is not None else
+                              diag.REASON_OFFSCREEN if target.offscreen else diag.REASON_CAPTURE_FAILED)
+                    diag.log_unreadable(*self._diagnostics_context(), "under_pointer", reason)
+                if img is not None:
                     if not img.too_small:
-                        logging.info(f"Ctrl+Alt+R without a selection: describing the image under the pointer ({img.width}x{img.height}).")
-                        self._describe_single_image(img)
+                        logging.info(f"{hotkey} without a selection: describing the image under the pointer "
+                                     f"({img.width}x{img.height}, {language}).")
+                        self._describe_single_image(img, language, translate_text)
                         return True
         watcher = self._clipboard_watcher
         if watcher is not None and watcher.has_fresh_image():
             img = self.capturer.get_clipboard_image()
             if img is not None and hasattr(img, "data"):
-                logging.info(f"Ctrl+Alt+R without a selection: describing the clipboard image from {watcher.fresh_image_age():.0f}s ago.")
-                self._describe_single_image(img)
+                logging.info(f"{hotkey} without a selection: describing the clipboard image from "
+                             f"{watcher.fresh_image_age():.0f}s ago ({language}).")
+                self._describe_single_image(img, language, translate_text)
                 return True
         return False
 
     @staticmethod
-    def _announce_without_bytes(part: ImagePart) -> str:
+    def _announce_without_bytes(part: ImagePart, language: str = LANG_EN) -> str:
+        w = words(language)
         if part.reason == "offscreen":
-            return NOTICE_OFFSCREEN
-        return f"Image: {part.alt}." if part.alt else "Image."
+            return w["offscreen"]
+        return f"{w['image'].rstrip('.')}: {part.alt}." if part.alt else w["image"]
 
     @staticmethod
-    def _result_piece(res, notices: dict) -> str:
+    def _result_piece(res, notices: dict, language: str = LANG_EN) -> str:
         """Spoken text for a description result, with the once-per-read notices in front."""
+        w = words(language)
         if res is None or not res.text:
-            return NOTICE_IMAGE_SKIPPED
+            return w["skipped"]
         piece = res.text
         if res.engine_failed and not notices.get("failed"):
-            piece = f"{NOTICE_IMAGE_UNAVAILABLE} {piece}"
+            piece = f"{w['failed']} {piece}"
             notices["failed"] = True
         if getattr(res, "labels_unavailable", False) and not notices.get("labels"):
-            piece = f"{NOTICE_IMAGE_LABELS_NOT_INSTALLED} {piece}"
+            piece = f"{w['labels_not_installed']} {piece}"
             notices["labels"] = True
         return piece
 
-    def _read_with_images(self, parts: List) -> None:
+    def _setup_notice(self, describer, language: str) -> str:
+        """'Diagram reading is not installed.' (or another reason) in ``language``."""
+        reason = describer.unavailable_reason()
+        if language != LANG_EN and reason == words(LANG_EN)["not_installed"]:
+            return words(language)["not_installed"]
+        return reason
+
+    def _text_pieces(self, text: str, translate_to: Optional[str], stream):
+        """The pieces of a text part as spoken: as-is, or translated into ``translate_to``
+        (Ctrl+Alt+T) sentence by sentence; on a failure the original text is read."""
+        if not translate_to:
+            yield text
+            return
+        plan = plan_translation(text, translate_to)
+        if not plan.translate:
+            yield text
+            return
+        produced = False
+        try:
+            for piece in self.translator.translate_stream(text, plan.source, plan.target,
+                                                          cancelled=lambda: stream.cancelled):
+                produced = True
+                yield piece
+        except TranslationCancelled:
+            return
+        except Exception as e:
+            logging.error(f"Ctrl+Alt+T: translating a text part failed: {e!r}")
+            if not produced and not stream.cancelled:
+                yield text
+
+    def _read_with_images(self, parts: List, languages: Optional[List[str]] = None,
+                          translate_to: Optional[str] = None) -> None:
         """Read text and images in document order. Descriptions start at once, in the background
-        and in order; see _wait_for_description for what happens at an image that isn't ready."""
+        and in order; see _wait_for_description for what happens at an image that isn't ready.
+        ``languages``: the description language of every part (default English);
+        ``translate_to``: Ctrl+Alt+T - text parts are translated into this language and text
+        images are translated too."""
         full_text = " ".join(p.text for p in parts if isinstance(p, TextPart))
-        if self.engine.is_hebrew(full_text) and not self.engine.has_hebrew_voice():
+        spoken_text = full_text if not translate_to else ""
+        if (self.engine.is_hebrew(spoken_text) or translate_to == LANG_HE) and not self.engine.has_hebrew_voice():
             self.engine.say_notice(NOTICE_NO_HEBREW_VOICE)
             return
+        langs = [self._image_language(l) for l in (languages or [LANG_EN] * len(parts))]
         describer = self.image_describer
         jobs = {}
         for i, p in enumerate(parts):
             if isinstance(p, ImagePart) and p.image is not None:
-                jobs[i] = describer.submit(p.image)
+                jobs[i] = describer.submit(p.image, language=langs[i], translate_text=bool(translate_to))
         status = describer.status()
         logging.info(
             f"Reading a selection with {sum(isinstance(p, ImagePart) for p in parts)} image(s) "
-            f"({len(jobs)} to describe, diagram reading: {status})."
+            f"({len(jobs)} to describe, diagram reading: {status}, languages: "
+            f"{sorted({langs[i] for i in jobs}) or '-'}{', translating' if translate_to else ''})."
         )
         from src.image_description import STATUS_NOT_SET_UP
 
         # Diagram reading is selected but not installed: say so once, then read the labels.
-        setup_notice = describer.unavailable_reason() if (status == STATUS_NOT_SET_UP and jobs) else ""
+        first_image = min(jobs) if jobs else 0
+        setup_notice = self._setup_notice(describer, langs[first_image]) if (status == STATUS_NOT_SET_UP and jobs) else ""
         stream = self.engine.start_stream()
         self._current_doc = None
         self._enable_navigation_hotkeys()
@@ -531,20 +639,25 @@ class ReadAloudService:
                     if notices.get("offscreen"):
                         continue  # several: said once per read
                     notices["offscreen"] = True
-                    piece = NOTICE_SEVERAL_OFFSCREEN
+                    piece = words(langs[i])["several_offscreen"]
                 elif isinstance(p, TextPart):
-                    piece = p.text
-                elif i in jobs:
-                    res = self._wait_for_description(jobs[i], stream)
+                    piece = None
+                    for text_piece in self._text_pieces(p.text, translate_to, stream):
+                        if not stream.append(text_piece):
+                            break
                     if stream.cancelled:
                         break
-                    piece = self._result_piece(res, notices)
+                elif i in jobs:
+                    res = self._wait_for_description(jobs[i], stream, langs[i])
+                    if stream.cancelled:
+                        break
+                    piece = self._result_piece(res, notices, langs[i])
                     if setup_notice:
                         piece = f"{setup_notice} {piece}"
                         setup_notice = ""
                 else:
-                    piece = self._announce_without_bytes(p)
-                if not stream.append(piece):
+                    piece = self._announce_without_bytes(p, langs[i])
+                if piece is not None and not stream.append(piece):
                     break
                 if not stream.cancelled:
                     self._current_doc = TextDocument(stream.text)
@@ -553,25 +666,14 @@ class ReadAloudService:
             for fut in jobs.values():
                 fut.cancel()  # also stops a description that is still running
 
-    def on_describe_clipboard_image_pressed(self) -> None:
-        """Ctrl+Alt+I: describe the image currently on the clipboard (Win+Shift+S workflow).
-        The clipboard is only read, never written."""
-        logging.info("Hotkey Ctrl+Alt+I triggered (describe clipboard image).")
-        img = self.capturer.get_clipboard_image()  # read BEFORE anything else touches the clipboard
-        if self.engine.is_speaking():
-            self.stop_speech()
-        if img is None or not hasattr(img, "data"):
-            self.engine.say_notice(NOTICE_NO_CLIPBOARD_IMAGE)
-            return
-        self._describe_single_image(img)
-
-    def _describe_single_image(self, img) -> None:
-        """Read one image (Ctrl+Alt+I, or Ctrl+Alt+R without a selection) with the same waiting
+    def _describe_single_image(self, img, language: str = LANG_EN, translate_text: bool = False) -> None:
+        """Read one image (Ctrl+Alt+R / Ctrl+Alt+T without a selection) with the same waiting
         experience, cache and fallbacks as images inside a selection."""
         from src.image_description import STATUS_OFF, STATUS_READY
 
         if self.engine.is_speaking():
             self.stop_speech()
+        language = self._image_language(language)
         describer = self.image_describer
         status = describer.status()
         stream = self.engine.start_stream()
@@ -580,12 +682,13 @@ class ReadAloudService:
         future = None
         try:
             if status != STATUS_READY:
-                stream.append(NOTICE_IMAGES_OFF if status == STATUS_OFF else describer.unavailable_reason())
-            future = describer.submit(img, allow_engine=status == STATUS_READY)
-            res = self._wait_for_description(future, stream)
+                stream.append(words(language)["off"] if status == STATUS_OFF else self._setup_notice(describer, language))
+            future = describer.submit(img, allow_engine=status == STATUS_READY, language=language,
+                                      translate_text=translate_text)
+            res = self._wait_for_description(future, stream, language)
             if stream.cancelled:
                 return
-            if stream.append(self._result_piece(res, {})) and not stream.cancelled:
+            if stream.append(self._result_piece(res, {}, language)) and not stream.cancelled:
                 self._current_doc = TextDocument(stream.text)
         finally:
             stream.finish()
@@ -609,9 +712,15 @@ class ReadAloudService:
             self.stop_speech()
 
         text = self.capturer.get_selected_text()
+        image_parts = self._add_screen_images(text, self._captured_image_parts())
+        if image_parts:
+            self._translate_with_images(image_parts, kb_lang)
+            return
         if not text or not self.capturer.has_speakable_content(text):
             logging.info(f"Ctrl+Alt+T: no valid text captured (raw: {text!r}).")
             if self._announce_capture_failure():
+                return
+            if self._describe_without_selection(language=kb_lang, translate_text=True):
                 return
             if self.feedback_beeps:
                 try:
@@ -633,6 +742,20 @@ class ReadAloudService:
             self.engine.say_notice(NOTICE_TRANSLATION_NOT_INSTALLED)
             return
         self._translate_and_read(text, plan.source, plan.target)
+
+    def _translate_with_images(self, parts: List, kb_lang: str) -> None:
+        """Ctrl+Alt+T on a selection with images: the text is translated as usual and every image
+        is described in the keyboard language (text images translated, numbers kept exact)."""
+        target = norm_lang(kb_lang)
+        full_text = " ".join(p.text for p in parts if isinstance(p, TextPart))
+        needs_translation = any(plan_translation(p.text, target).translate
+                                for p in parts if isinstance(p, TextPart) and p.text.strip())
+        if needs_translation and not self.translator.is_installed():
+            logging.warning("Ctrl+Alt+T: the optional translation component is not installed.")
+            self.engine.say_notice(NOTICE_TRANSLATION_NOT_INSTALLED)
+            return
+        logging.info(f"Ctrl+Alt+T: selection with images ({len(full_text)} chars of text) -> {target}.")
+        self._read_with_images(parts, languages=[target] * len(parts), translate_to=target)
 
     def _translate_and_read(self, text: str, source: str, target: str) -> None:
         """Translate sentence by sentence into an open-ended read. No lock is held: a new
@@ -800,7 +923,7 @@ class ReadAloudService:
         self._active = True
         self._passthrough_active = False
         logging.info(
-            "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+I, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, and Ctrl+Alt+\\ (Passthrough Toggle)."
+            "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, and Ctrl+Alt+\\ (Passthrough Toggle)."
         )
 
     def stop(self) -> None:

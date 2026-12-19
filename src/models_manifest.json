@@ -108,21 +108,25 @@
     },
     "diagram-reading": {
       "title": "[Optional] Diagram reading (offline) - about 3.5 GB download",
-      "description": "Describes images and diagrams inside selected text (blocks, arrows, flow), in English, using a local AI model (Qwen3.5-4B). Nothing is sent over the internet.",
+      "description": "Describes pictures in selected text or under the mouse pointer: diagrams (blocks, arrows, flow), photos, and images that are mostly text such as HR flyers (all their text is read, Hebrew and English). Descriptions are spoken in English or Hebrew. Uses a local AI model (Qwen3.5-4B) and Tesseract OCR. Nothing is sent over the internet.",
+      "pip_download_mb": 25,
       "models": [
         "qwen3.5-4b-q4km",
-        "llama-cpp-b13465-cpu"
+        "llama-cpp-b13465-cpu",
+        "tessdata-best-heb-eng"
       ],
       "packages": [
         "pillow",
-        "comtypes"
+        "comtypes",
+        "tesserocr==2.13.0"
       ],
       "verify_imports": [
         "PIL",
-        "comtypes"
+        "comtypes",
+        "tesserocr"
       ],
       "ram_mb": 4000,
-      "speed_note": "about 8-20 seconds per diagram on the processor (about 1-2 seconds with a supported NVIDIA graphics card, +1.4 GB extra download)",
+      "speed_note": "about 8-20 seconds per diagram and 50-80 seconds per picture full of text on the processor (about 2-6 seconds with a supported NVIDIA graphics card, +1.4 GB extra download)",
       "notes": [
         "Runs as a local helper process on 127.0.0.1 only, started on the first image and stopped 5 minutes after the last one.",
         "Needs about 4 GB of free memory while describing; not recommended on computers with less than 12 GB of RAM."
@@ -133,12 +137,12 @@
       "data_paths": [
         "diagram"
       ],
-      "license_note": "Qwen3.5-4B: Apache-2.0 (Alibaba Qwen; GGUF by Unsloth). llama.cpp: MIT.",
+      "license_note": "Qwen3.5-4B: Apache-2.0 (Alibaba Qwen; GGUF by Unsloth). llama.cpp: MIT. Tesseract OCR engine and tessdata_best models: Apache-2.0; tesserocr binding: MIT.",
       "default": false
     },
     "diagram-reading-cuda": {
       "title": "NVIDIA acceleration for diagram reading (CUDA 12.4)",
-      "description": "Runs the diagram model on your NVIDIA graphics card: about 1-2 seconds per diagram instead of 8-20. The app checks that the card is really used and falls back to the processor otherwise.",
+      "description": "Runs the diagram model on your NVIDIA graphics card: about 2-6 seconds per picture instead of 8-80. The app checks that the card is really used and falls back to the processor otherwise.",
       "models": [
         "llama-cpp-b13465-cuda124"
       ],
@@ -347,6 +351,29 @@
       "runtime_files": [
         "Qwen3.5-4B-Q4_K_M.gguf",
         "mmproj-F16.gguf"
+      ],
+      "license": "Apache-2.0"
+    },
+    "tessdata-best-heb-eng": {
+      "version": "e12c65a9",
+      "kind": "tessdata",
+      "files": [
+        {
+          "path": "heb.traineddata",
+          "size": 3704077,
+          "sha256": "dbaa827aea6bc21215638447f17783a1004987c2d0bf5573d111fee397abdae5",
+          "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/heb.traineddata"
+        },
+        {
+          "path": "eng.traineddata",
+          "size": 15400601,
+          "sha256": "8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba",
+          "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/eng.traineddata"
+        }
+      ],
+      "runtime_files": [
+        "heb.traineddata",
+        "eng.traineddata"
       ],
       "license": "Apache-2.0"
     },

@@ -478,7 +478,7 @@ class TextCapturer:
             return None
 
     def get_clipboard_image(self, retries: int = 5, delay: float = 0.02):
-        """The image currently on the clipboard (Ctrl+Alt+I, e.g. after Win+Shift+S), as
+        """The image currently on the clipboard (Ctrl+Alt+R/T with nothing selected, after Win+Shift+S), as
         src.image_utils.ImageData, or None. Read-only: never writes to the clipboard."""
         cb = self._clipboard
         for _ in range(retries):
@@ -618,6 +618,7 @@ class TextCapturer:
         self.last_host = host
         self.last_hwnd = hwnd or 0
         self.last_process = process_name or ""
+        self.last_class = class_name or ""  # for diagnostics only (never the title)
         is_terminal = self.is_terminal_class(class_name)  # Hebrew visual-order fix applies
         combos = COPY_STRATEGIES[host]
         logging.debug(f"Capture: window class={class_name!r} process={process_name!r} host={host} keys={combos}")

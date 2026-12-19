@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from html.parser import HTMLParser
 from typing import List, Optional, Tuple, Union
 
+from src import image_diagnostics
 from src.image_utils import ImageData, make_image
 
 MAX_IMAGES = 5
@@ -46,7 +47,8 @@ class ImagePart:
 
     image: Optional[ImageData]
     alt: str = ""
-    reason: str = ""  # why there are no bytes: remote / missing / unsupported / cap
+    reason: str = ""  # why there are no bytes: remote / missing / unsupported / cap / offscreen
+    detail: str = ""  # diagnostic reason code (src/image_diagnostics.py), never spoken
 
 
 Part = Union[TextPart, ImagePart]
@@ -288,6 +290,8 @@ def build_parts(plain_text: str, html: Optional[bytes], rtf: Optional[bytes],
                 if src_kind == "remote":
                     if not _attr_too_small(attrs):
                         parts.append(ImagePart(None, alt, "remote"))
+                    else:
+                        image_diagnostics.note(image_diagnostics.REASON_TOO_SMALL)
                     continue
                 data = (read_local_image(src) if src_kind == "file" else
                         decode_data_uri(src) if src_kind == "data" else None)
@@ -299,6 +303,8 @@ def build_parts(plain_text: str, html: Optional[bytes], rtf: Optional[bytes],
                 if img is None:
                     if not _attr_too_small(attrs):
                         parts.append(ImagePart(None, alt, "missing" if data is None else "unsupported"))
+                    else:
+                        image_diagnostics.note(image_diagnostics.REASON_TOO_SMALL)
                     continue
                 parts.append(ImagePart(img, alt))
     if not parts and pictures:
@@ -320,6 +326,7 @@ def apply_caps(parts: List[Part], max_images: int = MAX_IMAGES) -> Optional[List
     for p in parts:
         if isinstance(p, ImagePart) and p.image is not None:
             if p.image.too_small:
+                image_diagnostics.note(image_diagnostics.REASON_TOO_SMALL)
                 continue
             if described >= max_images:
                 p = ImagePart(None, p.alt, "cap")
@@ -333,7 +340,7 @@ def apply_caps(parts: List[Part], max_images: int = MAX_IMAGES) -> Optional[List
 
 def parts_from_clipboard_formats(png: Optional[bytes], dib: Optional[bytes],
                                  html: Optional[bytes]) -> Optional[ImageData]:
-    """The image currently on the clipboard (Ctrl+Alt+I): PNG first, then DIB/DIBV5, then the
+    """The image currently on the clipboard (Ctrl+Alt+R/T with nothing selected): PNG first, then DIB/DIBV5, then the
     first local or data: image of an HTML copy (for example "Copy image" in a browser often puts
     both the bitmap and HTML)."""
     from src.image_utils import dib_to_bmp

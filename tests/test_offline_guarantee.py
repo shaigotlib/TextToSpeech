@@ -12,7 +12,7 @@
    loopback client in src/llama_server.py. No online/cloud SDK exists in the app.
 3. Pure-English text never enters the clip pipeline: it is spoken directly by SAPI5.
 4. Images: reading a selection that contains images (Word temp files, data: URIs, https images,
-   network-share paths) and Ctrl+Alt+I make ZERO network calls, with diagram reading off, not
+   network-share paths) and the no-selection picture path make ZERO network calls, with diagram reading off, not
    installed, or running (a fake llama-server child stands in for the model: loopback only).
 """
 
@@ -319,7 +319,7 @@ class TestNoNetworkImports(unittest.TestCase):
 
 
 class TestImageNetworkGuarantee(unittest.TestCase):
-    """Images in a selection and Ctrl+Alt+I: no network unless online diagram reading is on."""
+    """Images in a selection and with nothing selected (clipboard picture): no network."""
 
     def setUp(self):
         from tests.image_fixtures import cf_html, png_bytes
@@ -404,13 +404,18 @@ class TestImageNetworkGuarantee(unittest.TestCase):
                     service.on_hotkey_pressed()  # Ctrl+Alt+R on a selection with 4 images
                     self.assertTrue(engine.wait_until_done(30))
                     doc = service.get_current_doc()
-                    service.on_describe_clipboard_image_pressed()  # Ctrl+Alt+I
+                    watcher = mock.MagicMock()  # a Win+Shift+S picture from a few seconds ago
+                    watcher.has_fresh_image.return_value = True
+                    watcher.fresh_image_age.return_value = 3.0
+                    service._clipboard_watcher = watcher
+                    # Ctrl+Alt+R / Ctrl+Alt+T with nothing selected
+                    self.assertTrue(service._describe_without_selection(language="en"))
                     self.assertTrue(engine.wait_until_done(30))
                 self.assertEqual(blocker.attempts, [], f"network access attempted: {blocker.attempts}")
                 self.assertEqual(blocker.loopback, [])
                 self.assert_text_order(doc.raw_text)
                 self.assertIn(notice, service.get_current_doc().raw_text)
-                self.assertEqual(cb.data, {CF_PNG: self.clip_png})  # Ctrl+Alt+I never wrote it
+                self.assertEqual(cb.data, {CF_PNG: self.clip_png})  # describing it never wrote the clipboard
 
     def test_local_model_uses_only_its_loopback_helper(self):
         """The real engine stack with a FAKE llama-server child (no model): the only connections
@@ -423,7 +428,7 @@ class TestImageNetworkGuarantee(unittest.TestCase):
         made = fake_server_factory()
         model = dm.DiagramModel(paths, self.tmp, server_factory=made, idle_seconds=0, selftest=None)
         self.addCleanup(model.stop)
-        local = LocalModelEngine(model_factory=lambda p: model)
+        local = LocalModelEngine(model_factory=lambda p: model, ocr_factory=lambda: None)
         local._paths = lambda: paths
         describer = self.make_describer("local", local=local)
         self.addCleanup(describer.close)

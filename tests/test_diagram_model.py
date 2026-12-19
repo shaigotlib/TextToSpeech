@@ -106,13 +106,13 @@ class TestEngineWithFakeServer(TempRoot):
     def test_describe_over_loopback_and_idle_stop(self):
         factory = fake_server_factory()
         model = self.model(factory, devices="", idle_seconds=0.3)  # no CUDA device: CPU build
-        engine = LocalModelEngine(model_factory=lambda paths: model)
+        engine = LocalModelEngine(model_factory=lambda paths: model, ocr_factory=lambda: None)
         engine._paths = lambda: self.paths
         image = make_image(png_bytes(1600, 900), "data-uri")
         desc = engine.describe(image, [])
         self.assertEqual(desc.kind, "diagram")
         self.assertTrue(desc.spoken().startswith("Diagram. A flowchart that reads user input"))
-        self.assertIn("Save OK? leads to End, labeled Yes.", desc.details)
+        self.assertIn("Save OK? leads to End, labeled Yes.", desc.spoken())
         self.assertEqual(model.device, "cpu")
         device, server, command = factory.made[0]
         self.assertEqual(device, "cpu")
@@ -131,8 +131,8 @@ class TestEngineWithFakeServer(TempRoot):
     def test_images_are_downscaled_to_768(self):
         seen = []
         model = mock.MagicMock()
-        model.describe_raw.side_effect = lambda media, data, cancelled=None: seen.append(data) or QWEN_ANSWER
-        engine = LocalModelEngine(model_factory=lambda paths: model)
+        model.describe_raw.side_effect = lambda media, data, cancelled=None, **kw: seen.append(data) or QWEN_ANSWER
+        engine = LocalModelEngine(model_factory=lambda paths: model, ocr_factory=lambda: None)
         engine._paths = lambda: self.paths
         engine.describe(make_image(png_bytes(2000, 1000), "x"), [])
         from src.image_utils import image_size
@@ -282,7 +282,7 @@ class TestWaitingSound(unittest.TestCase):
         while not stream.is_drained and time.monotonic() < deadline:
             time.sleep(0.02)
         self.assertTrue(stream.is_drained)
-        stream.append("Describing diagram...")
+        stream.append("Describing image...")
         self.assertFalse(stream.is_drained)  # new text to speak
         stream.finish()
 

@@ -13,10 +13,12 @@
 """
 
 import re
-from typing import Callable, List, Optional
+from contextlib import nullcontext
+from typing import Callable, ContextManager, List, Optional, Tuple
 
 from src.clipboard_images import ImagePart, Part, TextPart, apply_caps
-from src.image_utils import make_image
+from src.image_diagnostics import REASON_BLOCKED, REASON_CAPTURE_FAILED, REASON_NOT_IN_UIA, REASON_OFFSCREEN
+from src.image_utils import MIN_EDGE, make_image
 from src.screen_images import OBJECT_REPLACEMENT, ScreenImage, SelectionImages
 
 UNRESOLVED_REASONS = ("remote", "missing")
@@ -49,10 +51,15 @@ def _norm(s: str) -> str:
     return " ".join((s or "").split())
 
 
-def _captured_part(img: ScreenImage, alt: str, capture: Callable[[ScreenImage], Optional[bytes]]) -> ImagePart:
+def _captured_part(img: ScreenImage, alt: str, capture: Callable[[ScreenImage], Optional[bytes]],
+                   reason: str = "") -> ImagePart:
     data = capture(img)
     if not data:
-        return ImagePart(None, alt or img.name, "offscreen")
+        tiny = min(img.rect[2] - img.rect[0], img.rect[3] - img.rect[1]) < MIN_EDGE
+        detail = (REASON_OFFSCREEN if img.offscreen else
+                  REASON_BLOCKED if reason == "remote" and tiny else  # only its alt text box is shown
+                  REASON_CAPTURE_FAILED)
+        return ImagePart(None, alt or img.name, "offscreen", detail)
     return ImagePart(make_image(data, SOURCE_SCREEN, alt or img.name), alt or img.name)
 
 
@@ -102,34 +109,61 @@ def split_at_markers(text: str, uia_text: str, count: int) -> List[str]:
     return pieces
 
 
+def _neighbour_text(parts: List[Part], i: int) -> Tuple[str, str]:
+    """Text of the parts right before and right after part ``i`` ("" when that is not text)."""
+    before = parts[i - 1].text if i > 0 and isinstance(parts[i - 1], TextPart) else ""
+    after = parts[i + 1].text if i + 1 < len(parts) and isinstance(parts[i + 1], TextPart) else ""
+    return before, after
+
+
 def merge_screen_images(text: str, parts: Optional[List[Part]], found: SelectionImages,
-                        capture: Callable[[ScreenImage], Optional[bytes]]) -> Optional[List[Part]]:
+                        capture: Callable[[ScreenImage], Optional[bytes]],
+                        between: Optional[Callable[[str, str], Optional[ScreenImage]]] = None,
+                        capturing: Optional[Callable[[], ContextManager]] = None) -> Optional[List[Part]]:
     """The selection's parts with on-screen images filled in, or ``parts`` unchanged when the
-    screen offers nothing new. Never raises for odd inputs."""
+    screen offers nothing new. Never raises for odd inputs.
+
+    Two phases: every image is LOCATED first (accessibility elements; ``between(before, after)``
+    for images the tree doesn't list, e.g. an empty alt text, found between their neighbouring
+    texts), then all are CAPTURED inside ``capturing()`` (which hides the selection highlight that
+    browsers paint over selected pictures, and restores it afterwards)."""
     screen = list(found.images)
+    plan: List[Tuple[str, object]] = []  # ("part", Part) | ("capture", (ScreenImage, alt)) | ("missing", alt)
     if parts:
         image_parts = [p for p in parts if isinstance(p, ImagePart)]
         pairs = _pair(image_parts, screen)
-        out: List[Part] = []
         it = iter(pairs)
-        for p in parts:
+        for i, p in enumerate(parts):
             if not isinstance(p, ImagePart):
-                out.append(p)
+                plan.append(("part", p))
                 continue
             s = next(it)
             if p.image is None and p.reason in UNRESOLVED_REASONS:
-                out.append(_captured_part(s, p.alt, capture) if s is not None else ImagePart(None, p.alt, "offscreen"))
+                if s is None and between is not None:
+                    before, after = _neighbour_text(parts, i)
+                    if before.strip() and after.strip():
+                        s = between(before, after)
+                plan.append(("capture", (s, p.alt, p.reason)) if s is not None else ("missing", p.alt))
             else:
-                out.append(p)  # bytes already there (Word, data: URIs): no capture, no duplicate
-        return apply_caps(out)  # None when only icons were found: read the plain text
-    if not screen:
-        return parts
-    pieces = split_at_markers(text, found.text, len(screen))
-    out = []
-    for k, img in enumerate(screen):
-        if pieces[k].strip():
-            out.append(TextPart(pieces[k].strip()))
-        out.append(_captured_part(img, "", capture))
-    if pieces[-1].strip():
-        out.append(TextPart(pieces[-1].strip()))
+                plan.append(("part", p))  # bytes already there (Word, data: URIs): no capture, no duplicate
+    else:
+        if not screen:
+            return parts
+        pieces = split_at_markers(text, found.text, len(screen))
+        for k, img in enumerate(screen):
+            if pieces[k].strip():
+                plan.append(("part", TextPart(pieces[k].strip())))
+            plan.append(("capture", (img, "", "")))
+        if pieces[-1].strip():
+            plan.append(("part", TextPart(pieces[-1].strip())))
+    out: List[Part] = []
+    with (capturing() if capturing is not None and any(k == "capture" for k, _ in plan) else nullcontext()):
+        for kind, value in plan:
+            if kind == "part":
+                out.append(value)  # type: ignore[arg-type]
+            elif kind == "capture":
+                img, alt, reason = value  # type: ignore[misc]
+                out.append(_captured_part(img, alt, capture, reason))
+            else:
+                out.append(ImagePart(None, value, "offscreen", REASON_NOT_IN_UIA))  # type: ignore[arg-type]
     return apply_caps(out)  # None when only icons were found: read the plain text

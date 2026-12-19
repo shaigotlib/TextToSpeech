@@ -40,6 +40,11 @@ UIA_TEXT_PATTERN = 10014
 UIA_CONTROL_TYPE_PROP = 30003
 OBJECT_REPLACEMENT = "￼"
 PW_RENDERFULLCONTENT = 2
+HIDE_SELECTION_REPAINT_SECONDS = 0.15
+# Windows whose web content tints selected pictures (Chrome, Edge, new Outlook, Teams, Electron).
+TINTING_WINDOW_CLASSES = ("Chrome_WidgetWin_1", "Chrome_WidgetWin_0")
+BETWEEN_WORDS = 3
+SCROLLBAR_STRIP = 24  # px at the right edge of a page band ignored when trimming  # words of text before / after an image used to find it on screen
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
 MIN_VISIBLE_FRACTION = 0.6  # an image less than 60% visible counts as off screen
 
@@ -99,6 +104,7 @@ class ScreenImage:
     offscreen: bool = False
     hwnd: int = 0  # top-level window that shows it
     position: int = 0  # order inside the selection / document
+    trim: bool = False  # a band located between two text lines: trim the page background around it
 
 
 @dataclass
@@ -222,6 +228,37 @@ def capture_rect(hwnd: int, rect: Rect) -> Optional[bytes]:
         screen.DeleteDC()
         win32gui.ReleaseDC(0, screen_hdc)
     return None if mostly_blank(bits) else bmp_file(w, h, bits)
+
+
+def trim_background(bmp: bytes, tolerance: int = 12, margin: int = 2) -> Optional[bytes]:
+    """Crop a captured band to its content: everything that differs from the background colour
+    (the top-left pixel). None when the content touches the band's top or bottom edge: the
+    picture continues beyond it (beside text in a table, or cut by the window edge) and only part
+    of it would be read. Unchanged when Pillow is missing or nothing stands out."""
+    try:
+        import io
+
+        from PIL import Image, ImageChops
+
+        im = Image.open(io.BytesIO(bmp)).convert("RGB")
+        bg = Image.new("RGB", im.size, im.getpixel((0, 0)))
+        diff = ImageChops.difference(im, bg).convert("L").point(lambda v: 255 if v > tolerance else 0)
+        if im.width > 4 * SCROLLBAR_STRIP:  # a band across the page may end in the scroll bar
+            diff.paste(0, (im.width - SCROLLBAR_STRIP, 0, im.width, im.height))
+        box = diff.getbbox()
+        if not box:
+            return bmp
+        if box[1] == 0 or box[3] >= im.height:
+            logging.info("Picture located between text lines is only partly visible; skipped.")
+            return None
+        box = (max(0, box[0] - margin), max(0, box[1] - margin), min(im.width, box[2] + margin),
+               min(im.height, box[3] + margin))
+        out = io.BytesIO()
+        im.crop(box).save(out, "BMP")
+        return out.getvalue()
+    except Exception as e:
+        logging.debug(f"Background trim skipped: {e!r}")
+        return bmp
 
 
 # ---------------------------------------------------------------------------------- UIA
@@ -358,6 +395,81 @@ class UiaBackend:
                                    hwnd=hwnd, position=n))
         return SelectionImages(out, text)
 
+    @staticmethod
+    def _first_rect(rng) -> Optional[Rect]:
+        """The first line rectangle of a text range ((left, top, width, height) quadruples)."""
+        try:
+            vals = list(rng.GetBoundingRectangles() or [])
+        except Exception:
+            return None
+        if len(vals) < 4:
+            return None
+        left, top, w, h = (int(round(v)) for v in vals[:4])
+        return (left, top, left + w, top + h)
+
+    def region_between(self, foreground_hwnd: int, before: str, after: str) -> Optional[Rect]:
+        """Where an image WITHOUT an accessibility element is shown (web pages and e-mail drop
+        pictures with an empty alt text from the tree): the band between the line holding the
+        last words before it and the line holding the first words after it, across the document.
+        None when either text is not on screen."""
+        uia, UIA = self._client()
+        doc, tp = self._document_with_selection(uia, UIA, foreground_hwnd)
+        if tp is None or not before.split() or not after.split():
+            return None
+        sel = tp.GetSelection().GetElement(0)
+        tail = " ".join(before.split()[-BETWEEN_WORDS:])
+        head = " ".join(after.split()[:BETWEEN_WORDS])
+        r_before = sel.FindText(tail, 1, 1)  # backward: the occurrence nearest the end
+        r_after = sel.FindText(head, 0, 1)
+        if not r_before or not r_after:
+            return None
+        a, b = self._first_rect(r_before), self._first_rect(r_after)
+        if a is None or b is None:
+            return None
+        doc_rect = self._rect(doc)
+        top, bottom = a[3], b[1]
+        if bottom - top < MIN_EDGE:
+            return None
+        return intersect((doc_rect[0], top, doc_rect[2], bottom), doc_rect)
+
+    @contextmanager
+    def selection_hidden(self, foreground_hwnd: int):
+        """Collapse the selection while pictures are captured, then select the same range again.
+        Chromium paints selected pictures with the highlight colour over them (only ~17 % of the
+        picture is left visible), which ruins reading them; with the selection collapsed for a
+        moment (one repaint, ~0.15 s) they are captured as shown normally."""
+        saved = None
+        try:
+            uia, UIA = self._client()
+            doc, tp = self._document_with_selection(uia, UIA, foreground_hwnd)
+            if tp is not None:
+                sel = tp.GetSelection().GetElement(0)
+                visible = tp.GetVisibleRanges()
+                n = visible.Length if visible else 0
+                # Selecting again scrolls the selection's end into view: only hide a selection
+                # whose end is on screen (the usual mouse selection), so nothing ever scrolls.
+                end_on_screen = n > 0 and sel.CompareEndpoints(1, visible.GetElement(0), 0) >= 0                     and sel.CompareEndpoints(1, visible.GetElement(n - 1), 1) <= 0
+                if not end_on_screen:
+                    logging.info("The selection continues off screen: pictures are captured with the selection "
+                                 "highlight over them.")
+                else:
+                    saved = sel.Clone()
+                    caret = visible.GetElement(0).Clone()
+                    caret.MoveEndpointByRange(1, caret, 0)  # End := Start: a caret on screen, no highlight
+                    caret.Select()
+                    time.sleep(HIDE_SELECTION_REPAINT_SECONDS)
+        except Exception as e:
+            logging.info(f"Could not hide the selection for the capture: {e!r}")
+            saved = None
+        try:
+            yield
+        finally:
+            if saved is not None:
+                try:
+                    saved.Select()
+                except Exception as e:
+                    logging.warning(f"Could not restore the selection after the capture: {e!r}")
+
     def image_at(self, x: int, y: int) -> Optional[ScreenImage]:
         """The image element under the point: the hit element or an ancestor if it is an image,
         otherwise the smallest image of that window whose rectangle contains the point (web pages
@@ -434,6 +546,37 @@ class ScreenImageFinder:
             logging.info(f"UIA selection lookup failed: {e!r}")
             return SelectionImages()
 
+    def image_between(self, foreground_hwnd: int, before: str, after: str) -> Optional[ScreenImage]:
+        """An image the accessibility tree doesn't list, located between two pieces of text."""
+        if not self.available():
+            return None
+        try:
+            with per_monitor_dpi():
+                rect = self.backend.region_between(foreground_hwnd, before, after)
+        except Exception as e:
+            logging.info(f"UIA text-range lookup failed: {e!r}")
+            return None
+        if rect is None:
+            return None
+        return ScreenImage("", rect, False, foreground_hwnd or 0, trim=True)
+
+    @contextmanager
+    def capturing(self, foreground_hwnd: int):
+        """Context for capturing the selection's pictures: hides a browser's selection highlight."""
+        cm = None
+        if self.available():
+            try:
+                cm = self.backend.selection_hidden(foreground_hwnd)
+                cm.__enter__()
+            except Exception as e:
+                logging.info(f"Selection not hidden: {e!r}")
+                cm = None
+        try:
+            yield
+        finally:
+            if cm is not None:
+                cm.__exit__(None, None, None)
+
     def image_under_cursor(self) -> Optional[ScreenImage]:
         if not self.available():
             return None
@@ -454,7 +597,8 @@ class ScreenImageFinder:
                 vis = visible_rect(img.rect, self._window_rect(img.hwnd) if img.hwnd else None, self._monitors())
                 if vis is None or width(vis) < MIN_EDGE or height(vis) < MIN_EDGE:
                     return None
-                return self._capture(img.hwnd, vis)
+                data = self._capture(img.hwnd, vis)
+                return trim_background(data) if data and img.trim else data
         except Exception as e:
             logging.info(f"Screen capture failed: {e!r}")
             return None

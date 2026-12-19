@@ -384,12 +384,16 @@ class FakeFinder:
     def image_under_cursor(self):
         return self.under_cursor
 
+    def image_between(self, hwnd, before, after):
+        self.between_calls = getattr(self, "between_calls", []) + [(before, after)]
+        return getattr(self, "between_result", None)
+
     def capture(self, img):
         return fake_bmp(300, 200) if self.capture_ok and not img.offscreen else None
 
 
 class TestServiceFlows(unittest.TestCase):
-    def service(self, finder, text="", parts=None, process="chrome.exe", watcher=None, clipboard_image=None):
+    def service(self, finder, text="", parts=None, process="chrome.exe", watcher=None, clipboard_image=None, kb="en"):
         from tests.test_image_description import FakeDescriber, FakeStream
 
         engine = mock.MagicMock()
@@ -406,7 +410,8 @@ class TestServiceFlows(unittest.TestCase):
         capturer.get_clipboard_image.return_value = clipboard_image
         self.describer = FakeDescriber({})
         svc = ras.ReadAloudService(engine=engine, capturer=capturer, hotkey_mgr=mock.MagicMock(), feedback_beeps=False,
-                                   image_describer=self.describer, screen_finder=finder, clipboard_watcher=watcher)
+                                   image_describer=self.describer, screen_finder=finder, clipboard_watcher=watcher,
+                                   keyboard_language_fn=lambda: kb)
         return svc, engine
 
     def test_pdf_selection_images_are_read_in_place(self):
@@ -475,6 +480,222 @@ class TestServiceFlows(unittest.TestCase):
         svc = ras.ReadAloudService(engine=engine, capturer=mock.MagicMock(), hotkey_mgr=mock.MagicMock(), feedback_beeps=False)
         self.assertFalse(svc.screen_finder.available())
         self.assertIsNone(svc._clipboard_watcher)
+
+
+class TestUnreadableImageDiagnostics(unittest.TestCase):
+    """Every image that can't be read gets one log line: process, window class, capture path and a
+    reason code - never text, alt text, URLs, titles or image data (e-mail is private)."""
+
+    SECRET = "Quarterly salary review for Dana"
+
+    def run_read(self, finder, parts, text, process="chrome.exe", window_class="Chrome_WidgetWin_1"):
+        svc, _ = TestServiceFlows.service(self, finder, text=text, parts=parts, process=process)
+        svc.capturer.last_class = window_class
+        with self.assertLogs(level="INFO") as logs:
+            svc.on_hotkey_pressed()
+        return [l for l in logs.output if "Unreadable image" in l], logs.output
+
+    def test_remote_picture_not_on_screen_is_logged_without_content(self):
+        parts = [TextPart(self.SECRET), ImagePart(None, "Logo of " + self.SECRET, "remote"), TextPart("Regards")]
+        finder = FakeFinder(SelectionImages([], f"{self.SECRET} Regards"))  # the page answered, no image element
+        lines, everything = self.run_read(finder, parts, f"{self.SECRET} Regards")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("process=chrome.exe class=Chrome_WidgetWin_1 path=clipboard+screen reason=not_found_in_uia",
+                      lines[0])
+        self.assertFalse(any(self.SECRET in l or "Logo" in l for l in everything))
+
+    def test_offscreen_and_capture_failures_are_told_apart(self):
+        parts = [TextPart("A"), ImagePart(None, "x", "remote"), ImagePart(None, "y", "remote"), TextPart("B")]
+        found = SelectionImages([ScreenImage("x", (0, 0, 300, 200), hwnd=1, offscreen=True, position=0),
+                                 ScreenImage("y", (0, 0, 300, 200), hwnd=1, position=1)], "A x y B")
+        finder = FakeFinder(found)
+        finder.capture_ok = False
+        lines, _ = self.run_read(finder, parts, "A B")
+        reasons = sorted(l.rsplit("reason=", 1)[1] for l in lines)
+        self.assertEqual(reasons, ["capture_failed", "offscreen"])
+
+    def test_tiny_images_are_logged_as_too_small(self):
+        from src import image_diagnostics as diag
+        from src.clipboard_images import apply_caps
+
+        diag.take_notes()
+        tiny = make_image(fake_bmp(20, 20), "test")
+        apply_caps([TextPart("t"), ImagePart(tiny), ImagePart(make_image(fake_bmp(300, 200), "test"))])
+        with self.assertLogs(level="INFO") as logs:
+            out = diag.report("OUTLOOK.EXE", "rctrl_renwnd32", "clipboard", [])
+        self.assertEqual(out, [("clipboard", "too_small")])
+        self.assertIn("process=OUTLOOK.EXE class=rctrl_renwnd32 path=clipboard reason=too_small", logs.output[0])
+
+    def test_window_class_and_process_are_sanitised(self):
+        from src.image_diagnostics import log_unreadable
+
+        with self.assertLogs(level="INFO") as logs:
+            log_unreadable("olk.exe", "Window title: Re: " + self.SECRET, "screen", "timeout")
+        self.assertNotIn(" ", logs.output[0].split("class=", 1)[1].split(" path=")[0])
+
+    def test_timeout_is_logged(self):
+        a = make_image(fake_bmp(300, 200), "screen")
+        from tests.test_image_description import FakeDescriber
+
+        svc, _ = TestServiceFlows.service(self, FakeFinder(), text="x", parts=[TextPart("Hi"), ImagePart(a)],
+                                          process="msedge.exe")
+        svc._image_describer = FakeDescriber({}, delay=5)
+        svc.capturer.last_class = "Chrome_WidgetWin_1"
+        with mock.patch.multiple(ras, ANNOUNCE_GRACE_SECONDS=0.01, IMAGE_WAIT_SECONDS=0.2),                 self.assertLogs(level="INFO") as logs:
+            svc.on_hotkey_pressed()
+        self.assertTrue(any("process=msedge.exe class=Chrome_WidgetWin_1 path=describe reason=timeout" in l
+                            for l in logs.output))
+
+    def test_pointer_image_too_small_is_logged(self):
+        finder = FakeFinder(under_cursor=ScreenImage("icon", (0, 0, 300, 200), hwnd=1))
+        finder.capture = lambda img: fake_bmp(30, 30)
+        svc, _ = TestServiceFlows.service(self, finder, text="")
+        svc.capturer.last_class = "Chrome_WidgetWin_1"
+        with self.assertLogs(level="INFO") as logs:
+            svc.on_hotkey_pressed()
+        self.assertTrue(any("path=under_pointer reason=too_small" in l for l in logs.output))
+
+
+def band_bmp(w, h, box=None, scrollbar=False, color=(200, 40, 40)):
+    """A white page band with a coloured picture at ``box`` (and a grey scroll bar)."""
+    from PIL import Image, ImageDraw
+    import io
+
+    im = Image.new("RGB", (w, h), (255, 255, 255))
+    d = ImageDraw.Draw(im)
+    if box:
+        d.rectangle(box, fill=color)
+    if scrollbar:
+        d.rectangle((w - 15, 0, w - 1, h - 1), fill=(140, 140, 140))
+    out = io.BytesIO()
+    im.save(out, "BMP")
+    return out.getvalue()
+
+
+class TestPicturesWithoutAccessibilityElement(unittest.TestCase):
+    """Web pages and e-mail drop pictures with an empty alt text from the accessibility tree: they
+    are located between the text before and after them and captured as a trimmed band."""
+
+    def test_trim_crops_to_the_picture_ignoring_the_scroll_bar(self):
+        from src.screen_images import trim_background
+
+        out = trim_background(band_bmp(900, 300, (40, 30, 339, 249), scrollbar=True))
+        self.assertEqual(image_size(out), (304, 224))  # the picture + 2 px margin
+
+    def test_trim_rejects_a_partly_visible_picture(self):
+        from src.screen_images import trim_background
+
+        self.assertIsNone(trim_background(band_bmp(900, 300, (40, 0, 339, 249))))  # continues above
+        self.assertIsNone(trim_background(band_bmp(900, 300, (40, 30, 339, 299))))  # cut at the bottom
+
+    def test_merge_uses_the_between_lookup_only_between_two_texts(self):
+        parts = [TextPart("Please see the details below."), ImagePart(None, "", "remote"),
+                 TextPart("The new process"), ImagePart(None, "", "remote"), ImagePart(None, "", "remote")]
+        calls = []
+
+        def between(before, after):
+            calls.append((before, after))
+            return ScreenImage("", (0, 0, 300, 200), hwnd=1, trim=True)
+
+        out = merge_screen_images("x", parts, SelectionImages([], "x"), lambda img: fake_bmp(300, 200), between)
+        self.assertEqual(calls, [("Please see the details below.", "The new process")])
+        images = [p for p in out if isinstance(p, ImagePart)]
+        self.assertIsNotNone(images[0].image)
+        self.assertEqual([p.detail for p in images[1:]], ["not_found_in_uia", "not_found_in_uia"])
+
+    def test_all_captures_happen_inside_the_capturing_context(self):
+        events = []
+
+        class Ctx:
+            def __enter__(self):
+                events.append("hide")
+
+            def __exit__(self, *a):
+                events.append("restore")
+
+        parts = [TextPart("A"), ImagePart(None, "x", "remote"), TextPart("B"), ImagePart(None, "y", "remote")]
+        found = SelectionImages([ScreenImage("x", (0, 0, 300, 200), hwnd=1), ScreenImage("y", (0, 0, 300, 200), hwnd=1)])
+        merge_screen_images("A B", parts, found, lambda img: events.append("capture") or fake_bmp(300, 200),
+                            capturing=Ctx)
+        self.assertEqual(events, ["hide", "capture", "capture", "restore"])
+
+    def test_no_capturing_context_when_nothing_is_captured(self):
+        ctx = mock.MagicMock()
+        parts = [TextPart("A"), ImagePart(make_image(fake_bmp(300, 200), "test")), TextPart("B")]
+        merge_screen_images("A B", parts, SelectionImages(), lambda img: None, capturing=ctx)
+        ctx.assert_not_called()
+
+    def service_with(self, window_class):
+        finder = FakeFinder(SelectionImages([ScreenImage("x", (0, 0, 300, 200), hwnd=1)], "A x B"))
+        finder.capturing = mock.MagicMock()
+        svc, _ = TestServiceFlows.service(self, finder, text="A B",
+                                          parts=[TextPart("A"), ImagePart(None, "x", "remote"), TextPart("B")])
+        svc.capturer.last_class = window_class
+        svc.on_hotkey_pressed()
+        return finder
+
+    def test_selection_is_hidden_only_in_browser_windows(self):
+        self.assertTrue(self.service_with("Chrome_WidgetWin_1").capturing.called)
+        self.assertFalse(self.service_with("OpusApp").capturing.called)  # Word: no selection tint
+
+
+class HideRange:
+    def __init__(self, name, log, compare=0):
+        self.name, self.log, self.compare = name, log, compare
+
+    def Clone(self):
+        return HideRange(self.name + "'", self.log, self.compare)
+
+    def MoveEndpointByRange(self, *a):
+        self.name += "(collapsed)"
+
+    def Select(self):
+        self.log.append("select " + self.name)
+
+    def CompareEndpoints(self, *a):
+        return self.compare
+
+
+class HideRanges:
+    def __init__(self, items):
+        self.items = items
+        self.Length = len(items)
+
+    def GetElement(self, i):
+        return self.items[i]
+
+
+class TestSelectionHidden(unittest.TestCase):
+    def backend(self, end_on_screen):
+        log = []
+        sel = HideRange("selection", log, compare=0 if end_on_screen else 1)
+        tp = mock.MagicMock()
+        tp.GetSelection.return_value = HideRanges([sel])
+        tp.GetVisibleRanges.return_value = HideRanges([HideRange("visible", log)])
+        b = UiaBackend(client=mock.MagicMock(), module=mock.MagicMock())
+        b._document_with_selection = lambda uia, UIA, hwnd: (mock.MagicMock(), tp)
+        return b, log
+
+    def test_collapses_on_screen_then_restores_the_same_selection(self):
+        b, log = self.backend(end_on_screen=True)
+        with mock.patch("src.screen_images.HIDE_SELECTION_REPAINT_SECONDS", 0):
+            with b.selection_hidden(1):
+                log.append("capture")
+        self.assertEqual(log, ["select visible'(collapsed)", "capture", "select selection'"])
+
+    def test_selection_ending_off_screen_is_left_alone(self):
+        b, log = self.backend(end_on_screen=False)  # restoring it would scroll the page
+        with b.selection_hidden(1):
+            log.append("capture")
+        self.assertEqual(log, ["capture"])
+
+    def test_restores_even_when_the_capture_fails(self):
+        b, log = self.backend(end_on_screen=True)
+        with mock.patch("src.screen_images.HIDE_SELECTION_REPAINT_SECONDS", 0):
+            with self.assertRaises(RuntimeError):
+                with b.selection_hidden(1):
+                    raise RuntimeError("boom")
+        self.assertEqual(log[-1], "select selection'")
 
 
 class TestScreenPathNoNetwork(unittest.TestCase):

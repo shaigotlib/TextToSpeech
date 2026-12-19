@@ -27,7 +27,7 @@ DEFAULTS: Dict[str, Any] = {
     "translation_gemma_threads": 0,  # 0 = automatic (half the logical CPUs, at most 8)
     "translation_gemma_start_timeout_seconds": 15,
     "translation_gemma_sentence_timeout_seconds": 12,
-    # Diagram reading (images inside a selection, Ctrl+Alt+I), always on this computer:
+    # Diagram reading (images in a selection or under the mouse pointer), always on this computer:
     # "local" (default): the optional local diagram model if installed, else the OCR labels;
     # "off": always just the OCR labels. Older files may say "online" (a removed option): it is
     # treated as "local" when the model is installed, else "off".

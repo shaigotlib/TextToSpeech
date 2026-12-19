@@ -237,7 +237,7 @@ class LlamaServer:
         return "".join(parts)
 
     def chat(self, content: list, timeout: float, max_tokens: int = 450,
-             cancelled: Callable[[], bool] = lambda: False) -> Dict:
+             cancelled: Callable[[], bool] = lambda: False, stop: Optional[List[str]] = None) -> Dict:
         """OpenAI-style /v1/chat/completions (used for image + text requests). Greedy decoding.
         Cancellation and the deadline close the connection, which makes llama-server stop.
         Returns the parsed JSON response."""
@@ -260,8 +260,11 @@ class LlamaServer:
 
         threading.Thread(target=watch, daemon=True, name=f"{self.name}ChatWatch").start()
         try:
-            body = json.dumps({"messages": [{"role": "user", "content": content}], "temperature": 0,
-                               "max_tokens": max_tokens, "cache_prompt": False}).encode("utf-8")
+            request = {"messages": [{"role": "user", "content": content}], "temperature": 0,
+                       "max_tokens": max_tokens, "cache_prompt": False}
+            if stop:
+                request["stop"] = list(stop)
+            body = json.dumps(request).encode("utf-8")
             conn.request("POST", "/v1/chat/completions", body=body, headers={
                 "Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"})
             resp = conn.getresponse()

@@ -1,7 +1,7 @@
 """Image description: engine selection (local / off, legacy "online" migration), the in-memory
 cache, the OCR fallback, cancellation and ordering, settings, and the reading flows including the
-waiting experience (Ctrl+Alt+R with images, Ctrl+Alt+I): "Describing diagram...", the distinct
-waiting sound, "Still working on the diagram." and the 45 s cap."""
+waiting experience (Ctrl+Alt+R with images, or with nothing selected): "Describing image...", the distinct
+waiting sound, "Still working on the image." and the 45 s cap."""
 
 import os
 import shutil
@@ -236,6 +236,7 @@ class FakeDescriber:
         self.delay = delay
         self.reason = reason
         self.submitted = []
+        self.modes = []  # (language, translate_text) of every request
         self.futures = []
 
     def status(self):
@@ -244,8 +245,9 @@ class FakeDescriber:
     def unavailable_reason(self):
         return "" if self._status in (STATUS_OFF, STATUS_READY) else self.reason
 
-    def submit(self, image, allow_engine=True):
+    def submit(self, image, allow_engine=True, language="en", translate_text=False):
         self.submitted.append((image, allow_engine))
+        self.modes.append((language, translate_text))
         fut = DescriptionFuture()
         self.futures.append(fut)
 
@@ -266,8 +268,10 @@ class FakeDescriber:
 
 
 class TestReadingFlows(unittest.TestCase):
-    def service(self, describer, parts=None, clipboard_image=None, stream=None):
+    def service(self, describer, parts=None, clipboard_image=None, stream=None, text="Before After", kb="en",
+                fresh_clipboard=False, hebrew_voice=True):
         engine = mock.MagicMock()
+        engine.has_hebrew_voice.return_value = hebrew_voice
         engine.is_speaking.return_value = False
         engine.is_hebrew.return_value = False
         self.stream = stream or FakeStream()
@@ -275,12 +279,17 @@ class TestReadingFlows(unittest.TestCase):
         self.styles = []
         engine.cue.set_style.side_effect = self.styles.append
         capturer = mock.MagicMock()
-        capturer.get_selected_text.return_value = "Before After"
-        capturer.has_speakable_content.return_value = True
+        capturer.get_selected_text.return_value = text
+        capturer.has_speakable_content.side_effect = lambda t: bool(t and t.strip())
         capturer.last_image_parts = parts
+        capturer.last_capture_issue = None
         capturer.get_clipboard_image.return_value = clipboard_image
+        watcher = mock.MagicMock()
+        watcher.has_fresh_image.return_value = fresh_clipboard
+        watcher.fresh_image_age.return_value = 3.0
         svc = ras.ReadAloudService(engine=engine, capturer=capturer, hotkey_mgr=mock.MagicMock(),
-                                   feedback_beeps=False, image_describer=describer)
+                                   feedback_beeps=False, image_describer=describer, keyboard_language_fn=lambda: kb,
+                                   clipboard_watcher=watcher)
         return svc, engine, capturer
 
     def test_ready_descriptions_are_read_in_place_without_announcement(self):
@@ -385,44 +394,47 @@ class TestReadingFlows(unittest.TestCase):
                            b.sha256: DescriptionResult("Image with labels: B.", **fail)})
         svc, _, _ = self.service(d, [TextPart("x"), ImagePart(a), ImagePart(b)])
         svc.on_hotkey_pressed()
-        self.assertEqual(self.stream.pieces, ["x", "Diagram description failed. Image with labels: A.",
+        self.assertEqual(self.stream.pieces, ["x", "Image description failed. Image with labels: A.",
                                               "Image with labels: B."])
 
-    def test_ctrl_alt_i_slow_model_gets_the_waiting_experience(self):
+    def test_no_selection_slow_model_gets_the_waiting_experience(self):
+        """Ctrl+Alt+R with nothing selected and a fresh Win+Shift+S picture on the clipboard."""
         image = img(3)
         d = FakeDescriber({image.sha256: DescriptionResult("Diagram. A loop.", engine="local")}, delay=0.5)
-        svc, _, capturer = self.service(d, clipboard_image=image)
+        svc, _, capturer = self.service(d, clipboard_image=image, text="", fresh_clipboard=True)
         with mock.patch.object(ras, "ANNOUNCE_GRACE_SECONDS", 0.05):
-            svc.on_describe_clipboard_image_pressed()
+            svc.on_hotkey_pressed()
         self.assertEqual(self.stream.pieces, [ras.NOTICE_DESCRIBING, "Diagram. A loop."])
         self.assertEqual(self.styles, [STYLE_WAITING, STYLE_SOFT])
-        capturer.get_selected_text.assert_not_called()  # no Ctrl+C, no sentinel
         capturer.set_clipboard_text.assert_not_called()
 
-    def test_ctrl_alt_i_off_and_not_installed(self):
+    def test_no_selection_off_and_not_installed(self):
         image = img(4)
         for status, notice in ((STATUS_OFF, ras.NOTICE_IMAGES_OFF), (STATUS_NOT_SET_UP, "Diagram reading is not installed.")):
             with self.subTest(status=status):
                 d = FakeDescriber({image.sha256: DescriptionResult("Image with labels: Sensor, Plant.")}, status=status)
-                svc, _, _ = self.service(d, clipboard_image=image)
-                svc.on_describe_clipboard_image_pressed()
+                svc, _, _ = self.service(d, clipboard_image=image, text="", fresh_clipboard=True)
+                svc.on_hotkey_pressed()
                 self.assertEqual(self.stream.pieces, [notice, "Image with labels: Sensor, Plant."])
                 self.assertFalse(d.submitted[0][1])  # labels only
 
-    def test_ctrl_alt_i_reads_clipboard_before_stopping_speech(self):
-        image = img(5)
-        svc, engine, capturer = self.service(FakeDescriber({}), clipboard_image=image)
-        engine.is_speaking.return_value = True
-        calls = []
-        capturer.get_clipboard_image.side_effect = lambda: calls.append("read") or image
-        engine.stop.side_effect = lambda: calls.append("stop")
-        svc.on_describe_clipboard_image_pressed()
-        self.assertEqual(calls[0], "read")
+    def test_no_selection_and_no_fresh_image_does_not_describe(self):
+        d = FakeDescriber({})
+        svc, engine, _ = self.service(d, clipboard_image=img(5), text="", fresh_clipboard=False)
+        svc.on_hotkey_pressed()
+        self.assertEqual(d.submitted, [])
+        engine.start_stream.assert_not_called()
 
-    def test_ctrl_alt_i_without_image(self):
-        svc, engine, _ = self.service(FakeDescriber({}), clipboard_image=None)
-        svc.on_describe_clipboard_image_pressed()
-        engine.say_notice.assert_called_once_with(ras.NOTICE_NO_CLIPBOARD_IMAGE)
+    def test_ctrl_alt_i_is_removed(self):
+        self.assertFalse(hasattr(ras, "HOTKEY_ID_DESCRIBE_IMAGE"))
+        self.assertFalse(hasattr(ras, "NOTICE_NO_CLIPBOARD_IMAGE"))
+        hotkeys = mock.MagicMock()
+        svc = ras.ReadAloudService(engine=mock.MagicMock(), capturer=mock.MagicMock(), hotkey_mgr=hotkeys,
+                                   feedback_beeps=False, image_describer=FakeDescriber({}))
+        svc.start()
+        self.addCleanup(svc.stop)
+        self.assertNotIn(ord("I"), [c.kwargs.get("vk_code") for c in hotkeys.add_hotkey.call_args_list])
+        self.assertFalse(hasattr(svc, "on_describe_clipboard_image_pressed"))
 
     def test_selection_without_images_keeps_the_plain_path(self):
         svc, engine, _ = self.service(FakeDescriber({}), parts=None)

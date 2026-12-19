@@ -21,7 +21,7 @@ import re
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 from src.llama_server import CREATE_NO_WINDOW, LlamaServer
@@ -32,9 +32,12 @@ MODEL_QWEN = "qwen3.5-4b-q4km"
 RUNTIME_CPU = "llama-cpp-b13465-cpu"
 RUNTIME_CUDA = "llama-cpp-b13465-cuda124"
 
-INPUT_EDGE = 768
+INPUT_EDGE = 768  # classification, diagrams, photos (measured sweet spot)
+TEXT_EDGE = 1024  # text images: more detail for small print (measured best with the OCR hint)
 MAX_TOKENS = 450
-CTX_SIZE = 8192
+TEXT_MAX_TOKENS = 900  # a whole flyer / e-mail transcription
+CTX_SIZE = 12288
+IMAGE_MAX_TOKENS = 4096  # llama-server caps image tokens at 2116 by default; 1024 px needs more
 START_TIMEOUT_S = 90.0  # first load reads 3.4 GB from disk
 REQUEST_TIMEOUT_S = 120.0
 MIN_VRAM_RISE_MB = 1000  # the 4B weights + encoder take ~4 GB of VRAM
@@ -45,6 +48,31 @@ PROMPT = (
     "arrow on its own line exactly as 'Source -> Target (arrow label)', using the exact text written in the "
     "blocks; omit the parentheses if the arrow has no label. Only list arrows you can actually see. "
     "If it is a photo, give the summary and one more sentence instead."
+)
+
+# One prompt that classifies the image and then describes or transcribes it (measured: 18/18 images
+# classified right; text images are then transcribed again with the OCR hint, see describe_image).
+COMBINED_PROMPT = (
+    "First decide what kind of image this is and write exactly one of these on the first line: "
+    "'TYPE: TEXT' (mostly text: a flyer, announcement, poster, document, letter, chat or e-mail screenshot, "
+    "table or schedule), 'TYPE: DIAGRAM' (blocks or shapes connected by arrows or lines: flowchart, block "
+    "diagram, architecture, process), or 'TYPE: PHOTO' (anything else).\n"
+    "If TEXT: transcribe ALL the text exactly as written, in natural reading order (right-to-left for Hebrew; "
+    "the title first, then the body, top to bottom; table rows one per line), one line per line of text. Keep "
+    "dates, times, places, names, phone numbers, e-mail addresses and links exactly as written. Do not translate "
+    "and do not describe fonts or colours. If there is a meaningful picture, add a last line 'VISUAL:' with at "
+    "most one short sentence about it, in English.\n"
+    "If DIAGRAM: write one line 'Summary:' with one or two sentences in English: what kind of diagram it is and "
+    "its main flow. Then write 'Connections:' and list every arrow on its own line exactly as 'Source -> Target "
+    "(arrow label)', using the exact text written in the blocks, in its original language; omit the "
+    "parentheses if the arrow has no label. Only list arrows you can actually see.\n"
+    "If PHOTO: write one line 'Summary:' with one or two sentences in English describing it."
+)
+
+OCR_HINT = (
+    "\nAn OCR program already read the text in this image (it may contain mistakes, missing words or a wrong "
+    "order, especially on busy backgrounds):\n<<<\n{ocr}\n>>>\nIf the image is TEXT, use the OCR text to get "
+    "the exact characters, numbers and links, but correct its mistakes and its order by looking at the image."
 )
 
 ARROW_SPLIT = re.compile(r"\s*(?:-->|->|→|=>)\s*")
@@ -67,8 +95,56 @@ def _clean(text: str) -> str:
     return " ".join(text.split()).strip(" -")
 
 
+def final_answer(raw: str) -> str:
+    """With reasoning turned off, Qwen3.5 usually writes its answer, a stray '</think>', and the
+    same answer again (measured in 45 of 46 replies): keep one copy."""
+    text = re.sub(r"(?is)<think>.*?</think>", "", raw or "")
+    if "</think>" in text:
+        tail = text.rsplit("</think>", 1)[1].strip()
+        text = tail or text.split("</think>", 1)[0]
+    return text.strip()
+
+
+@dataclass
+class CombinedResult:
+    kind: str  # "text", "diagram" or "image"
+    parsed: Optional[ParsedDescription] = None  # diagrams and photos
+    text_lines: List[str] = field(default_factory=list)  # text images, in reading order
+    visual: str = ""  # text images: one sentence about a picture, if any
+
+
+TYPE_RE = re.compile(r"^\s*\**\s*TYPE\s*:\s*\**\s*(TEXT|DIAGRAM|PHOTO)\b", re.I | re.M)
+
+
+def parse_combined(raw: str) -> CombinedResult:
+    """Parse a COMBINED_PROMPT answer: the TYPE line, then a transcription (TEXT) or a
+    Summary/Connections description (DIAGRAM, PHOTO). No TYPE line: treated as before."""
+    text = final_answer(raw)
+    m = TYPE_RE.search(text)
+    kind = m.group(1).upper() if m else ""
+    body = (text[:m.start()] + text[m.end():]).strip() if m else text
+    if kind == "TEXT":
+        lines, visual = [], ""
+        for line in body.splitlines():
+            stripped = line.strip().strip("*").strip()
+            if not stripped:
+                continue
+            if stripped.upper().startswith("VISUAL:"):
+                visual = stripped.split(":", 1)[1].strip()
+                continue
+            lines.append(stripped)
+        return CombinedResult("text", text_lines=lines, visual=visual)
+    # A one-sentence note about a picture belongs to text images only (the model sometimes adds it).
+    body = "\n".join(l for l in body.splitlines() if not l.strip().strip("*").upper().startswith("VISUAL:"))
+    parsed = parse_model_output(body)
+    if kind == "PHOTO":
+        parsed.connections = []
+    return CombinedResult(parsed.kind, parsed=parsed)
+
+
 def parse_model_output(raw: str) -> ParsedDescription:
-    text = re.sub(r"(?is)<think>.*?</think>", "", raw or "").strip()
+    text = final_answer(raw)
+    text = TYPE_RE.sub("", text).strip()
     summary_parts: List[str] = []
     extra_parts: List[str] = []
     connections: List[Tuple[str, str, str]] = []
@@ -139,11 +215,11 @@ def spoken_description(parsed: ParsedDescription) -> Tuple[str, str]:
 
 
 # ------------------------------------------------------------------ image + request
-def image_request_content(media_type: str, data: bytes) -> list:
+def image_request_content(media_type: str, data: bytes, prompt: str = PROMPT) -> list:
     b64 = base64.b64encode(data).decode("ascii")
     return [
         {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{b64}"}},
-        {"type": "text", "text": PROMPT},
+        {"type": "text", "text": prompt},
     ]
 
 
@@ -174,9 +250,9 @@ class DiagramPaths:
 
 
 def find_paths(models) -> Optional[DiagramPaths]:
-    """Installed files of the diagram component (None when not installed)."""
-    if not models.is_component_installed(COMPONENT_DIAGRAM):
-        return None
+    """Installed files of the diagram component (None when not installed). Only the model and
+    its runtime are required: the Tesseract hint (src/text_ocr.py) is optional, so a copy
+    installed before it was added keeps describing images."""
     model_dir = models.model_dir(MODEL_QWEN)
     cpu_dir = models.model_dir(RUNTIME_CPU)
     if not model_dir or not cpu_dir:
@@ -236,7 +312,8 @@ class DiagramModel:
     # ---- server management
     def _make_server(self, device: str) -> LlamaServer:
         exe = self.paths.cuda_exe if device == "cuda" else self.paths.cpu_exe
-        extra = ["--mmproj", self.paths.mmproj, "--reasoning-budget", "0", "--no-ui"]
+        extra = ["--mmproj", self.paths.mmproj, "--reasoning-budget", "0", "--no-ui",
+                 "--image-max-tokens", str(IMAGE_MAX_TOKENS)]
         extra += ["-ngl", "99", "--device", "CUDA0"] if device == "cuda" else ["-ngl", "0"]
         log = os.path.join(self.data_root, "diagram", f"llama_server_{device}.log")
         os.makedirs(os.path.dirname(log), exist_ok=True)
@@ -310,14 +387,15 @@ class DiagramModel:
             return self.server
 
     # ---- describing
-    def describe_raw(self, media_type: str, data: bytes, cancelled: Callable[[], bool] = lambda: False) -> str:
+    def describe_raw(self, media_type: str, data: bytes, cancelled: Callable[[], bool] = lambda: False,
+                     prompt: str = PROMPT, max_tokens: int = MAX_TOKENS, stop: Optional[List[str]] = None) -> str:
         with self._lock:
             self._cancel_idle_timer()
             try:
                 server = self.ensure_server(cancelled)
                 t0 = time.perf_counter()
-                response = server.chat(image_request_content(media_type, data), timeout=REQUEST_TIMEOUT_S,
-                                       max_tokens=MAX_TOKENS, cancelled=cancelled)
+                response = server.chat(image_request_content(media_type, data, prompt), timeout=REQUEST_TIMEOUT_S,
+                                       max_tokens=max_tokens, cancelled=cancelled, stop=stop)
                 logging.info(f"Diagram model ({self.device}) answered in {time.perf_counter() - t0:.1f}s.")
                 return response_text(response)
             finally:

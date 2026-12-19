@@ -55,7 +55,7 @@ The script will automatically:
 | Shortcut | Action |
 | :--- | :--- |
 | **`Ctrl + Alt + R`** | **Read Aloud** selected text / **Stop** ongoing speech |
-| **`Ctrl + Alt + T`** | **Translate** into your current keyboard language and read it (text already in that language is read as-is) |
+| **`Ctrl + Alt + T`** | **Translate** into your current keyboard language and read it (text already in that language is read as-is) / **Stop** ongoing speech |
 | **`Ctrl + Alt + Space`** | **Pause / Resume** speech |
 | **`Ctrl + Alt + Up`** | **Speed Up** speech rate (+1) |
 | **`Ctrl + Alt + Down`** | **Slow Down** speech rate (-1) |
@@ -78,6 +78,7 @@ The script will automatically:
 
 - Switch your keyboard to the language you want to **hear** (Hebrew layout → Hebrew; any other layout → English), select text, and press `Ctrl + Alt + T`.
 - Text already in that language is read as-is; otherwise it is translated and the translation is read. The first sentence plays after about a second while the rest is translated.
+- Press `Ctrl + Alt + T` again to **stop**, just like `Ctrl + Alt + R`: while anything is speaking or being prepared (a translation, a picture description, a normal read) it only stops, without starting a new translation.
 - `Ctrl + Alt + T` also means ™ in Word and "Surround with" in JetBrains IDEs: press `Ctrl + Alt + \` there to pass the shortcut to the app.
 
 ---

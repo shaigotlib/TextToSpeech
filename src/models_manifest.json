@@ -8,33 +8,71 @@
     "To add a component later (for example a larger optional translator), add its models",
     "and a component entry here; the installer lists every component automatically.",
     "Component keys: models, packages (pip, installed only when chosen), default (prompt default),",
-    "requires (other components that must be installed or chosen too), notes (extra lines shown in the prompt)."
+    "requires (other components that must be installed or chosen too), notes (extra lines shown in the prompt),",
+    "Uninstall is automatic for every component: all of a component's files must live in its",
+    "<models root>/<name>-<version>/ folder (tools/install_models.py only writes there), its pip packages are",
+    "recorded in install-state.json when they are added, and uninstall.ps1 removes the whole models root.",
+    "ram_mb / speed_note (optional: RAM while in use and speed, shown in the prompt),",
+    "question (optional): the exact install question; condition (optional): 'nvidia-cuda' offers the",
+    "component only when nvidia-smi reports an NVIDIA GPU with >= 6 GB VRAM and CUDA 12.4+ support;",
+    "post_install (optional): 'diagram-selftest' runs the diagram self-test after installing;",
+    "data_paths: extra folders (relative to %LOCALAPPDATA%\\TextToSpeech) the component creates at",
+    "runtime; the uninstaller removes them. A component with no models and verify_imports is a",
+    "pip-only component, installed when those modules import.",
+    "image_engine: \"local\" marks the local diagram-description model component (src/description_engines.py)."
   ],
   "components": {
     "hebrew-voice": {
       "title": "Natural Hebrew voice (Piper 'shaul' + renikud pronunciation model)",
       "description": "Neural, fully local Hebrew speech. Without it, Hebrew is read by the Windows voice Asaf (more robotic).",
-      "models": ["piper-he-shaul", "renikud-g2p"],
-      "packages": ["numpy", "onnxruntime>=1.17,<2", "hebrew-num2words==0.1.0"],
-      "verify_imports": ["numpy", "onnxruntime", "hebrew_num2words"],
+      "models": [
+        "piper-he-shaul",
+        "renikud-g2p"
+      ],
+      "packages": [
+        "numpy",
+        "onnxruntime>=1.17,<2",
+        "hebrew-num2words==0.1.0"
+      ],
+      "verify_imports": [
+        "numpy",
+        "onnxruntime",
+        "hebrew_num2words"
+      ],
       "license_note": "Piper Hebrew voice: SASPEECH, NON-COMMERCIAL use only, IPBC terms (no political or broadcast use). renikud: CC-BY-4.0.",
       "default": true
     },
     "translation": {
       "title": "Offline translation Hebrew <-> English for Ctrl+Alt+T (Opus-MT)",
       "description": "Translates selected text into your keyboard language and reads it aloud, fully on this computer.",
-      "models": ["opus-mt-tc-big-he-en", "opus-mt-en-he"],
-      "packages": ["numpy", "ctranslate2>=4.4,<5", "sentencepiece>=0.2"],
-      "verify_imports": ["numpy", "ctranslate2", "sentencepiece"],
+      "models": [
+        "opus-mt-tc-big-he-en",
+        "opus-mt-en-he"
+      ],
+      "packages": [
+        "numpy",
+        "ctranslate2>=4.4,<5",
+        "sentencepiece>=0.2"
+      ],
+      "verify_imports": [
+        "numpy",
+        "ctranslate2",
+        "sentencepiece"
+      ],
       "license_note": "Opus-MT tc-big he-en: CC-BY-4.0. Opus-MT en-he: Apache-2.0. (c) Helsinki-NLP / University of Helsinki.",
       "default": true
     },
     "translation-gemma": {
       "title": "Higher-quality English -> Hebrew translation (TranslateGemma-4B, large)",
       "description": "Better, more fluent Hebrew for Ctrl+Alt+T when translating English into Hebrew. Hebrew -> English keeps using Opus-MT.",
-      "models": ["translategemma-4b-q4km", "llama-cpp-b13171-cpu"],
+      "models": [
+        "translategemma-4b-q4km",
+        "llama-cpp-b13171-cpu"
+      ],
       "packages": [],
-      "requires": ["translation"],
+      "requires": [
+        "translation"
+      ],
       "notes": [
         "Uses about 4.6 GB of RAM while translating (released after 10 idle minutes).",
         "Slower: speech starts about 3-4 s after Ctrl+Alt+T instead of almost instantly.",
@@ -42,6 +80,79 @@
       ],
       "license_note": "TranslateGemma: Gemma Terms of Use (Google). llama.cpp: MIT.",
       "default": false
+    },
+    "image-labels": {
+      "title": "Image label reading (offline, Tesseract OCR: Hebrew and English)",
+      "description": "Reads the text in images and diagrams in your selection on this computer ('Image with labels: A, B, C'), in Hebrew and English, with Tesseract OCR, and finds pictures on web pages and in PDF viewers on screen (UI Automation). Nothing is sent anywhere.",
+      "models": [
+        "tessdata-best-heb-eng"
+      ],
+      "packages": [
+        "pillow",
+        "comtypes",
+        "tesserocr==2.13.0"
+      ],
+      "verify_imports": [
+        "PIL",
+        "comtypes",
+        "tesserocr"
+      ],
+      "pip_download_mb": 25,
+      "license_note": "Tesseract OCR engine and tessdata_best models: Apache-2.0; tesserocr binding: MIT. comtypes: MIT. Pillow: MIT-CMU (HPND). UI Automation is part of Windows.",
+      "default": true
+    },
+    "diagram-reading": {
+      "title": "[Optional] Diagram reading (offline) - about 3.5 GB download",
+      "description": "Describes pictures in selected text or under the mouse pointer: diagrams (blocks, arrows, flow), photos, and images that are mostly text such as HR flyers (all their text is read, Hebrew and English). Descriptions are spoken in English or Hebrew. Uses a local AI model (Qwen3.5-4B) and Tesseract OCR. Nothing is sent over the internet.",
+      "pip_download_mb": 25,
+      "models": [
+        "qwen3.5-4b-q4km",
+        "llama-cpp-b13465-cpu",
+        "tessdata-best-heb-eng"
+      ],
+      "packages": [
+        "pillow",
+        "comtypes",
+        "tesserocr==2.13.0"
+      ],
+      "verify_imports": [
+        "PIL",
+        "comtypes",
+        "tesserocr"
+      ],
+      "ram_mb": 4000,
+      "speed_note": "about 8-20 seconds per diagram and 50-80 seconds per picture full of text on the processor (about 2-6 seconds with a supported NVIDIA graphics card, +1.4 GB extra download)",
+      "notes": [
+        "Runs as a local helper process on 127.0.0.1 only, started on the first image and stopped 5 minutes after the last one.",
+        "Needs about 4 GB of free memory while describing; not recommended on computers with less than 12 GB of RAM."
+      ],
+      "question": "Install diagram reading?",
+      "image_engine": "local",
+      "post_install": "diagram-selftest",
+      "data_paths": [
+        "diagram"
+      ],
+      "license_note": "Qwen3.5-4B: Apache-2.0 (Alibaba Qwen; GGUF by Unsloth). llama.cpp: MIT. Tesseract OCR engine and tessdata_best models: Apache-2.0; tesserocr binding: MIT.",
+      "default": false
+    },
+    "diagram-reading-cuda": {
+      "title": "NVIDIA acceleration for diagram reading (CUDA 12.4)",
+      "description": "Runs the diagram model on your NVIDIA graphics card: about 2-6 seconds per picture instead of 8-80. The app checks that the card is really used and falls back to the processor otherwise.",
+      "models": [
+        "llama-cpp-b13465-cuda124"
+      ],
+      "packages": [],
+      "requires": [
+        "diagram-reading"
+      ],
+      "condition": "nvidia-cuda",
+      "question": "Also install NVIDIA acceleration (+1.4 GB)?",
+      "post_install": "diagram-selftest",
+      "data_paths": [
+        "diagram"
+      ],
+      "license_note": "llama.cpp: MIT. NVIDIA CUDA runtime (cudart, cuBLAS): redistributed under the NVIDIA CUDA Toolkit EULA.",
+      "default": true
     }
   },
   "models": {
@@ -51,9 +162,15 @@
       "repo": "mradermacher/translategemma-4b-it-GGUF",
       "revision": "d37868f759d2f817a43d28dd80cf9f982ffa62fd",
       "files": [
-        {"path": "translategemma-4b-it.Q4_K_M.gguf", "size": 2489909760, "sha256": "81200d03e843d2ec1ece6eeafe7d13cb6e5211e1fcd336ade55790b683a08330"}
+        {
+          "path": "translategemma-4b-it.Q4_K_M.gguf",
+          "size": 2489909760,
+          "sha256": "81200d03e843d2ec1ece6eeafe7d13cb6e5211e1fcd336ade55790b683a08330"
+        }
       ],
-      "runtime_files": ["translategemma-4b-it.Q4_K_M.gguf"],
+      "runtime_files": [
+        "translategemma-4b-it.Q4_K_M.gguf"
+      ],
       "direction": "en->he",
       "license": "Gemma Terms of Use"
     },
@@ -63,10 +180,20 @@
       "convert": "unzip",
       "keep_all_files": true,
       "files": [
-        {"path": "llama-b13171-bin-win-cpu-x64.zip", "size": 25741203, "sha256": "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
-         "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cpu-x64.zip"}
+        {
+          "path": "llama-b13171-bin-win-cpu-x64.zip",
+          "size": 25741203,
+          "sha256": "5d91f747a77f5418ba825ec7f6b7a51c31fdbada720a51ad6ba3c3982525fbef",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-win-cpu-x64.zip"
+        }
       ],
-      "runtime_files": ["llama-server.exe", "llama-server-impl.dll", "llama.dll", "ggml.dll", "ggml-base.dll"],
+      "runtime_files": [
+        "llama-server.exe",
+        "llama-server-impl.dll",
+        "llama.dll",
+        "ggml.dll",
+        "ggml-base.dll"
+      ],
       "disk_bytes": 67541277,
       "license": "MIT"
     },
@@ -76,10 +203,21 @@
       "repo": "Phonikud/phonikud-tts-checkpoints",
       "revision": "ff64ba389a3833c49a85c58fc51a7060a6984b87",
       "files": [
-        {"path": "shaul.onnx", "size": 63516050, "sha256": "7bcbd364b0bc357df8ef6c7c873e48f22897df16ec6c9d8f9d7ef792f6ae03c9"},
-        {"path": "model.config.json", "size": 7073, "sha256": "7f790dce7e26969a535ecda2715cc7da9c5261269cbf11c213d107b611458679"}
+        {
+          "path": "shaul.onnx",
+          "size": 63516050,
+          "sha256": "7bcbd364b0bc357df8ef6c7c873e48f22897df16ec6c9d8f9d7ef792f6ae03c9"
+        },
+        {
+          "path": "model.config.json",
+          "size": 7073,
+          "sha256": "7f790dce7e26969a535ecda2715cc7da9c5261269cbf11c213d107b611458679"
+        }
       ],
-      "runtime_files": ["shaul.onnx", "model.config.json"],
+      "runtime_files": [
+        "shaul.onnx",
+        "model.config.json"
+      ],
       "license": "SASPEECH non-commercial (IPBC terms: no political or broadcast use)"
     },
     "renikud-g2p": {
@@ -88,9 +226,15 @@
       "repo": "renikud/renikud",
       "revision": "a59c632c8cbac0f8c63f298cad77ef3a3a2547c9",
       "files": [
-        {"path": "model.onnx", "size": 20620594, "sha256": "8b881a3a8f00283d86c6d1feea44d37e09c1ea6609a4de7d820d937e7f3dbbca"}
+        {
+          "path": "model.onnx",
+          "size": 20620594,
+          "sha256": "8b881a3a8f00283d86c6d1feea44d37e09c1ea6609a4de7d820d937e7f3dbbca"
+        }
       ],
-      "runtime_files": ["model.onnx"],
+      "runtime_files": [
+        "model.onnx"
+      ],
       "license": "CC-BY-4.0"
     },
     "opus-mt-tc-big-he-en": {
@@ -100,13 +244,39 @@
       "revision": "134c5a850dcaa763eec85bd1f4eb25112fecedbb",
       "convert": "marian-to-ct2-int8",
       "files": [
-        {"path": "model.safetensors", "size": 476295730, "sha256": "a87ec3a7225963cbc97874f7f39c6faaaa9de869dd5e84485617c6612ceac823"},
-        {"path": "config.json", "size": 1076, "sha256": "1683ad5411d493dd6a912b64a23b05a66685b8b0857968783ded5d69a5caefc9"},
-        {"path": "vocab.json", "size": 2072892, "sha256": "abe93c914993f4dd8c10a7ff9cd97e813fcd1dd28dafb539504b509d8ad6183f"},
-        {"path": "source.spm", "size": 881489, "sha256": "13dabf370542066abcfd660e72887d0ce1296a04e15913d2ec47793656434257"},
-        {"path": "target.spm", "size": 799154, "sha256": "da28ecbe4e59653b716708410b78edbd9fd639978f01002e2a8bc9319b1ee933"}
+        {
+          "path": "model.safetensors",
+          "size": 476295730,
+          "sha256": "a87ec3a7225963cbc97874f7f39c6faaaa9de869dd5e84485617c6612ceac823"
+        },
+        {
+          "path": "config.json",
+          "size": 1076,
+          "sha256": "1683ad5411d493dd6a912b64a23b05a66685b8b0857968783ded5d69a5caefc9"
+        },
+        {
+          "path": "vocab.json",
+          "size": 2072892,
+          "sha256": "abe93c914993f4dd8c10a7ff9cd97e813fcd1dd28dafb539504b509d8ad6183f"
+        },
+        {
+          "path": "source.spm",
+          "size": 881489,
+          "sha256": "13dabf370542066abcfd660e72887d0ce1296a04e15913d2ec47793656434257"
+        },
+        {
+          "path": "target.spm",
+          "size": 799154,
+          "sha256": "da28ecbe4e59653b716708410b78edbd9fd639978f01002e2a8bc9319b1ee933"
+        }
       ],
-      "runtime_files": ["model.bin", "config.json", "shared_vocabulary.json", "source.spm", "target.spm"],
+      "runtime_files": [
+        "model.bin",
+        "config.json",
+        "shared_vocabulary.json",
+        "source.spm",
+        "target.spm"
+      ],
       "disk_bytes": 247300000,
       "direction": "he->en",
       "license": "CC-BY-4.0"
@@ -119,16 +289,148 @@
       "_revision_note": "refs/pr/2 of the official repo: Hugging Face's safetensors conversion of the main-branch weights (b3df900a).",
       "convert": "marian-to-ct2-int8",
       "files": [
-        {"path": "model.safetensors", "size": 313782044, "sha256": "3203caea3edad2a566b587d87ae316c600aade931602594d4153063f820ec52f"},
-        {"path": "config.json", "size": 1381, "sha256": "b36e190a703da93920e504505f743ba90f6c19bb364a57e14167d6cc63afad9e"},
-        {"path": "vocab.json", "size": 2153795, "sha256": "cc36fc104f67548ff398155cd4022418397b0ed3ec5aaac99ec5e3557f5799a1"},
-        {"path": "source.spm", "size": 799290, "sha256": "d390d1e87cfdc0f22eeb61aa787992cd4d622bbf8f5b9ae53eef3e9fda478967"},
-        {"path": "target.spm", "size": 890322, "sha256": "fc2027ba8b1dfda75e44d91c87d203551731c56872c12b0af9b7e1b5de6cd69d"}
+        {
+          "path": "model.safetensors",
+          "size": 313782044,
+          "sha256": "3203caea3edad2a566b587d87ae316c600aade931602594d4153063f820ec52f"
+        },
+        {
+          "path": "config.json",
+          "size": 1381,
+          "sha256": "b36e190a703da93920e504505f743ba90f6c19bb364a57e14167d6cc63afad9e"
+        },
+        {
+          "path": "vocab.json",
+          "size": 2153795,
+          "sha256": "cc36fc104f67548ff398155cd4022418397b0ed3ec5aaac99ec5e3557f5799a1"
+        },
+        {
+          "path": "source.spm",
+          "size": 799290,
+          "sha256": "d390d1e87cfdc0f22eeb61aa787992cd4d622bbf8f5b9ae53eef3e9fda478967"
+        },
+        {
+          "path": "target.spm",
+          "size": 890322,
+          "sha256": "fc2027ba8b1dfda75e44d91c87d203551731c56872c12b0af9b7e1b5de6cd69d"
+        }
       ],
-      "runtime_files": ["model.bin", "config.json", "shared_vocabulary.json", "source.spm", "target.spm"],
+      "runtime_files": [
+        "model.bin",
+        "config.json",
+        "shared_vocabulary.json",
+        "source.spm",
+        "target.spm"
+      ],
       "disk_bytes": 83600000,
       "direction": "en->he",
       "license": "Apache-2.0"
+    },
+    "qwen3.5-4b-q4km": {
+      "version": "e87f1764",
+      "kind": "gguf-vision",
+      "repo": "unsloth/Qwen3.5-4B-GGUF",
+      "revision": "e87f176479d0855a907a41277aca2f8ee7a09523",
+      "files": [
+        {
+          "path": "Qwen3.5-4B-Q4_K_M.gguf",
+          "size": 2740937888,
+          "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4"
+        },
+        {
+          "path": "mmproj-F16.gguf",
+          "size": 672423616,
+          "sha256": "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864"
+        }
+      ],
+      "runtime_files": [
+        "Qwen3.5-4B-Q4_K_M.gguf",
+        "mmproj-F16.gguf"
+      ],
+      "license": "Apache-2.0"
+    },
+    "tessdata-best-heb-eng": {
+      "version": "e12c65a9",
+      "kind": "tessdata",
+      "files": [
+        {
+          "path": "heb.traineddata",
+          "size": 3704077,
+          "sha256": "dbaa827aea6bc21215638447f17783a1004987c2d0bf5573d111fee397abdae5",
+          "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/heb.traineddata"
+        },
+        {
+          "path": "eng.traineddata",
+          "size": 15400601,
+          "sha256": "8280aed0782fe27257a68ea10fe7ef324ca0f8d85bd2fd145d1c2b560bcb66ba",
+          "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_best/e12c65a915945e4c28e237a9b52bc4a8f39a0cec/eng.traineddata"
+        }
+      ],
+      "runtime_files": [
+        "heb.traineddata",
+        "eng.traineddata"
+      ],
+      "license": "Apache-2.0"
+    },
+    "llama-cpp-b13465-cpu": {
+      "version": "b13465",
+      "kind": "llama-cpp-runtime",
+      "convert": "unzip",
+      "keep_all_files": true,
+      "files": [
+        {
+          "path": "llama-b13465-bin-win-cpu-x64.zip",
+          "size": 27690439,
+          "sha256": "0561a1aa8ec8f4ae3417f272be7ff2b9071460ba9e2baefce8b48203cdd33be5",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13465/llama-b13465-bin-win-cpu-x64.zip"
+        }
+      ],
+      "runtime_files": [
+        "llama-server.exe",
+        "llama-server-impl.dll",
+        "llama.dll",
+        "llama-common.dll",
+        "mtmd.dll",
+        "ggml.dll",
+        "ggml-base.dll"
+      ],
+      "disk_bytes": 72561437,
+      "license": "MIT"
+    },
+    "llama-cpp-b13465-cuda124": {
+      "version": "b13465",
+      "kind": "llama-cpp-runtime",
+      "convert": "unzip",
+      "keep_all_files": true,
+      "files": [
+        {
+          "path": "llama-b13465-bin-win-cuda-12.4-x64.zip",
+          "size": 395364554,
+          "sha256": "070e90020004b47a8092a9a66e494aef21249e84329e7a7d0abf932dc6cb0f2b",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13465/llama-b13465-bin-win-cuda-12.4-x64.zip"
+        },
+        {
+          "path": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+          "size": 391443627,
+          "sha256": "8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6",
+          "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13465/cudart-llama-bin-win-cuda-12.4-x64.zip"
+        }
+      ],
+      "runtime_files": [
+        "llama-server.exe",
+        "llama-server-impl.dll",
+        "llama.dll",
+        "llama-common.dll",
+        "mtmd.dll",
+        "ggml.dll",
+        "ggml-base.dll",
+        "ggml-cuda.dll",
+        "cudart64_12.dll",
+        "cublas64_12.dll",
+        "cublasLt64_12.dll"
+      ],
+      "disk_bytes": 1455347485,
+      "license": "MIT; NVIDIA CUDA runtime under the CUDA Toolkit EULA"
     }
   }
 }

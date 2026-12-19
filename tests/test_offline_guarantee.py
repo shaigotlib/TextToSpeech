@@ -1,18 +1,23 @@
-"""The app makes NO network calls at runtime.
+"""The app makes NO network calls at runtime: it is 100% local.
 
 1. With every Python socket entry point blocked (the ONLY exception: loopback 127.0.0.1 to the
-   port of a running optional TranslateGemma helper process, see src/gemma_translator.py), the
-   real speech paths (Hebrew, mixed, pure
-   English) and the real Ctrl+Alt+T path (both directions) run end to end: local voices render
-   real audio into memory (played into a simulated MCI device, so nothing is audible).
+   port of a running llama-server helper process - the optional TranslateGemma translator or the
+   optional local diagram model, see src/llama_server.py), the real speech paths (Hebrew, mixed,
+   pure English), the real Ctrl+Alt+T path (both directions) and the image paths run end to end:
+   local voices render real audio into memory (played into a simulated MCI device, so nothing is
+   audible).
    If TEXTTOSPEECH_TEST_MODELS points at an installed model directory, the real Piper voice and
    the real Opus-MT translators are used; otherwise fakes stand in for the optional models.
 2. No module of the app (src/, main.pyw) imports a networking library, except the documented
-   loopback client in src/gemma_translator.py.
+   loopback client in src/llama_server.py. No online/cloud SDK exists in the app.
 3. Pure-English text never enters the clip pipeline: it is spoken directly by SAPI5.
+4. Images: reading a selection that contains images (Word temp files, data: URIs, https images,
+   network-share paths) and the no-selection picture path make ZERO network calls, with diagram reading off, not
+   installed, or running (a fake llama-server child stands in for the model: loopback only).
 """
 
 import ast
+import json
 import os
 import socket
 import sys
@@ -27,7 +32,8 @@ from src.processing_cue import ProcessingCue
 from src.read_aloud_service import ReadAloudService
 from src.speech_engine import SpeechEngine
 from src.text_model import TextDocument
-from src.gemma_translator import GemmaTranslator, LlamaServer
+from src.gemma_translator import GemmaTranslator
+from src.llama_server import LlamaServer
 from src.translation import TRANSLATOR_FACTORIES, Translator, TranslationService
 from tests.test_neural_pipeline import FakeMCI, FakePlayer, FakeSynth
 
@@ -56,9 +62,10 @@ class SocketBlocker:
     """Makes every Python-level network entry point raise, and records the attempts.
 
     Single, deliberate exception: a TCP connection to 127.0.0.1 on a port that belongs to a
-    running TranslateGemma helper (src.gemma_translator.LOOPBACK_PORTS). That helper is a local
-    child process of the app (llama.cpp needs AVX-512 as a Python library, so it runs as a
-    separate process the app talks to over loopback); such connections never leave the computer.
+    running llama-server helper (src.llama_server.LOOPBACK_PORTS: TranslateGemma or the local
+    diagram model). Such a helper is a local child process of the app (llama.cpp needs AVX-512 as
+    a Python library, so it runs as a separate process the app talks to over loopback); these
+    connections never leave the computer.
     They are recorded in `loopback` so tests can see exactly what was allowed."""
 
     def __init__(self):
@@ -68,7 +75,7 @@ class SocketBlocker:
 
     @staticmethod
     def _allowed(host, port):
-        from src.gemma_translator import LOOPBACK_PORTS
+        from src.llama_server import LOOPBACK_PORTS
 
         try:
             return host == "127.0.0.1" and int(port) in LOOPBACK_PORTS
@@ -245,8 +252,9 @@ class TestNoNetworkAtRuntime(unittest.TestCase):
 
 
 NETWORK_MODULES = {
-    "socket", "ssl", "urllib", "http", "requests", "httpx", "aiohttp", "websockets",
-    "edge_tts", "huggingface_hub", "ftplib", "smtplib", "xmlrpc", "asyncio",
+    "socket", "ssl", "urllib", "http", "requests", "httpx", "httpx2", "aiohttp", "websockets",
+    "edge_tts", "huggingface_hub", "ftplib", "smtplib", "xmlrpc", "asyncio", "anthropic",
+    "google", "openai",
 }
 
 
@@ -259,9 +267,19 @@ class TestNoNetworkImports(unittest.TestCase):
 
     @staticmethod
     def allowed_loopback_client(path, module):
-        # src/gemma_translator.py talks to its own llama-server child on 127.0.0.1 only (see the
+        # src/llama_server.py talks to its own llama-server children on 127.0.0.1 only (see the
         # module docstring); it is the single place allowed to use sockets / http.client.
-        return os.path.basename(path) == "gemma_translator.py" and module in ("socket", "http.client")
+        return os.path.basename(path) == "llama_server.py" and module in ("socket", "http.client")
+
+    def test_no_online_client_remains(self):
+        names = {os.path.basename(p) for p in self.app_files()}
+        for gone in ("anthropic_describer.py", "api_key_store.py", "image_description_ui.py"):
+            self.assertNotIn(gone, names)
+        for path in self.app_files():
+            with open(path, encoding="utf-8") as f:
+                text = f.read().lower()
+            for needle in ("api.anthropic.com", "credential manager", "win32cred", "import anthropic"):
+                self.assertNotIn(needle, text, f"{path} mentions {needle}")
 
     def test_app_code_imports_no_network_library(self):
         offenders = []
@@ -298,6 +316,133 @@ class TestNoNetworkImports(unittest.TestCase):
     def test_offline_environment_is_enforced_at_startup(self):
         with open(os.path.join(BASE_DIR, "main.pyw"), encoding="utf-8") as f:
             self.assertIn("enforce_offline_environment()", f.read())
+
+
+class TestImageNetworkGuarantee(unittest.TestCase):
+    """Images in a selection and with nothing selected (clipboard picture): no network."""
+
+    def setUp(self):
+        from tests.image_fixtures import cf_html, png_bytes
+
+        self.tmp = tempfile.mkdtemp(prefix="tts_img_offline_")
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        word_file = os.path.join(self.tmp, "clip_image001.png")
+        with open(word_file, "wb") as f:
+            f.write(png_bytes(500, 300, 1))
+        import base64
+
+        data_uri = "data:image/png;base64," + base64.b64encode(png_bytes(300, 200, 2)).decode()
+        self.html = cf_html(
+            "<p>The pipeline is shown below.</p>"
+            f'<img src="file:///{word_file.replace(os.sep, "/")}" alt="Pipeline">'
+            "<p>Then the results.</p>"
+            f'<img src="{data_uri}">'
+            '<img src="https://example.com/remote-diagram.png" alt="Remote">'
+            '<img src="file://fileserver/share/diagram.png">'
+            "<p>End of section.</p>"
+        )
+        self.clip_png = png_bytes(640, 360, 3)
+
+    def make_service(self, describer):
+        from tests.test_clipboard_backup import CF_HTML, CF_PNG, FakeClipboard, utf16z
+        from src.text_capturer import TextCapturer
+        import win32con
+
+        cb = FakeClipboard({CF_PNG: self.clip_png})
+        capturer = TextCapturer(clipboard_api=cb)
+        copied = {win32con.CF_UNICODETEXT: utf16z("The pipeline is shown below. Then the results. End of section."),
+                  CF_HTML: self.html}
+
+        def fake_copy(combo=None):
+            cb.data = dict(copied)
+
+        capturer.send_copy_keys = fake_copy
+        capturer.release_hotkey_keys = lambda *a, **k: None
+        capturer.get_foreground_process_name = lambda hwnd: "WINWORD.EXE"
+        capturer.get_foreground_window_info = lambda: (1, "OpusApp", "")
+        self.mci = FakeMCI(clip_ms=10)
+        engine = SpeechEngine(
+            processing_cue=ProcessingCue(player=FakePlayer(), grace_seconds=0.01),
+            synthesizer=FakeSynth(delay=0.0),
+            mci_send=self.mci,
+        )
+        engine._voice = mock.MagicMock(name="SAPI.SpVoice")
+        self.addCleanup(engine.cleanup)
+        from src.screen_images import ScreenImageFinder
+
+        finder = getattr(self, "screen_finder", None) or ScreenImageFinder(available=lambda: False)
+        service = ReadAloudService(engine=engine, capturer=capturer, hotkey_mgr=mock.MagicMock(),
+                                   feedback_beeps=False, image_describer=describer, screen_finder=finder)
+        return service, engine, cb
+
+    def make_describer(self, engine="local", local=None, ocr=None):
+        from src.image_description import ImageDescriber
+
+        settings = {"engine": engine}
+        engines = {"local": local} if local is not None else None
+        return ImageDescriber(settings_loader=lambda: settings, ocr=ocr, engines=engines)
+
+    def assert_text_order(self, text):
+        self.assertIn("The pipeline is shown below.", text)
+        self.assertLess(text.index("shown below"), text.index("Then the results"))
+        self.assertIn("Image: Remote.", text)  # announced, never downloaded
+        self.assertTrue(text.endswith("End of section."))
+
+    def test_off_and_not_installed_make_zero_network_calls(self):
+        from tests.test_clipboard_backup import CF_PNG
+
+        for engine_name, notice in (("off", "Diagram reading is off. Reading labels only."),
+                                    ("local", "Diagram reading is not installed.")):
+            with self.subTest(engine=engine_name):
+                # "local" with an empty models folder = the component is not installed.
+                from src.description_engines import LocalModelEngine
+
+                describer = self.make_describer(engine_name, local=LocalModelEngine(models=ModelManager(root=self.tmp)))
+                self.addCleanup(describer.close)
+                with SocketBlocker() as blocker:
+                    service, engine, cb = self.make_service(describer)
+                    service.on_hotkey_pressed()  # Ctrl+Alt+R on a selection with 4 images
+                    self.assertTrue(engine.wait_until_done(30))
+                    doc = service.get_current_doc()
+                    watcher = mock.MagicMock()  # a Win+Shift+S picture from a few seconds ago
+                    watcher.has_fresh_image.return_value = True
+                    watcher.fresh_image_age.return_value = 3.0
+                    service._clipboard_watcher = watcher
+                    # Ctrl+Alt+R / Ctrl+Alt+T with nothing selected
+                    self.assertTrue(service._describe_without_selection(language="en"))
+                    self.assertTrue(engine.wait_until_done(30))
+                self.assertEqual(blocker.attempts, [], f"network access attempted: {blocker.attempts}")
+                self.assertEqual(blocker.loopback, [])
+                self.assert_text_order(doc.raw_text)
+                self.assertIn(notice, service.get_current_doc().raw_text)
+                self.assertEqual(cb.data, {CF_PNG: self.clip_png})  # describing it never wrote the clipboard
+
+    def test_local_model_uses_only_its_loopback_helper(self):
+        """The real engine stack with a FAKE llama-server child (no model): the only connections
+        are to that helper's own port on 127.0.0.1."""
+        from src import diagram_model as dm
+        from src.description_engines import LocalModelEngine
+        from tests.test_diagram_model import fake_server_factory
+
+        paths = dm.DiagramPaths("m.gguf", "mmproj.gguf", "llama-server.exe", None)
+        made = fake_server_factory()
+        model = dm.DiagramModel(paths, self.tmp, server_factory=made, idle_seconds=0, selftest=None)
+        self.addCleanup(model.stop)
+        local = LocalModelEngine(model_factory=lambda p: model, ocr_factory=lambda: None)
+        local._paths = lambda: paths
+        describer = self.make_describer("local", local=local)
+        self.addCleanup(describer.close)
+        with SocketBlocker() as blocker:
+            service, engine, _ = self.make_service(describer)
+            service.on_hotkey_pressed()
+            self.assertTrue(engine.wait_until_done(60))
+            text = service.get_current_doc().raw_text
+        self.assertEqual(blocker.attempts, [], f"network access attempted: {blocker.attempts}")
+        port = made.made[0][1].port
+        self.assertTrue(blocker.loopback)
+        self.assertTrue(all(addr == ("127.0.0.1", port) for _, addr in blocker.loopback), blocker.loopback)
+        self.assert_text_order(text)
+        self.assertEqual(text.count("Diagram. A flowchart that reads user input"), 2)  # Word file + data: URI
 
 
 class TestPureEnglishSpokenDirectly(unittest.TestCase):

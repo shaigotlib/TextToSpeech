@@ -8,6 +8,8 @@ import win32clipboard
 import win32con
 import win32gui
 
+from src.clipboard_images import build_parts, parts_from_clipboard_formats
+
 # Unique sentinel string used to detect fresh clipboard copy events
 CLIPBOARD_SENTINEL = "__READ_ALOUD_CLIPBOARD_SENTINEL_TOKEN_V2__"
 
@@ -29,6 +31,13 @@ NON_MEMORY_FORMATS = {
     CF_BITMAP, CF_METAFILEPICT, CF_PALETTE, CF_ENHMETAFILE,
     CF_OWNERDISPLAY, CF_DSPBITMAP, CF_DSPMETAFILEPICT, CF_DSPENHMETAFILE,
 }
+CF_DIB = 8
+CF_DIBV5 = 17
+FMT_HTML = "HTML Format"
+FMT_RTF = "Rich Text Format"
+FMT_PNG = "PNG"
+REGISTERED_FORMAT_FIRST = 0xC000
+
 # Safety cap for a single clipboard backup (e.g. a huge screenshot in several formats).
 CLIPBOARD_BACKUP_MAX_BYTES = 256 * 1024 * 1024
 
@@ -205,11 +214,20 @@ class TextCapturer:
     while preserving and restoring the user's prior clipboard content.
     """
 
-    def __init__(self, clipboard_api: Any = None):
+    def __init__(self, clipboard_api: Any = None, capture_images: bool = True):
         self._user32 = ctypes.windll.user32
         self._clipboard = clipboard_api if clipboard_api is not None else Win32ClipboardAPI()
         self.last_capture_issue: Optional[str] = None
         self.last_host: str = HOST_GUI
+        # Images of the most recent get_selected_text() copy (src.clipboard_images parts), or
+        # None when that selection contained no image. Kept in memory only.
+        self.capture_images = capture_images
+        self.last_image_parts: Optional[list] = None
+        # Window and process of the most recent capture (used to find images on screen).
+        self.last_hwnd: int = 0
+        self.last_process: str = ""
+        # Optional src.clipboard_watch.ClipboardImageWatcher: told to ignore our own round-trip.
+        self.clipboard_watcher = None
 
     def is_terminal_class(self, class_name: str) -> bool:
         """Check if window class belongs to a Windows Terminal or Console host."""
@@ -386,6 +404,108 @@ class TextCapturer:
             logging.warning(f"Clipboard format(s) could not be restored: {', '.join(failed)}")
         return False
 
+    def _registered_formats(self, fmts: List[int]) -> Dict[str, int]:
+        cb = self._clipboard
+        names = {}
+        for fmt in fmts:
+            if fmt >= REGISTERED_FORMAT_FIRST:
+                try:
+                    names[cb.format_name(fmt)] = fmt
+                except Exception:
+                    pass
+        return names
+
+    def _read_optional(self, fmt: Optional[int]) -> Optional[bytes]:
+        if fmt is None:
+            return None
+        try:
+            return self._clipboard.get_bytes(fmt)
+        except Exception as e:
+            logging.debug(f"Clipboard format {fmt} could not be read: {e!r}")
+            return None
+
+    def _snapshot_copy(self) -> Optional[Dict[str, Any]]:
+        """What the application's copy put on the clipboard, or None while the sentinel is still
+        there (or the clipboard is busy/empty). Reads text, and the HTML/RTF/image formats that can
+        hold images, in one clipboard session."""
+        cb = self._clipboard
+        try:
+            cb.open()
+        except Exception:
+            return None
+        try:
+            fmts = cb.formats()
+            if not fmts:
+                return None
+            text = None
+            if win32con.CF_UNICODETEXT in fmts:
+                data = cb.get_bytes(win32con.CF_UNICODETEXT)
+                text = self._text_from_items([(win32con.CF_UNICODETEXT, data)]) if data is not None else None
+                if text == CLIPBOARD_SENTINEL:
+                    return None
+            snap: Dict[str, Any] = {"text": text, "html": None, "rtf": None, "png": None, "dib": None}
+            if self.capture_images:
+                names = self._registered_formats(fmts)
+                snap["html"] = self._read_optional(names.get(FMT_HTML))
+                snap["rtf"] = self._read_optional(names.get(FMT_RTF))
+                snap["png"] = self._read_optional(names.get(FMT_PNG))
+                dib_fmt = CF_DIBV5 if CF_DIBV5 in fmts else CF_DIB if CF_DIB in fmts else None
+                snap["dib"] = self._read_optional(dib_fmt)
+            if not text and not any(snap[k] for k in ("html", "rtf", "png", "dib")):
+                return None
+            return snap
+        except Exception as e:
+            logging.debug(f"Clipboard snapshot failed: {e!r}")
+            return None
+        finally:
+            try:
+                cb.close()
+            except Exception:
+                pass
+
+    def _image_parts_from_snapshot(self, snap: Dict[str, Any], text: str) -> Optional[list]:
+        try:
+            parts = build_parts(text or "", snap.get("html"), snap.get("rtf"))
+            if parts is None and not (text or "").strip():
+                # An image copied on its own (no text, no HTML image): the bitmap itself.
+                from src.clipboard_images import ImagePart, apply_caps
+
+                img = parts_from_clipboard_formats(snap.get("png"), snap.get("dib"), None)
+                parts = apply_caps([ImagePart(img)]) if img is not None else None
+            return parts
+        except Exception as e:
+            logging.warning(f"Images in the selection could not be extracted: {e!r}")
+            return None
+
+    def get_clipboard_image(self, retries: int = 5, delay: float = 0.02):
+        """The image currently on the clipboard (Ctrl+Alt+R/T with nothing selected, after Win+Shift+S), as
+        src.image_utils.ImageData, or None. Read-only: never writes to the clipboard."""
+        cb = self._clipboard
+        for _ in range(retries):
+            try:
+                cb.open()
+            except Exception:
+                time.sleep(delay)
+                continue
+            try:
+                fmts = cb.formats()
+                names = self._registered_formats(fmts)
+                png = self._read_optional(names.get(FMT_PNG))
+                dib_fmt = CF_DIBV5 if CF_DIBV5 in fmts else CF_DIB if CF_DIB in fmts else None
+                dib = self._read_optional(dib_fmt)
+                html = self._read_optional(names.get(FMT_HTML))
+            finally:
+                try:
+                    cb.close()
+                except Exception:
+                    pass
+            try:
+                return parts_from_clipboard_formats(png, dib, html)
+            except Exception as e:
+                logging.warning(f"Clipboard image could not be read: {e!r}")
+                return None
+        return None
+
     def clean_text(self, text: Optional[str]) -> str:
         """Strip trailing/leading whitespace and non-printable control characters."""
         if not text:
@@ -479,15 +599,26 @@ class TextCapturer:
         Captures are serialized process-wide (see _CAPTURE_LOCK).
         """
         with _CAPTURE_LOCK:
-            return self._capture_selected_text(timeout_ms)
+            watcher = self.clipboard_watcher
+            if watcher is not None:
+                watcher.pause()
+            try:
+                return self._capture_selected_text(timeout_ms)
+            finally:
+                if watcher is not None:
+                    watcher.resume()
 
     def _capture_selected_text(self, timeout_ms: int) -> str:
         self.last_capture_issue = None
+        self.last_image_parts = None
         backup = self.backup_clipboard()
         hwnd, class_name, _ = self.get_foreground_window_info()
         process_name = self.get_foreground_process_name(hwnd) if hwnd else ""
         host = classify_host(class_name, process_name)
         self.last_host = host
+        self.last_hwnd = hwnd or 0
+        self.last_process = process_name or ""
+        self.last_class = class_name or ""  # for diagnostics only (never the title)
         is_terminal = self.is_terminal_class(class_name)  # Hebrew visual-order fix applies
         combos = COPY_STRATEGIES[host]
         logging.debug(f"Capture: window class={class_name!r} process={process_name!r} host={host} keys={combos}")
@@ -497,6 +628,7 @@ class TextCapturer:
         time.sleep(0.02)
 
         selected = ""
+        snap: Optional[Dict[str, Any]] = None
         self.release_hotkey_keys()
         per_try = (timeout_ms / 1000.0) / max(1, len(combos))
         for combo in combos:
@@ -504,11 +636,11 @@ class TextCapturer:
             start = time.time()
             while (time.time() - start) < per_try:
                 time.sleep(0.03)
-                copied = self.get_clipboard_text()
-                if copied and copied != CLIPBOARD_SENTINEL:
-                    selected = copied
+                snap = self._snapshot_copy()  # text, plus HTML/RTF/bitmap formats that hold images
+                if snap is not None:
+                    selected = snap.get("text") or ""
                     break
-            if selected:
+            if snap is not None:
                 break
 
         # Always restore the original clipboard
@@ -522,6 +654,8 @@ class TextCapturer:
                 selected = prev
 
         cleaned = self.clean_text(selected)
+        if snap is not None and self.capture_images and host == HOST_GUI:
+            self.last_image_parts = self._image_parts_from_snapshot(snap, cleaned)
         if not self.has_speakable_content(cleaned):
             if host != HOST_GUI:
                 self.last_capture_issue = CAPTURE_ISSUE_NOTHING_COPIED

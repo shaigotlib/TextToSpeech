@@ -285,7 +285,10 @@ class TestModelManager(unittest.TestCase):
             for f in m["files"]:
                 self.assertRegex(f["sha256"], r"^[0-9a-f]{64}$", f"{name}/{f['path']}")
                 self.assertGreater(f["size"], 0)
-                if "url" in f:  # pinned release artifact (e.g. the llama.cpp runtime)
+                if "url" in f and f["url"].startswith("https://raw.githubusercontent.com/"):
+                    # a repository file pinned to a commit (the Tesseract language models)
+                    self.assertRegex(f["url"], r"^https://raw\.githubusercontent\.com/[\w.-]+/[\w.-]+/[0-9a-f]{40}/", name)
+                elif "url" in f:  # pinned release artifact (e.g. the llama.cpp runtime)
                     self.assertTrue(f["url"].startswith("https://github.com/ggml-org/llama.cpp/releases/download/"))
                 else:  # Hugging Face file pinned to a commit
                     self.assertRegex(m["revision"], r"^[0-9a-f]{40}$", name)

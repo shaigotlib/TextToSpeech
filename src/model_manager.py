@@ -36,9 +36,24 @@ def default_models_root() -> str:
     return os.path.join(base, "TextToSpeech", "models")
 
 
+def default_data_root() -> str:
+    r"""%LOCALAPPDATA%\TextToSpeech: models, settings.json and per-component runtime data (for
+    example diagram/ for the diagram self-test result). The uninstaller removes all of it."""
+    return os.path.dirname(os.path.abspath(default_models_root()))
+
+
 def load_manifest(path: str = MANIFEST_PATH) -> dict:
     with open(path, encoding="utf-8") as f:
         return json.load(f)
+
+
+def _importable(module: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(module) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 @dataclass
@@ -101,4 +116,9 @@ class ModelManager:
             models = self.component_models(component)
         except KeyError:
             return False
-        return all(self.model_dir(m) is not None for m in models)
+        imports = self.manifest["components"][component].get("verify_imports", [])
+        if not models:
+            # pip-only component: installed when its modules can be imported.
+            return bool(imports) and all(_importable(m) for m in imports)
+        # Models AND their Python packages (for example Tesseract's models need tesserocr).
+        return all(self.model_dir(m) is not None for m in models) and all(_importable(m) for m in imports)

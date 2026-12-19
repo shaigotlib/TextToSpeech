@@ -1,3 +1,4 @@
+import threading
 import unittest
 import time
 from unittest.mock import MagicMock, patch
@@ -83,6 +84,9 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
         self.service.start()
         self.assertTrue(self.service.is_active())
         self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 7)
+        # Ctrl+Alt+I (describe clipboard image) was removed: Ctrl+Alt+R/T with nothing selected do it
+        self.assertNotIn(ord("I"), [c.kwargs.get("vk_code") for c in self.mock_hotkey.add_hotkey.call_args_list])
+        self.assertFalse(hasattr(self.service, "on_describe_clipboard_image_pressed"))
         self.mock_engine.warm_up_async.assert_called_once()  # Piper warm-up in the background
         self.assertFalse(self.service.is_navigation_hooked())
 
@@ -209,6 +213,9 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
         registered_t = [c for c in self.mock_hotkey.add_hotkey.call_args_list if c.kwargs.get("hotkey_id") == HOTKEY_ID_TRANSLATE]
         self.assertEqual(len(registered_t), 1)
         self.assertEqual(registered_t[0].kwargs["vk_code"], ord("T"))
+        # Ctrl+Alt+I no longer exists, so passthrough has nothing to release for it
+        self.assertNotIn(1010, [c.args[0] if c.args else c.kwargs.get("hotkey_id")
+                                for c in self.mock_hotkey.remove_hotkey.call_args_list])
 
         # Pressing Ctrl+Alt+\ again re-enables all hotkeys
         self.service.on_toggle_passthrough_pressed()
@@ -352,12 +359,16 @@ class TestTranslateHotkey(unittest.TestCase):
         self.service.on_translate_pressed()
         self.engine.say_notice.assert_called_once_with(NOTICE_NO_HEBREW_VOICE)
 
-    def test_pressing_while_speaking_stops_and_restarts(self):
+    def test_pressing_while_speaking_only_stops(self):
+        """Ctrl+Alt+T toggles like Ctrl+Alt+R: while speaking it stops and starts nothing."""
         self.engine.is_speaking.return_value = True
         self.text, self.kb = "Hello there.", "he"
         self.service.on_translate_pressed()
-        self.engine.stop.assert_called()
-        self.engine.start_stream.assert_called_once()  # ...and starts the new read
+        self.engine.stop.assert_called_once()
+        self.capturer.get_selected_text.assert_not_called()
+        self.engine.start_stream.assert_not_called()
+        self.engine.speak.assert_not_called()
+        self.assertEqual(self.translator.requests, [])
 
     def test_failure_before_any_audio_is_announced(self):
         self.translator.fail = True
@@ -385,6 +396,200 @@ class TestReadHotkeyNotices(unittest.TestCase):
         service.on_hotkey_pressed()
         engine.say_notice.assert_called_once_with(NOTICE_NO_HEBREW_VOICE)
         engine.speak.assert_not_called()
+
+
+class _ToggleStream:
+    """StreamHandle stand-in: cancelled by engine.stop(); records anything appended later."""
+
+    def __init__(self):
+        self.pieces = []
+        self.late = []  # appends attempted after the stop (must stay silent)
+        self.cancelled = False
+        self.finished = False
+        self.is_drained = True
+
+    @property
+    def text(self):
+        return " ".join(self.pieces)
+
+    def append(self, piece):
+        if self.cancelled:
+            self.late.append(piece)
+            return False
+        self.pieces.append(piece)
+        return True
+
+    def finish(self):
+        self.finished = True
+
+
+def _toggle_engine():
+    """An engine whose is_speaking() is True while a stream / read is active (including the
+    processing / waiting cue before any text), and whose stop() cancels it - like SpeechEngine."""
+    engine = MagicMock()
+    state = {"streams": [], "reading": False}
+
+    def start_stream():
+        s = _ToggleStream()
+        state["streams"].append(s)
+        return s
+
+    def speak(text, async_mode=True):
+        state["reading"] = True
+
+    def is_speaking():
+        return state["reading"] or any(not (s.cancelled or s.finished) for s in state["streams"])
+
+    def stop():
+        state["reading"] = False
+        for s in state["streams"]:
+            s.cancelled = True
+
+    engine.start_stream.side_effect = start_stream
+    engine.speak.side_effect = speak
+    engine.is_speaking.side_effect = is_speaking
+    engine.stop.side_effect = stop
+    engine.has_hebrew_voice.return_value = True
+    engine.is_hebrew.side_effect = lambda t: any("֐" <= c <= "׿" for c in t or "")
+    engine.get_current_word_index.return_value = 0
+    styles = []
+    engine.cue.set_style.side_effect = styles.append
+    return engine, state, styles
+
+
+def _wait_until(cond, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class _SlowTranslator:
+    """Yields one sentence, then keeps translating until cancelled (like TranslateGemma)."""
+
+    def __init__(self):
+        self.requests = []
+        self.after_cancel = threading.Event()
+
+    def is_installed(self):
+        return True
+
+    def translate_stream(self, text, source, target, cancelled=lambda: False):
+        self.requests.append((text, source, target))
+        yield "first"
+        while not cancelled():
+            time.sleep(0.01)
+        self.after_cancel.set()
+        yield "late sentence"  # a stopped read must never speak this
+
+
+class TestTranslateHotkeyToggle(unittest.TestCase):
+    """Ctrl+Alt+T stops anything speaking or being prepared, like Ctrl+Alt+R, and starts nothing."""
+
+    def make(self, text="Hello there. How are you?", kb="he", describer=None, fresh_image=None):
+        self.engine, self.state, self.styles = _toggle_engine()
+        self.capturer = MagicMock()
+        self.capturer.get_selected_text.return_value = text
+        self.capturer.has_speakable_content.side_effect = lambda t: bool(t) and any(c.isalnum() for c in t)
+        self.capturer.last_image_parts = None
+        self.capturer.last_capture_issue = None
+        self.capturer.get_clipboard_image.return_value = fresh_image
+        watcher = MagicMock()
+        watcher.has_fresh_image.return_value = fresh_image is not None
+        watcher.fresh_image_age.return_value = 2.0
+        self.translator = _SlowTranslator()
+        kwargs = dict(clipboard_watcher=watcher)
+        if describer is not None:
+            from tests.test_screen_images import FakeFinder
+            kwargs.update(image_describer=describer, screen_finder=FakeFinder())
+        self.service = ReadAloudService(engine=self.engine, capturer=self.capturer, hotkey_mgr=MagicMock(),
+                                        feedback_beeps=False, translator=self.translator,
+                                        keyboard_language_fn=lambda: kb, **kwargs)
+
+    def press_in_background(self, handler):
+        t = threading.Thread(target=handler, daemon=True)
+        t.start()
+        return t
+
+    def test_during_translation_speech_stops_and_starts_nothing(self):
+        self.make()
+        worker = self.press_in_background(self.service.on_translate_pressed)
+        self.assertTrue(_wait_until(lambda: self.state["streams"] and self.state["streams"][0].pieces))
+        doc_before = self.service.get_current_doc()
+
+        self.service.on_translate_pressed()  # second press = stop
+
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
+        stream = self.state["streams"][0]
+        self.assertTrue(stream.cancelled)
+        self.assertTrue(stream.finished)
+        self.assertEqual(stream.pieces, ["first"])
+        self.assertTrue(self.translator.after_cancel.is_set())  # translation loop saw the cancel
+        self.assertNotIn("late sentence", stream.pieces)
+        self.assertEqual(self.engine.start_stream.call_count, 1)  # no new translation
+        self.assertEqual(len(self.translator.requests), 1)
+        self.capturer.get_selected_text.assert_called_once()
+        self.assertFalse(self.engine.is_speaking())
+        # Word navigation keeps the stopped read, as after a Ctrl+Alt+R stop.
+        self.assertIs(self.service.get_current_doc(), doc_before)
+        self.assertEqual(self.service.get_current_doc().raw_text, "first")
+        self.assertTrue(self.service.is_navigation_hooked())
+
+    def test_during_picture_wait_stops_the_cue_and_nothing_is_spoken_later(self):
+        from src import read_aloud_service as ras
+        from src.image_description import DescriptionResult
+        from src.processing_cue import STYLE_SOFT, STYLE_WAITING
+        from tests.test_image_description import FakeDescriber, img
+
+        image = img(5)
+        d = FakeDescriber({image.sha256: DescriptionResult("Diagram. A loop.", engine="local")}, delay=1.0)
+        self.make(text="", kb="en", describer=d, fresh_image=image)
+        with patch.object(ras, "ANNOUNCE_GRACE_SECONDS", 0.05):
+            worker = self.press_in_background(self.service.on_translate_pressed)
+            self.assertTrue(_wait_until(lambda: STYLE_WAITING in self.styles))
+            stream = self.state["streams"][0]
+            self.assertEqual(stream.pieces, [ras.NOTICE_DESCRIBING])
+
+            self.service.on_translate_pressed()  # stop during the wait
+
+            worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(self.styles, [STYLE_WAITING, STYLE_SOFT])  # waiting pulse ended
+        self.assertTrue(d.futures[0].cancel_event.is_set())  # description cancelled
+        time.sleep(1.2)  # past the description's delay: still nothing more is spoken
+        self.assertEqual(stream.pieces, [ras.NOTICE_DESCRIBING])
+        self.assertEqual(stream.late, [])
+        self.assertEqual(self.engine.start_stream.call_count, 1)
+        self.assertEqual(len(d.submitted), 1)
+        self.assertFalse(self.engine.is_speaking())
+
+    def test_during_ctrl_alt_r_reading_stops_it(self):
+        self.make(text="Some English text to read.", kb="he")
+        self.service.on_hotkey_pressed()  # Ctrl+Alt+R reads the selection
+        self.assertTrue(self.engine.is_speaking())
+        doc_before = self.service.get_current_doc()
+
+        self.service.on_translate_pressed()
+
+        self.engine.stop.assert_called_once()
+        self.assertFalse(self.engine.is_speaking())
+        self.assertEqual(self.capturer.get_selected_text.call_count, 1)  # no new capture
+        self.engine.start_stream.assert_not_called()
+        self.assertEqual(self.translator.requests, [])
+        self.assertIs(self.service.get_current_doc(), doc_before)
+
+    def test_when_idle_starts_a_translation(self):
+        self.make(text="Hello there.", kb="he")
+        worker = self.press_in_background(self.service.on_translate_pressed)
+        self.assertTrue(_wait_until(lambda: self.state["streams"] and self.state["streams"][0].pieces))
+        self.assertEqual(self.translator.requests, [("Hello there.", "en", "he")])
+        self.engine.stop.assert_not_called()
+        self.engine.stop()  # clean up the background read
+        worker.join(3)
+        self.assertFalse(worker.is_alive())
 
 
 if __name__ == '__main__':

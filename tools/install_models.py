@@ -23,6 +23,10 @@ import os
 import shutil
 import sys
 import time
+import http.client
+import socket
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -61,44 +65,104 @@ def component_sizes(manifest: dict, component: str) -> tuple:
     return down, disk
 
 
-def download(url: str, dest: str, size: int, sha256: str, attempts: int = 3) -> None:
+class OfflineError(RuntimeError):
+    """The download source could not be reached (no internet, DNS, proxy, timeouts)."""
+
+
+class DiskSpaceError(RuntimeError):
+    pass
+
+
+NETWORK_ERRORS = (urllib.error.URLError, socket.timeout, ConnectionError, http.client.HTTPException, TimeoutError)
+DISK_MARGIN_BYTES = 200_000_000
+
+
+def download(url: str, dest: str, size: int, sha256: str, attempts: int = 3,
+              opener=urllib.request.urlopen, sleep=time.sleep) -> None:
+    """Download to dest + '.part' and rename atomically after the size and sha256 match.
+    An interrupted download is RESUMED (HTTP Range) on the next attempt or the next run; the
+    partial file is discarded only if the server does not support resuming or the result
+    does not verify."""
     if os.path.exists(dest) and os.path.getsize(dest) == size and sha256_file(dest) == sha256:
         print(f"    [OK] already downloaded: {os.path.basename(dest)}")
         return
+    tmp = dest + ".part"
     last = None
+    network_only = True
     for attempt in range(1, attempts + 1):
-        tmp = dest + ".part"
+        have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
+        if have > size:
+            os.remove(tmp)
+            have = 0
+        headers = {"User-Agent": USER_AGENT}
+        if 0 < have < size:
+            headers["Range"] = f"bytes={have}-"
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
-                got, next_report, t0 = 0, 0.1, time.time()
-                while True:
-                    block = resp.read(CHUNK)
-                    if not block:
-                        break
-                    out.write(block)
-                    got += len(block)
-                    if size > 20_000_000 and got / size >= next_report:
-                        rate = got / max(0.001, time.time() - t0) / 1e6
-                        print(f"      {os.path.basename(dest)}: {got * 100 // size}% ({rate:.1f} MB/s)", flush=True)
-                        next_report += 0.1
-            if os.path.getsize(tmp) != size:
-                raise IOError(f"size mismatch: got {os.path.getsize(tmp)}, expected {size}")
+            if have < size:
+                req = urllib.request.Request(url, headers=headers)
+                with opener(req, timeout=60) as resp:
+                    status = getattr(resp, "status", None) or resp.getcode()
+                    if have and status != 206:  # server ignored the range: start over
+                        have = 0
+                    elif have:
+                        print(f"      resuming {os.path.basename(dest)} at {mb(have)}", flush=True)
+                    with open(tmp, "ab" if have else "wb") as out:
+                        got, next_report, t0 = have, (have / size if size else 0) + 0.1, time.time()
+                        while True:
+                            block = resp.read(CHUNK)
+                            if not block:
+                                break
+                            out.write(block)
+                            got += len(block)
+                            if size > 20_000_000 and got / size >= next_report:
+                                rate = (got - have) / max(0.001, time.time() - t0) / 1e6
+                                print(f"      {os.path.basename(dest)}: {got * 100 // size}% ({rate:.1f} MB/s)", flush=True)
+                                next_report += 0.1
+            got = os.path.getsize(tmp)
+            if got < size:
+                raise ConnectionError(f"connection ended early ({mb(got)} of {mb(size)})")
+            if got > size:
+                os.remove(tmp)
+                raise IOError(f"size mismatch: got {got}, expected {size}")
             digest = sha256_file(tmp)
             if digest != sha256:
+                os.remove(tmp)
                 raise IOError(f"sha256 mismatch: got {digest}, expected {sha256}")
             os.replace(tmp, dest)
             print(f"    [OK] {os.path.basename(dest)} ({mb(size)}, sha256 verified)")
             return
-        except Exception as e:  # network errors, verification errors
+        except urllib.error.HTTPError as e:
             last = e
-            try:
+            network_only = False
+            if e.code == 416 and os.path.exists(tmp):  # bad range: discard the partial file
                 os.remove(tmp)
-            except OSError:
-                pass
-            print(f"    [!] attempt {attempt}/{attempts} failed for {os.path.basename(dest)}: {e}", flush=True)
-            time.sleep(2 * attempt)
+        except NETWORK_ERRORS as e:  # keep the partial file: the next attempt/run resumes
+            last = e
+        except Exception as e:
+            last = e
+            network_only = False
+        print(f"    [!] attempt {attempt}/{attempts} failed for {os.path.basename(dest)}: {last}", flush=True)
+        if attempt < attempts:
+            sleep(2 * attempt)
+    if network_only:
+        raise OfflineError(
+            f"could not reach {urllib.parse.urlparse(url).netloc} "
+            f"({last}). Check the internet connection and run the installer again: the download continues where it stopped."
+        )
     raise RuntimeError(f"could not download {url}: {last}")
+
+
+def check_disk_space(root: str, needed: int, what: str, disk_usage=shutil.disk_usage) -> None:
+    probe = root
+    while probe and not os.path.exists(probe):
+        probe = os.path.dirname(probe)
+    free = disk_usage(probe or ".").free
+    if free < needed + DISK_MARGIN_BYTES:
+        raise DiskSpaceError(
+            f"not enough free disk space for {what}: needs about {mb(needed + DISK_MARGIN_BYTES)} "
+            f"(download + installed size + safety margin), {mb(free)} free on that drive. "
+            f"Free up space and run the installer again."
+        )
 
 
 def fetch_file(m: dict, f: dict, dest: str, from_dir: str = "") -> None:
@@ -132,6 +196,14 @@ def install_model(root: str, name: str, m: dict, from_dir: str = "") -> str:
     os.makedirs(src_dir, exist_ok=True)
     origin = f"{m['repo']} @ {m['revision'][:12]}" if m.get("repo") else m["files"][0].get("url", "")
     print(f"  [*] {name} ({origin})")
+    # Free space: what is still to download + the installed size (staging and the final copy
+    # coexist until the atomic rename).
+    pending = 0
+    for f in m["files"]:
+        p = os.path.join(src_dir, os.path.basename(f["path"]))
+        have = os.path.getsize(p) if os.path.exists(p) else (os.path.getsize(p + ".part") if os.path.exists(p + ".part") else 0)
+        pending += max(0, f["size"] - have)
+    check_disk_space(root, pending + int(m.get("disk_bytes", sum(f["size"] for f in m["files"]))), name)
     for f in m["files"]:
         fetch_file(m, f, os.path.join(src_dir, os.path.basename(f["path"])), from_dir)
 
@@ -192,17 +264,32 @@ def install_model(root: str, name: str, m: dict, from_dir: str = "") -> str:
     return final
 
 
-def cmd_list(args, manifest) -> int:
+def component_eligibility(c: dict, nvidia_query=None) -> tuple:
+    """(eligible, note) for components with a hardware condition ("nvidia-cuda")."""
+    if c.get("condition") != "nvidia-cuda":
+        return True, ""
+    from src.gpu import cuda_eligibility, query_nvidia
+
+    return cuda_eligibility((nvidia_query or query_nvidia)())
+
+
+def cmd_list(args, manifest, nvidia_query=None) -> int:
     mm = ModelManager(root=args.root, manifest=manifest)
     rows = []
     for cname, c in manifest["components"].items():
         down, disk = component_sizes(manifest, cname)
+        if not c.get("models"):
+            down = disk = c.get("pip_download_mb", 0) * 1_000_000
+        eligible, eligibility_note = component_eligibility(c, nvidia_query)
         rows.append({
             "name": cname, "title": c["title"], "description": c.get("description", ""),
             "download_mb": round(down / 1e6), "disk_mb": round(disk / 1e6),
             "packages": c.get("packages", []), "license_note": c.get("license_note", ""),
             "default": bool(c.get("default", False)), "installed": mm.is_component_installed(cname),
             "requires": c.get("requires", []), "notes": c.get("notes", []),
+            "image_engine": c.get("image_engine", ""), "ram_mb": c.get("ram_mb", 0), "speed_note": c.get("speed_note", ""),
+            "question": c.get("question", ""), "eligible": eligible, "eligibility_note": eligibility_note,
+            "data_paths": c.get("data_paths", []),
             "model_dirs": [f"{m}-{manifest['models'][m]['version']}" for m in c["models"]],
         })
     if args.json:
@@ -231,20 +318,63 @@ def cmd_install(args, manifest) -> int:
         print(f"[*] Component '{cname}': {manifest['components'][cname]['title']}")
         for name in manifest["components"][cname]["models"]:
             if mm.model_dir(name) is not None:
-                print(f"  [OK] {name} already installed")
-                continue
+                if not getattr(args, "repair", False) or verify_model(root, name, manifest["models"][name]):
+                    print(f"  [OK] {name} already installed")
+                    continue
+                print(f"  [!] {name}: files do not match installed.json; reinstalling (repair)")
+                shutil.rmtree(os.path.join(root, f"{name}-{manifest['models'][name]['version']}"), ignore_errors=True)
             try:
                 install_model(root, name, manifest["models"][name], args.from_dir)
+            except OfflineError as e:
+                print(f"  [ERROR] {name}: no internet connection: {e}")
+                failed.append(cname)
+                break
+            except DiskSpaceError as e:
+                print(f"  [ERROR] {name}: {e}")
+                failed.append(cname)
+                break
             except Exception as e:
                 print(f"  [ERROR] {name}: {e}")
                 failed.append(cname)
                 break
-    shutil.rmtree(os.path.join(root, ".staging"), ignore_errors=True)
+    for cname in parse_components(args.components, manifest):
+        hook = manifest["components"][cname].get("post_install")
+        if cname in failed or not hook:
+            continue
+        if hook == "diagram-selftest":
+            run_diagram_selftest(root)
     if failed:
-        print(f"[ERROR] Failed component(s): {', '.join(failed)}. The app will report them as not installed.")
+        # Keep .staging: verified files and partial downloads are reused by the next run.
+        print(f"[ERROR] Failed component(s): {', '.join(failed)}. Nothing half-installed was left in place; "
+              f"the app reports them as not installed. Run the installer again to finish (downloads resume).")
         return 1
+    shutil.rmtree(os.path.join(root, ".staging"), ignore_errors=True)
     print("[OK] Model components installed.")
     return 0
+
+
+def verify_model(root: str, name: str, m: dict) -> bool:
+    path = os.path.join(root, f"{name}-{m['version']}")
+    try:
+        with open(os.path.join(path, INSTALLED_MARKER), encoding="utf-8") as f:
+            meta = json.load(f)
+        return all(sha256_file(os.path.join(path, rel)) == info["sha256"] for rel, info in meta["files"].items())
+    except Exception:
+        return False
+
+
+def run_diagram_selftest(root: str) -> None:
+    """Describe the bundled test diagram with each installed build (CPU, and CUDA if installed)
+    and record which one to use (see src/diagram_selftest.py). Never fails the install."""
+    print("[*] Diagram reading self-test (describes a test diagram on this computer; up to a minute on the processor)...", flush=True)
+    try:
+        from src.diagram_selftest import run_selftest
+
+        result = run_selftest(models_root=root, progress=lambda msg: print(f"    {msg}", flush=True))
+        where = "NVIDIA graphics card" if result.get("device") == "cuda" else "processor (CPU)"
+        print(f"[OK] Self-test done: diagrams will be described on the {where}.", flush=True)
+    except Exception as e:
+        print(f"[!] The diagram self-test could not run ({e}). The app runs it again on first use.", flush=True)
 
 
 def cmd_verify(args, manifest) -> int:
@@ -273,7 +403,11 @@ def main(argv=None) -> int:
     p.add_argument("--root", default=default_models_root())
     p.add_argument("--components", default="")
     p.add_argument("--json", action="store_true")
-    p.add_argument("--from-dir", default="", help="reuse matching (sha256-verified) files from this folder")
+    # Also settable as TEXTTOSPEECH_MODELS_FROM (so install.ps1 can reuse files downloaded earlier,
+    # for example by a previous install or a test run). Files are used ONLY if size and sha256 match.
+    p.add_argument("--from-dir", default=os.environ.get("TEXTTOSPEECH_MODELS_FROM", ""),
+                   help="reuse matching (sha256-verified) files from this folder (env: TEXTTOSPEECH_MODELS_FROM)")
+    p.add_argument("--repair", action="store_true", help="re-check installed files (sha256) and reinstall broken ones")
     args = p.parse_args(argv)
     manifest = load_manifest()
     return {"list": cmd_list, "install": cmd_install, "verify": cmd_verify}[args.command](args, manifest)

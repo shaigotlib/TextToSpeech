@@ -31,13 +31,38 @@ class TestInstaller(unittest.TestCase):
         self.sandbox = tempfile.mkdtemp(prefix="tts_install_sandbox_")
         self.addCleanup(shutil.rmtree, self.sandbox, True)
 
-    def run_installer(self, *args):
+    def run_installer(self, *args, stdin=None):
         cmd = [
             "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", INSTALL_SCRIPT,
             "-SandboxRoot", self.sandbox, *args,
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if stdin is None:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        else:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, input=stdin)
         return proc, proc.stdout + proc.stderr
+
+    def test_diagram_reading_component_prompt_and_never_unattended(self):
+        proc, out = self.run_installer("-TestOnly", "-NonInteractive")
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("[Optional] Diagram reading (offline) - about 3.5 GB download", out)
+        self.assertIn("Nothing is sent over the internet", out)
+        self.assertIn("Memory while in use: about 4 GB", out)
+        self.assertIn("Speed: about 8-20 seconds per diagram and 50-80 seconds per picture full of text on the processor", out)
+        self.assertIn("Image label reading (offline, Tesseract OCR: Hebrew and English)", out)
+        # The NVIDIA add-on is either not offered (no suitable GPU) or needs diagram-reading first.
+        cuda = out.split("NVIDIA acceleration for diagram reading")[1].split("[OK]")[0]
+        self.assertTrue("Not offered:" in cuda or "requires the 'diagram-reading' component" in cuda, cuda)
+        self.assertFalse(os.path.exists(os.path.join(self.sandbox, "TextToSpeech", "models", "qwen3.5-4b-q4km-e87f1764")))
+        self.assertNotIn("Install diagram reading?", out)  # unattended: never asked, never installed
+
+    def test_diagram_reading_is_asked_with_default_no(self):
+        # Answer "n" to every question: nothing may be downloaded by this test.
+        proc, out = self.run_installer("-TestOnly", stdin="n\n" * 12)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("Install diagram reading? [y/N]", out)
+        self.assertNotIn("Also install NVIDIA acceleration", out)  # only after a yes to diagram reading
+        self.assertIn("No optional components selected", out)
 
     def test_installer_script_exists(self):
         self.assertTrue(os.path.exists(INSTALL_SCRIPT))
@@ -114,7 +139,9 @@ class TestInstaller(unittest.TestCase):
         self.assertIn("LocalCache\\Local\\TextToSpeech", script)
         self.assertIn('Test-Path (Join-Path $ModelsRoot "$_\\installed.json")', script)
         with open(UNINSTALL_SCRIPT, encoding="utf-8") as f:
-            self.assertIn("LocalCache\\Local\\TextToSpeech", f.read())
+            uninstall = f.read()
+        self.assertIn("LocalCache\\Local\\$name", uninstall)
+        self.assertIn('@("TextToSpeech", "ReadAloudTTS")', uninstall)
 
     def test_installer_declines_upgrade_when_user_refuses(self):
         _, out = self.run_installer("-TestOnly", "-SimulateOldPython", "-DeclineAll")

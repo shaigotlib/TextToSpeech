@@ -50,6 +50,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
         time.sleep(float(os.environ.get("FAKE_LLAMA_DELAY", "0")))
+        if self.path == "/v1/chat/completions":
+            # The diagram model: answers like Qwen3.5 does for the bundled test flowchart (the
+            # image itself must arrive as a data: URI).
+            content = body.get("messages", [{}])[0].get("content", [])
+            has_image = any(c.get("type") == "image_url" and c["image_url"]["url"].startswith("data:image/")
+                            for c in content if isinstance(c, dict))
+            if os.environ.get("FAKE_LLAMA_FAIL") or not has_image:
+                self._send(500, {"error": "boom"})
+                return
+            text = os.environ.get("FAKE_DIAGRAM_ANSWER") or (
+                "Summary: A flowchart that reads user input, validates it and saves it, with retries.\n"
+                "Connections:\nStart -> Read user input\nRead user input -> Input valid?\n"
+                "Input valid? -> Show error (No)\nShow error -> Read user input\nInput valid? -> Save to database (Yes)\n"
+                "Save to database -> Save OK?\nSave OK? -> Retry (No)\nRetry -> Save to database\nSave OK? -> End (Yes)\n")
+            self._send(200, {"choices": [{"message": {"content": text}}]})
+            return
         slow = "[slow]" in body.get("prompt", "")  # per request, independent of the process env
         if os.environ.get("FAKE_LLAMA_FAIL"):
             self._send(500, {"error": "boom"})

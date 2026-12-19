@@ -56,7 +56,6 @@ The script will automatically:
 | :--- | :--- |
 | **`Ctrl + Alt + R`** | **Read Aloud** selected text / **Stop** ongoing speech |
 | **`Ctrl + Alt + T`** | **Translate** into your current keyboard language and read it (text already in that language is read as-is) |
-| **`Ctrl + Alt + I`** | **Describe the image on the clipboard** (e.g. after `Win + Shift + S`) |
 | **`Ctrl + Alt + Space`** | **Pause / Resume** speech |
 | **`Ctrl + Alt + Up`** | **Speed Up** speech rate (+1) |
 | **`Ctrl + Alt + Down`** | **Slow Down** speech rate (-1) |
@@ -83,12 +82,17 @@ The script will automatically:
 
 ---
 
-## 🖼️ Images and Diagrams (`Ctrl + Alt + R`, `Ctrl + Alt + I`)
+## 🖼️ Images and Diagrams (`Ctrl + Alt + R`, `Ctrl + Alt + T`)
 
 - Images inside a selection copied from **Word or Outlook** are read in place. Without the diagram model you hear their labels: "Image with labels: A, B, C." (Windows OCR, optional `image-labels` component), and once per read "Diagram reading is not installed.".
-- **Optional diagram reading (offline, default No in the installer, about 3.5 GB):** a local AI model (Qwen3.5-4B) describes each image in English: "Diagram.", a short summary, then every connection ("Start leads to Read user input. Input valid? leads to Show error, labeled No."). About 8-20 seconds per diagram on the processor, 1-2 seconds with the optional NVIDIA add-on. If a description isn't ready when reading reaches it, you hear "Describing diagram...", a two-tone waiting sound, and "Still working on the diagram." every 10 seconds (up to about 45 seconds, then "Diagram skipped.").
-- On **web pages (Chrome, Edge), in Teams and in PDF viewers**, pictures in your selection are taken from the screen (nothing is downloaded), so they must be visible when you press `Ctrl + Alt + R`; a picture scrolled out of view is announced as "Image off screen, skipped.".
-- **Nothing selected:** point at a picture and press `Ctrl + Alt + R`, or press `Win + Shift + S`, select an area, and press `Ctrl + Alt + R` within a minute (`Ctrl + Alt + I` also works).
+- **Optional diagram reading (offline, default No in the installer, about 3.5 GB):** a local AI model (Qwen3.5-4B) with Tesseract OCR recognizes each picture and reads it:
+  - a picture that is **mostly text** (an HR flyer, an announcement, a screenshot): "Image with text." and **all its text** in reading order, in its own languages, with dates, times, phone numbers and links exact;
+  - a **diagram**: "Diagram.", a short summary, then every connection ("Start leads to Read user input. Input valid? leads to Show error, labeled No."), labels as written;
+  - a **photo**: "Image." and a short description.
+- **Language:** a picture is described in the language of the text around it (a picture in a Hebrew e-mail in Hebrew); with nothing selected, and with `Ctrl + Alt + T`, in your keyboard language. `Ctrl + Alt + T` also translates the text of a picture into the keyboard language.
+- About 8-20 seconds per diagram and 50-80 seconds per text picture on the processor, 2-6 seconds with the optional NVIDIA add-on. If a description isn't ready when reading reaches it, you hear "Describing image...", a two-tone waiting sound, and "Still working on the image." every 10 seconds (up to about 45 seconds; for a text picture 75 seconds or more on a slow processor, at most 150; then "Image skipped.").
+- On **web pages (Chrome, Edge, including Gmail and Outlook on the web), in the new Outlook, in Teams and in PDF viewers**, pictures in your selection are taken from the screen (nothing is downloaded), so they must be visible when you press `Ctrl + Alt + R`; a picture scrolled out of view is announced as "Image off screen, skipped.". In e-mail, click "Download pictures" / "Show images" first if the program blocked them, and open attachments first.
+- **Nothing selected:** point at a picture and press `Ctrl + Alt + R` (or `Ctrl + Alt + T` for the keyboard language and a translation of its text), or press `Win + Shift + S`, select an area, and press the key within a minute.
 
 ---
 

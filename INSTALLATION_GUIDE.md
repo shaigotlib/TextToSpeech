@@ -52,17 +52,17 @@ Download and extract the ZIP, then double-click **`install.bat`** in the folder.
    | `translation` | `Ctrl+Alt+T` translation Hebrew ↔ English (Opus-MT). Without it, `Ctrl+Alt+T` says "Translation is not installed." | 798 MB (converted on your computer to 331 MB) | ~390 MB (models 316 MB + ctranslate2/sentencepiece) | Yes |
    | `translation-gemma` | Higher-quality English → Hebrew translation (TranslateGemma-4B, run by a local llama.cpp helper). Needs `translation`. Uses about **4.6 GB of RAM** while translating (released after 10 idle minutes), and speech starts about **3-6 s** after `Ctrl+Alt+T` instead of about 1 s. | 2.5 GB | ~2.6 GB | **No** |
    | `image-labels` | Reads the text labels of images and diagrams in a selection offline ("Image with labels: ..."), using the OCR built into Windows (only small Python bindings are installed). Without it images are announced as "Image." and the app says "Image label reading is not installed." | ~2 MB | ~5 MB | Yes |
-   | `diagram-reading` | Describes images and diagrams inside selected text (blocks, arrows, flow) in English with a local AI model (Qwen3.5-4B, run by llama.cpp). About **4 GB of RAM** while describing; about **8-20 s per diagram** on the processor. Nothing is sent over the internet. | 3.4 GB | ~3.5 GB | **No** |
-   | `diagram-reading-cuda` | NVIDIA acceleration for diagram reading: about **1-2 s per diagram**. Asked only after you choose `diagram-reading`, and only if `nvidia-smi` finds an NVIDIA card with at least 6 GB of memory and a driver for CUDA 12.4 or newer (`Also install NVIDIA acceleration (+1.4 GB)? [Y/n]`). | 0.8 GB | ~1.4 GB | Yes |
+   | `diagram-reading` | Describes pictures in a selection or under the mouse pointer, in English or Hebrew: diagrams (blocks, arrows, flow), photos, and pictures that are mostly text such as HR flyers (all their text is read) with a local AI model (Qwen3.5-4B, run by llama.cpp) and Tesseract OCR (Hebrew + English). About **4 GB of RAM** while describing; about **8-20 s per diagram** and **50-80 s per text picture** on the processor. Nothing is sent over the internet. | 3.5 GB | ~3.5 GB | **No** |
+   | `diagram-reading-cuda` | NVIDIA acceleration for diagram reading: about **2-6 s per picture**. Asked only after you choose `diagram-reading`, and only if `nvidia-smi` finds an NVIDIA card with at least 6 GB of memory and a driver for CUDA 12.4 or newer (`Also install NVIDIA acceleration (+1.4 GB)? [Y/n]`). | 0.8 GB | ~1.4 GB | Yes |
 
    Every file is downloaded from a pinned source (a fixed Hugging Face commit, or the llama.cpp GitHub release) and verified against a sha256 checksum before use. Models go to `%LOCALAPPDATA%\TextToSpeech\models\<name>-<version>\`, and only appear there once complete and verified (nothing is ever half-installed). The free disk space is checked first. If the internet drops or a download fails, the app still installs and works without that component; **run `install.bat` again and the download resumes where it stopped**.
    The diagram reading prompt looks like this:
    ```
    [Optional] Diagram reading (offline) - about 3.5 GB download
-     Describes images and diagrams inside selected text (blocks, arrows, flow), in English, using a local AI model (Qwen3.5-4B). Nothing is sent over the internet.
+     Describes pictures in selected text or under the mouse pointer: diagrams (blocks, arrows, flow), photos, and images that are mostly text such as HR flyers (all their text is read, Hebrew and English). Descriptions are spoken in English or Hebrew. Uses a local AI model (Qwen3.5-4B) and Tesseract OCR. Nothing is sent over the internet.
      Download: 3441 MB   Disk: 3474 MB   Python packages: pillow
      Memory while in use: about 4 GB
-     Speed: about 8-20 seconds per diagram on the processor (about 1-2 seconds with a supported NVIDIA graphics card, +1.4 GB extra download)
+     Speed: about 8-20 seconds per diagram and 50-80 seconds per picture full of text on the processor (about 2-6 seconds with a supported NVIDIA graphics card, +1.4 GB extra download)
      Install diagram reading? [y/N]
    ```
 5. **Diagram reading self-test** (only if you installed diagram reading): the installer describes a bundled test flowchart with each installed build (NVIDIA first, then the processor) and checks all 9 arrows. If the NVIDIA build gets it wrong and the processor gets it right, the processor is used from then on (the app repeats the NVIDIA test after a graphics driver update). The result is kept in `%LOCALAPPDATA%\TextToSpeech\diagram\selftest.json`.
@@ -85,7 +85,7 @@ Everything the installer creates or adds is recorded in `%LOCALAPPDATA%\TextToSp
 
 1. Select some text in any app and press **`Ctrl + Alt + R`**.
 2. Select an English sentence, switch your keyboard to Hebrew, and press **`Ctrl + Alt + T`**: you should hear it in Hebrew.
-3. Copy a diagram with `Win + Shift + S` and press **`Ctrl + Alt + I`**: you should hear its labels, or, with diagram reading installed, *"Describing diagram..."* (on the processor) and then *"Diagram."* with a summary and every connection.
+3. Copy a diagram with `Win + Shift + S` and, with nothing selected, press **`Ctrl + Alt + R`** within a minute: you should hear its labels, or, with diagram reading installed, *"Describing image..."* (on the processor) and then *"Diagram."* with a summary and every connection. A flyer full of text is read as *"Image with text."* followed by all its text.
 4. `read_aloud.log` in `%LOCALAPPDATA%\ReadAloudTTS` records which Hebrew voice (Piper or Asaf) and which translator were loaded.
 
 If Hebrew sounds robotic, the `hebrew-voice` component isn't installed (or failed to load): Asaf is being used. If you hear "No Hebrew voice is installed.", add the Windows Hebrew voice in **Settings → Time & language → Speech → Add voices**, or install the `hebrew-voice` component.
@@ -142,8 +142,8 @@ powershell -ExecutionPolicy Bypass -File tools\verify_uninstall.ps1 -After
 - **"Image label reading is not installed."**: run `install.bat` again and choose `image-labels`.
 - **"Diagram reading is not installed."**: run `install.bat` again and answer `y` to *Install diagram reading?*. The labels are read meanwhile.
 - **"Diagram reading is off. Reading labels only."**: `settings.json` has `"image_description": {"engine": "off"}`; remove it (or set `"local"`) to use the diagram model.
-- **"Diagram description failed."** or slow descriptions with an NVIDIA card: see `read_aloud.log` and `%LOCALAPPDATA%\TextToSpeech\diagram\llama_server_*.log` (they say whether the card was verified, or why the processor was used, for example a driver older than CUDA 12.4).
-- **"Image off screen, skipped."** (web pages, Teams, PDFs): those pictures are taken from the screen, so they must be visible in the window when you press `Ctrl + Alt + R`; scroll them into view and press it again. If a picture is never found (for example in the Adobe Acrobat desktop app), use `Win + Shift + S` and then `Ctrl + Alt + R` within a minute (or `Ctrl + Alt + I`). "Image." only (no description) means the `image-labels` component (which includes the screen-reading support) is not installed.
+- **"Image description failed."** or slow descriptions with an NVIDIA card: see `read_aloud.log` and `%LOCALAPPDATA%\TextToSpeech\diagram\llama_server_*.log` (they say whether the card was verified, or why the processor was used, for example a driver older than CUDA 12.4).
+- **"Image off screen, skipped."** (web pages, Teams, PDFs): those pictures are taken from the screen, so they must be visible in the window when you press `Ctrl + Alt + R`; scroll them into view and press it again. If a picture is never found (for example in the Adobe Acrobat desktop app), use `Win + Shift + S` and then `Ctrl + Alt + R` within a minute, with nothing selected. "Image." only (no description) means the `image-labels` component (which includes the screen-reading support) is not installed.
 
 ---
 

@@ -170,7 +170,7 @@
       ],
       "ram_mb": 1200,
       "notes": [
-        "Runs locally via CTranslate2 (uses your NVIDIA GPU if available, otherwise the processor); unloaded when idle."
+        "Runs locally on the processor via CTranslate2 int8 (~5-8 s per request, avoiding GPU contention with diagram reading); unloaded after 5 idle minutes."
       ],
       "question": "Install offline voice commands for Ctrl+Alt+L (815 MB download)?",
       "license_note": "Whisper large-v3-turbo: MIT (OpenAI; CTranslate2 int8 conversion by Zoont).",

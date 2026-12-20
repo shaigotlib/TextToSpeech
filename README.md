@@ -1,6 +1,6 @@
 # Read Aloud Desktop Utility
 
-A lightweight Windows background utility that reads aloud any selected text across your applications whenever you press **`Ctrl + Alt + R`**, and translates between Hebrew and English (then reads the translation) with **`Ctrl + Alt + T`**.
+A lightweight Windows background utility that reads aloud any selected text across your applications whenever you press **`Ctrl + Alt + R`**, translates between Hebrew and English (then reads the translation) with **`Ctrl + Alt + T`**, describes the currently focused window at a high level with **`Ctrl + Alt + D`**, and listens for spoken requests about the focused window with **`Ctrl + Alt + L`**.
 
 With nothing selected, pointing the mouse at an **unselectable UI element** (buttons, dropdowns, tabs, menu items, dialog labels, or `user-select: none` controls) reads or translates its text as if it were selected, and pointing at a **picture or diagram** reads its labels or describes it in full (diagrams, photos, and text-heavy flyers/screenshots) in English or Hebrew.
 
@@ -13,7 +13,7 @@ Everything runs **100% locally on your computer**: the running app makes **no ne
 | Guide | What it covers |
 | :--- | :--- |
 | **This README** | Feature overview, quick install, full usage guide, privacy, settings, limitations, troubleshooting, and licenses |
-| **[INSTALLATION_GUIDE.md](INSTALLATION_GUIDE.md)** | Detailed installation reference: requirements, all 6 optional components, upgrade/repair, unattended installs, verification, and clean uninstall |
+| **[INSTALLATION_GUIDE.md](INSTALLATION_GUIDE.md)** | Detailed installation reference: requirements, all 7 optional components, upgrade/repair, unattended installs, verification, and clean uninstall |
 | **[wher-and-how-to-get-it-eng.md](wher-and-how-to-get-it-eng.md)** | Concise 1-page English quick-start & shortcut cheat sheet |
 | **[wher-and-how-to-get-it-heb.md](wher-and-how-to-get-it-heb.md)** | מדריך התחלה מהירה בעברית (Concise 1-page Hebrew quick-start & shortcut cheat sheet) |
 
@@ -47,7 +47,7 @@ For the full component table, unattended flags (`-NonInteractive`, `-Components`
 | **`Ctrl + Alt + R`** | **Read aloud** selected text (and inline images) / **Stop** ongoing speech. With nothing selected: describes the picture under the mouse pointer, reads an **unselectable UI element** under the pointer as selected text, reads a `Win + Shift + S` screenshot from the last minute, or re-reads the previous text. |
 | **`Ctrl + Alt + T`** | **Translate and read** selected text (or an unselectable UI element / picture under the pointer) into your **current keyboard language**. Pressing again while speaking or preparing **stops** it. |
 | **`Ctrl + Alt + D`** | **Describe focused window** at a high level in your **current keyboard language** (naming spatial regions, menus, lists, selected items, paragraph counts, and images as keywords for follow-up requests). Press again while speaking to stop. |
-| **`Ctrl + Alt + L`** | **Listen for verbal requests** about the focused window (read specific paragraphs/regions, describe images, or answer questions strictly from the focused window's content). Stays listening until you press `Ctrl + Alt + L` again or 30 seconds of silence elapse (*"Stop listening."* / *"מפסיק להקשיב."*). |
+| **`Ctrl + Alt + L`** | **Listen for verbal requests** about the focused window (says *"Listening."* / *"מקשיב."* on start; reads specific paragraphs, lists, navigation items, or open submenus, describes images, or answers questions strictly from the focused window). Stays listening until you press `Ctrl + Alt + L` again or 30 seconds of silence elapse — in both cases saying *"Stop listening."* / *"מפסיק להקשיב."*. |
 | **`Ctrl + Alt + Space`** | **Pause / Resume** speech right where it left off. |
 | **`Ctrl + Alt + Up` / `Down`** | **Increase / Decrease** speech speed (`+1` / `-1`, range `-10` to `+10`). |
 | **`Ctrl + Alt + Right` / `Left`** | **Skip forward / Move back** one word (active while reading; rapid clicks accumulate, e.g., 3 clicks = 3 words; works in Hebrew, English, and translated speech). |
@@ -73,8 +73,9 @@ Many modern desktop and web apps display text inside controls that cannot be hig
 ### Focused-Window Overview & Voice Requests (`Ctrl + Alt + D`, `Ctrl + Alt + L`)
 
 - **High-level window overview (`Ctrl + Alt + D`):** Inspects the currently focused window via Windows UI Automation (and the local `Qwen3.5-4B` vision model when `diagram-reading` is installed; falls back cleanly to UIA-only otherwise) and describes its layout in your **current keyboard language** — including clear spatial keywords (such as *left*, *top*, *center*, *right*, *text menu*, *icon toolbar*, *folder list*, *selected item*, *paragraphs of text*, *visible images*).
-- **Interactive verbal requests (`Ctrl + Alt + L`, requires optional `voice-commands` component):** Announces **"Listening."** (Hebrew keyboard: **"מקשיב."**) and starts a continuous, 100% offline listening session (Whisper `large-v3-turbo` int8 via `ctranslate2`, English and Hebrew) scoped **strictly to the focused window's text, UI controls, and visible images**:
-  - Ask to read a specific part verbatim (e.g., *"read the second paragraph"*, *"list the first 5 file names in the list"*, *"read the list of emails"*, *"תקריא את הפסקה השנייה"*, *"תקריא את חמשת הקבצים הראשונים"*).
+- **Interactive verbal requests (`Ctrl + Alt + L`, requires optional `voice-commands` component):** Announces **"Listening."** (Hebrew keyboard: **"מקשיב."**) and starts a continuous, 100% offline listening session (Whisper `large-v3-turbo` int8 on CPU via `ctranslate2`, English and Hebrew) scoped **strictly to the focused window's text, UI controls, open dropdown/submenus, and visible images**:
+  - Ask to read a specific part verbatim (e.g., *"read the second paragraph"*, *"list the first 5 file names in the list"*, *"what is the third item in the navigation bar?"*, *"read the list of emails"*, *"תקריא את הפסקה השנייה"*, *"תקריא את חמשת הקבצים הראשונים"*).
+  - **Live window & open submenu refresh:** Every spoken request refreshes the focused window automatically, including open dropdown/submenus in Windows 11 Notepad (WinUI 3), Notepad++ (Win32), and other apps. Start `Ctrl + Alt + L` first (wait for *"Listening."*), then open **File / Edit / View** and ask *"read the submenu"* or *"list all the menu items"*.
   - Ask to describe an image or diagram in the focused window (e.g., *"describe the image on the right"*, *"תתאר את התמונה"*).
   - Ask follow-up questions strictly grounded in the focused window's content; anything outside the focused window is never guessed.
   - Press **`Ctrl + Alt + L`** again to stop listening, or stay silent for **30 seconds** — in both cases the utility says **"Stop listening."** (Hebrew keyboard: **"מפסיק להקשיב."**) and stops listening.
@@ -140,7 +141,7 @@ Create this JSON file to override any defaults (all keys optional; restart the a
 - `"diagram_device": "cpu"` forces CPU even when CUDA is installed (`"auto"` is the default).
 - `"translation_gemma_enabled": false` uses Opus-MT for both directions even if TranslateGemma is installed.
 - Thread & timeout overrides: `diagram_threads`, `translation_gemma_threads`, `translation_gemma_start_timeout_seconds`, `translation_gemma_sentence_timeout_seconds`.
-- Voice command overrides: `voice_silence_timeout_seconds` (`30`), `voice_device` (`"auto"` or `"cpu"`), `voice_idle_unload_minutes` (`5`).
+- Voice command overrides: `voice_silence_timeout_seconds` (`30`), `voice_device` (`"cpu"` by default, or `"cuda"`), `voice_idle_unload_minutes` (`5`).
 
 ---
 
@@ -171,7 +172,7 @@ Create this JSON file to override any defaults (all keys optional; restart the a
 
 - **Hotkeys stop responding (e.g., after hibernation):** Run `stop.bat`, then `start.bat` (or reboot).
 - **Shortcuts pass straight to the active app:** Passthrough Mode is active — press **`Ctrl + Alt + \`** or right-click the tray icon → **Enable Hotkeys**.
-- **Spoken notice says a component is not installed** (*"Translation is not installed."*, *"Diagram reading is not installed."*, *"Image label reading is not installed."*): Re-run `install.bat` and approve that component.
+- **Spoken notice says a component is not installed** (*"Translation is not installed."*, *"Diagram reading is not installed."*, *"Image label reading is not installed."*, *"Voice commands are not installed."*): Re-run `install.bat` and approve that component.
 - **Robotic Hebrew voice or *"No Hebrew voice is installed."*:** Install `hebrew-voice` via `install.bat`, or add the Windows Hebrew voice in **Settings → Time & language → Speech → Add voices → Hebrew**.
 - ***"Image description failed."* or slow GPU descriptions:** Check `%LOCALAPPDATA%\ReadAloudTTS\read_aloud.log` and `%LOCALAPPDATA%\TextToSpeech\diagram\llama_server_*.log` for memory or NVIDIA driver details.
 

@@ -88,7 +88,7 @@ cd TextToSpeech
 - **Verify & repair model files:** Run `install.bat -Repair` (or `.\install.ps1 -Repair`) to re-check every installed model file against its SHA-256 checksum and reinstall anything corrupted.
 - **Unattended installation flags:**
   - `.\install.ps1 -NonInteractive` — approves required prerequisites only and **never downloads optional components**.
-  - `.\install.ps1 -NonInteractive -Components hebrew-voice,translation,image-labels,diagram-reading,diagram-reading-cuda` — installs the specified components without prompts (`diagram-reading-cuda` is automatically skipped if no eligible NVIDIA GPU is present; use `-Components none` to install no optional components).
+  - `.\install.ps1 -NonInteractive -Components hebrew-voice,translation,image-labels,diagram-reading,diagram-reading-cuda,voice-commands` — installs the specified components without prompts (`diagram-reading-cuda` is automatically skipped if no eligible NVIDIA GPU is present; use `-Components none` to install no optional components).
   - `.\install.ps1 -UpdateDependencies` — prompts to upgrade already-installed required pip packages.
   - `.\install.ps1 -NoLaunch` — deploys and configures everything without starting the background process.
 
@@ -100,7 +100,7 @@ cd TextToSpeech
 2. **Unselectable UI control:** With nothing selected, hover over a button or dropdown label (such as a toolbar button or file-changes pill) and press **`Ctrl + Alt + R`**.
 3. **Translation:** Highlight an English sentence, switch your keyboard layout to Hebrew, and press **`Ctrl + Alt + T`** (press again to stop).
 4. **Image / diagram reading:** Hover over a diagram in Chrome/Edge (or capture one with `Win + Shift + S`) with nothing selected and press **`Ctrl + Alt + R`**.
-5. **Focused window overview & voice commands:** Focus Notepad or Outlook and press **`Ctrl + Alt + D`** for a high-level layout description; press **`Ctrl + Alt + L`** (if `voice-commands` is installed) and ask *"read the first paragraph"* or wait 30 seconds to verify the automatic *"Stop listening."* / *"מפסיק להקשיב."* timeout.
+5. **Focused window overview & voice commands:** Focus Notepad, File Explorer, or Outlook and press **`Ctrl + Alt + D`** for a high-level layout description; press **`Ctrl + Alt + L`** (if `voice-commands` is installed) — you should hear *"Listening."* / *"מקשיב."* — ask *"read the first paragraph"* (or open a menu and ask *"read the submenu"*), then press **`Ctrl + Alt + L`** again or wait 30 seconds to confirm *"Stop listening."* / *"מפסיק להקשיב."*.
 6. **Logs:** Inspect `%LOCALAPPDATA%\ReadAloudTTS\read_aloud.log` to confirm which Hebrew voice (`Piper` or `Asaf`), translator, and diagram device (`cuda` or `cpu`) loaded.
 
 To verify auto-start, press `Win + R`, type `shell:startup`, and confirm **`ReadAloudTTS.lnk`** is present.

@@ -1,6 +1,6 @@
 # Read Aloud Desktop Utility — Quick-Start Guide (English)
 
-A lightweight Windows background utility that reads aloud selected text (and inline images) with **`Ctrl + Alt + R`**, translates Hebrew ↔ English and reads the translation with **`Ctrl + Alt + T`**, and reads **unselectable UI elements** or **pictures** directly under your mouse pointer. Everything runs **100% locally** with no network calls at runtime.
+A lightweight Windows background utility that reads aloud selected text (and inline images) with **`Ctrl + Alt + R`**, translates Hebrew ↔ English and reads the translation with **`Ctrl + Alt + T`**, describes the focused window with **`Ctrl + Alt + D`**, listens for offline voice requests about the focused window with **`Ctrl + Alt + L`**, and reads **unselectable UI elements** or **pictures** directly under your mouse pointer. Everything runs **100% locally** with no network calls at runtime.
 
 - **Full documentation & troubleshooting:** [README.md](README.md)
 - **Detailed installation, repair & uninstall guide:** [INSTALLATION_GUIDE.md](INSTALLATION_GUIDE.md)
@@ -63,6 +63,7 @@ It then deploys to `%LOCALAPPDATA%\ReadAloudTTS`, configures auto-start on login
 - **Translate (`Ctrl + Alt + T`):** Switch your keyboard to the language you want to **hear** (Hebrew layout → Hebrew; any other layout → English). Text already in that language is read as-is; press `Ctrl + Alt + T` again to stop.
 - **Unselectable UI elements:** Hover over buttons, dropdowns, tabs, or `user-select: none` badges with nothing selected and press `Ctrl + Alt + R` (read) or `Ctrl + Alt + T` (translate).
 - **Images & diagrams:** Works inline in Word, Outlook, Chrome, Edge, Teams, and PDFs; point at any visible image (including tall diagrams or standalone `.png` tabs), or use `Win + Shift + S` and press `Ctrl + Alt + R` / `Ctrl + Alt + T` within 60 seconds.
+- **Focused window & voice requests (`Ctrl + Alt + D`, `Ctrl + Alt + L`):** Press `Ctrl + Alt + D` for a high-level layout summary in your keyboard language. Press `Ctrl + Alt + L` (*"Listening."* / *"מקשיב."*) to ask for specific paragraphs, File Explorer navigation/file items, open dropdown submenus (open the menu after starting `Ctrl + Alt + L`), or image descriptions strictly from the focused window; press again or stay silent 30 s to stop (*"Stop listening."* / *"מפסיק להקשיב."*).
 - **Start / Stop / Uninstall:** Use **`start.bat`**, **`stop.bat`**, or **`uninstall.bat`** in `%LOCALAPPDATA%\ReadAloudTTS`. Uninstall cleanly removes everything the installer added (models, settings, autostart shortcut, added pip packages) and never removes Python.
 
 ---
@@ -70,4 +71,4 @@ It then deploys to `%LOCALAPPDATA%\ReadAloudTTS`, configures auto-start on login
 ## 🔒 Privacy & License
 
 - **100% local & private:** No text or image ever leaves your computer. Only the installer downloads approved, SHA-256-verified files. Optional local AI helpers (`llama-server`) bind strictly to `127.0.0.1` with `--offline`.
-- **Non-commercial license:** Free for personal and educational non-commercial use only, provided **"AS IS" without warranty** (see [LICENSE](LICENSE)). Optional models carry their own licenses — notably Piper Hebrew `"shaul"` is **non-commercial only under IPBC terms (no political or broadcast use)**; Opus-MT, Qwen3.5-4B, Tesseract OCR, renikud, llama.cpp, TranslateGemma (Gemma Terms of Use), and NVIDIA CUDA runtime (CUDA Toolkit EULA) are detailed in [README.md](README.md).
+- **Non-commercial license:** Free for personal and educational non-commercial use only, provided **"AS IS" without warranty** (see [LICENSE](LICENSE)). Optional models carry their own licenses — notably Piper Hebrew `"shaul"` is **non-commercial only under IPBC terms (no political or broadcast use)**; Opus-MT, Qwen3.5-4B, Whisper `large-v3-turbo` (MIT), Tesseract OCR, renikud, llama.cpp, TranslateGemma (Gemma Terms of Use), and NVIDIA CUDA runtime (CUDA Toolkit EULA) are detailed in [README.md](README.md).

@@ -20,6 +20,10 @@ from src.image_language import LANG_EN, LANG_HE, Translate, norm_lang, translate
 from src.image_utils import make_image, prepare_for_upload
 from src.window_inspector import WindowImage, WindowRegion, WindowSnapshot
 
+NOTICE_LISTENING = {
+    LANG_EN: "Listening.",
+    LANG_HE: "מקשיב.",
+}
 NOTICE_STOP_LISTENING = {
     LANG_EN: "Stop listening.",
     LANG_HE: "מפסיק להקשיב.",
@@ -81,15 +85,44 @@ _ORDINALS: List[Tuple[str, int]] = [
 _LAST_RE = re.compile(r"\b(?:last|final)\b|אחרונה|אחרון", re.I)
 _ALL_RE = re.compile(r"\b(?:all|everything|entire|whole)\b|כל\s+הטקסט|הכל|את\s+כול", re.I)
 _PARAGRAPH_RE = re.compile(r"\bparagraphs?\b|פסק(?:ה|אות|ת)", re.I)
-_READ_RE = re.compile(r"\b(?:read|say|tell\s+me|list|what\s+is\s+in|show)\b|תקריא|הקרא|קרא|מה\s+יש|מה\s+כתוב", re.I)
+_READ_RE = re.compile(
+    r"\b(?:read|say|tell\s+me|list|what\s+is\s+in|what\s+are|name|give\s+me|show)\b|"
+    r"תקריא?|הקרא|קרא|מה\s+יש|מה\s+כתוב|מהם|מהן|אילו|תן\s+לי|תגיד",
+    re.I,
+)
 _IMAGE_RE = re.compile(r"\b(?:image|images|picture|pictures|photo|photos|diagram|diagrams|chart|graphic)\b|תמונ(?:ה|ות)|תרשים|תרשימים|צילום|גרף", re.I)
 _COUNT_RE = re.compile(r"\bhow\s+many\b|כמה", re.I)
+
+_NUMBER_WORDS = {
+    "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20,
+    "שני": 2, "שתי": 2, "שניים": 2, "שתיים": 2,
+    "שלוש": 3, "שלושה": 3, "שלושת": 3,
+    "ארבע": 4, "ארבעה": 4, "ארבעת": 4,
+    "חמש": 5, "חמישה": 5, "חמשת": 5,
+    "שש": 6, "שישה": 6, "ששת": 6,
+    "שבע": 7, "שבעה": 7, "שבעת": 7,
+    "שמונה": 8, "שמונת": 8,
+    "תשע": 9, "תשעה": 9, "תשעת": 9,
+    "עשר": 10, "עשרה": 10, "עשרת": 10,
+}
+_EN_NUM_ALT = r"\d{1,2}|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty"
+_HE_NUM_ALT = (
+    r"\d{1,2}|שני|שתי|שניים|שתיים|שלושת|שלושה|שלוש|ארבעת|ארבעה|ארבע|"
+    r"חמשת|חמישה|חמש|ששת|שישה|שש|שבעת|שבעה|שבע|שמונת|שמונה|תשעת|תשעה|תשע|עשרת|עשרה|עשר"
+)
+_EN_SLICE_RE = re.compile(rf"\b(first|top|last|bottom)\s+({_EN_NUM_ALT})\b", re.I)
+_HE_SLICE_FIRST_RE = re.compile(rf"(?:^|\s)({_HE_NUM_ALT})\b.{{0,24}}ה?ראשונ(?:י?ים|ות)", re.I)
+_HE_SLICE_LAST_RE = re.compile(rf"(?:^|\s)({_HE_NUM_ALT})\b.{{0,24}}ה?אחרונ(?:י?ים|ות)", re.I)
 
 _REGION_KEYWORDS = {
     "menu": (r"\bmenus?\b", r"תפריט"),
     "toolbar": (r"\b(?:toolbar|icon\s+menu|icons|buttons)\b", r"סרגל\s+כלים", r"סרגל\s+אייקונים", r"אייקונים"),
     "tabs": (r"\btabs?\b", r"לשוני(?:ת|ות)", r"טאבים"),
-    "list": (r"\b(?:list|emails?|messages?|inbox|items?)\b", r"רשימ(?:ה|ת)", r"מיילים", r"אימיילים", r"הודעות"),
+    "list": (
+        r"\b(?:list|files?|file\s+names?|emails?|messages?|inbox|items?|rows?|entries)\b",
+        r"רשימ(?:ה|ת)", r"קבצים", r"קובץ", r"מיילים", r"אימיילים", r"הודעות",
+    ),
     "tree": (r"\b(?:tree|folders?|groups?|sidebar|navigation)\b", r"תיקיות", r"קבוצות", r"ניווט"),
     "status": (r"\bstatus(?:\s+bar)?\b", r"שורת\s+מצב", r"סטטוס"),
 }
@@ -109,6 +142,36 @@ def _clean_model_text(raw: str) -> str:
     text = re.sub(r"[*_#`]+", "", text)
     lines = [" ".join(l.strip().lstrip("-• ").split()) for l in text.splitlines() if l.strip()]
     return " ".join(lines).strip()
+
+
+def _parse_count_token(token: str) -> Optional[int]:
+    t = token.strip().lower()
+    if t.isdigit():
+        val = int(t)
+        return val if val >= 1 else None
+    return _NUMBER_WORDS.get(t)
+
+
+def _parse_slice(text: str) -> Optional[Tuple[str, int]]:
+    """Extract ``('first', N)`` or ``('last', N)`` from requests like 'first 5 file names',
+    'top three items', or 'חמשת הקבצים הראשונים'."""
+    m = _EN_SLICE_RE.search(text)
+    if m:
+        n = _parse_count_token(m.group(2))
+        if n is not None and n >= 1:
+            direction = "first" if m.group(1).lower() in ("first", "top") else "last"
+            return direction, n
+    m = _HE_SLICE_FIRST_RE.search(text)
+    if m:
+        n = _parse_count_token(m.group(1))
+        if n is not None and n >= 1:
+            return "first", n
+    m = _HE_SLICE_LAST_RE.search(text)
+    if m:
+        n = _parse_count_token(m.group(1))
+        if n is not None and n >= 1:
+            return "last", n
+    return None
 
 
 def _parse_index(text: str) -> Optional[int]:
@@ -271,6 +334,11 @@ class WindowAssistant:
             return _localize_english("There are no text paragraphs in the focused window.", language, self.translate)
         if _ALL_RE.search(q):
             return snapshot.full_text
+        sl = _parse_slice(q)
+        if sl is not None:
+            direction, count = sl
+            chosen = snapshot.paragraphs[:count] if direction == "first" else snapshot.paragraphs[-count:]
+            return "\n\n".join(chosen)
         idx = _parse_index(q)
         if idx is None:
             return snapshot.paragraphs[0] if len(snapshot.paragraphs) == 1 else snapshot.full_text
@@ -285,7 +353,7 @@ class WindowAssistant:
         kinds = _matched_kinds(q)
         positions = _matched_positions(q)
         q_low = q.lower()
-        best: Optional[Tuple[int, WindowRegion]] = None
+        best: Optional[Tuple[int, int, WindowRegion]] = None
         for r in snapshot.regions:
             score = 0
             if r.kind in kinds:
@@ -294,15 +362,24 @@ class WindowAssistant:
                 score += 2
             if r.name and r.name.lower() in q_low:
                 score += 4
-            if score > 0 and (best is None or score > best[0]):
-                best = (score, r)
-        return best[1] if best is not None else None
+            if score > 0:
+                if r.items:
+                    score += 1
+                key = (score, len(r.items))
+                if best is None or key > (best[0], best[1]):
+                    best = (score, len(r.items), r)
+        return best[2] if best is not None else None
 
     def _handle_region_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
         reg = self._pick_region(snapshot, q)
         if reg is None:
             return None
         if reg.items:
+            sl = _parse_slice(q)
+            if sl is not None:
+                direction, count = sl
+                chosen = reg.items[:count] if direction == "first" else reg.items[-count:]
+                return ", ".join(chosen)
             idx = _parse_index(q)
             if idx is not None and not _ALL_RE.search(q):
                 if idx == -1:

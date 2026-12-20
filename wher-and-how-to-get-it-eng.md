@@ -50,7 +50,7 @@ It then deploys to `%LOCALAPPDATA%\ReadAloudTTS`, configures auto-start on login
 | **`Ctrl + Alt + R`** | **Read aloud** selected text (and inline images) / **Stop** ongoing speech. With nothing selected: reads a **picture** or **unselectable UI element** (button, dropdown, tab, label) under the mouse pointer, or a `Win + Shift + S` screenshot from the last minute. |
 | **`Ctrl + Alt + T`** | **Translate and read** selected text (or an unselectable UI element / picture under the pointer) into your **current keyboard language** / **Stop** ongoing speech. |
 | **`Ctrl + Alt + D`** | **Describe focused window** at a high level in your keyboard language (regions, counts, selected items, images). |
-| **`Ctrl + Alt + L`** | **Listen for verbal requests** about the focused window (read specific parts, describe images, Q&A strictly from the window; press again to stop, or auto-stops after 30 s silence with *"Stop listening."* / *"מפסיק להקשיב."*). |
+| **`Ctrl + Alt + L`** | **Listen for verbal requests** about the focused window (says *"Listening."* / *"מקשיב."* on start; reads specific parts, describes images, or answers strictly from the window; pressing again or 30 s of silence says *"Stop listening."* / *"מפסיק להקשיב."* and stops). |
 | **`Ctrl + Alt + Space`** | **Pause / Resume** speech. |
 | **`Ctrl + Alt + Up` / `Down`** | **Speed up / Slow down** speech rate (`+1` / `-1`). |
 | **`Ctrl + Alt + Right` / `Left`** | **Skip forward / Move back** one word (active while reading; rapid clicks accumulate). |

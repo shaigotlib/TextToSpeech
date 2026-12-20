@@ -40,7 +40,7 @@ DEFAULT_SILENCE_TIMEOUT_S = 30.0
 END_SILENCE_S = 1.1
 MIN_SPEECH_S = 0.25
 MAX_UTTERANCE_S = 20.0
-MIN_SPEECH_RMS = 0.015
+MIN_SPEECH_RMS = 0.004
 
 # Win32 waveIn constants
 WAVE_MAPPER = 0xFFFFFFFF
@@ -276,7 +276,7 @@ class Win32MicStream:
 class WhisperTranscriber:
     """Offline Hebrew + English speech recognizer backed by ``ctranslate2.models.Whisper``."""
 
-    def __init__(self, models=None, device_pref: str = "auto", idle_seconds: float = 300.0):
+    def __init__(self, models=None, device_pref: str = "cpu", idle_seconds: float = 300.0):
         self._models = models
         self.device_pref = device_pref
         self.idle_seconds = idle_seconds
@@ -340,21 +340,29 @@ class WhisperTranscriber:
         self._mel_filters = slaney_mel_filters(SAMPLE_RATE, N_FFT, self._n_mels)
 
         device = "cpu"
-        if self.device_pref != "cpu":
+        if str(self.device_pref).lower() == "cuda":
             try:
                 if ctranslate2.get_cuda_device_count() > 0:
                     device = "cuda"
             except Exception:
                 device = "cpu"
+        intra_threads = max(4, min(8, (os.cpu_count() or 8) // 2))
         try:
-            self._model = ctranslate2.models.Whisper(model_dir, device=device, compute_type="int8")
+            if device == "cpu":
+                self._model = ctranslate2.models.Whisper(
+                    model_dir, device="cpu", compute_type="int8", intra_threads=intra_threads
+                )
+            else:
+                self._model = ctranslate2.models.Whisper(model_dir, device="cuda", compute_type="int8")
         except Exception as e:
             if device != "cpu":
                 logging.warning(f"Whisper CUDA load failed ({e!r}); falling back to CPU.")
-                self._model = ctranslate2.models.Whisper(model_dir, device="cpu", compute_type="int8")
+                self._model = ctranslate2.models.Whisper(
+                    model_dir, device="cpu", compute_type="int8", intra_threads=intra_threads
+                )
             else:
                 raise
-        logging.info(f"Loaded offline Whisper STT ({MODEL_WHISPER}) on {self._model.device}.")
+        logging.info(f"Loaded offline Whisper STT ({MODEL_WHISPER}) on {self._model.device} (threads={intra_threads}).")
 
     def _cancel_idle(self) -> None:
         if self._idle_timer is not None:
@@ -387,13 +395,16 @@ class WhisperTranscriber:
                 self._ensure_loaded()
                 import ctranslate2
 
+                t0 = time.perf_counter()
                 mel = log_mel_spectrogram(audio, n_mels=self._n_mels, filters=self._mel_filters)
                 features = ctranslate2.StorageView.from_array(mel[None, :, :])
+                # Encode once and reuse the encoder output for both language detection and decoding.
+                encoded = self._model.encode(features)
 
                 # Restrict auto-detection to Hebrew vs English (prevents false Arabic/Russian guesses)
                 lang = "he" if hint_language == "he" else "en"
                 try:
-                    det = self._model.detect_language(features)
+                    det = self._model.detect_language(encoded)
                     if det and det[0]:
                         probs = {tok: p for tok, p in det[0]}
                         p_he = probs.get("<|he|>", 0.0)
@@ -407,16 +418,18 @@ class WhisperTranscriber:
                 prompt = [self._sot, lang_id, self._transcribe_id, self._notimestamps_id]
                 suppress = list(self._config.get("suppress_ids", []))
                 res = self._model.generate(
-                    features,
+                    encoded,
                     [prompt],
-                    beam_size=3,
-                    max_length=224,
+                    beam_size=1,
+                    max_length=128,
                     suppress_blank=True,
                     suppress_tokens=suppress,
                     no_repeat_ngram_size=3,
                 )
                 tokens = res[0].sequences_ids[0] if res and res[0].sequences_ids else []
                 text = decode_whisper_tokens(tokens, self._vocab, eot_id=self._eot)
+                elapsed = time.perf_counter() - t0
+                logging.info(f"Whisper transcribed ({lang}, {elapsed:.2f}s): {text!r}")
                 return text.strip(), lang
             finally:
                 self._arm_idle()
@@ -461,24 +474,40 @@ class VoiceListener:
     def is_available(self) -> bool:
         return self.transcriber.is_available()
 
-    def listen_once(self, stop_event: threading.Event, hint_language: str = "en",
-                    silence_timeout_s: Optional[float] = None) -> ListenResult:
+    def listen_once(
+        self,
+        stop_event: threading.Event,
+        hint_language: str = "en",
+        silence_timeout_s: Optional[float] = None,
+        on_speech_end: Optional[Callable[[], None]] = None,
+        on_transcribe_empty: Optional[Callable[[], None]] = None,
+    ) -> ListenResult:
         """Record one spoken utterance from the mic and transcribe it.
         Returns ``status="timeout"`` if silent for ``silence_timeout_s`` (default 30 s), or
         ``status="stopped"`` if ``stop_event`` is set."""
         timeout_s = self.silence_timeout_s if silence_timeout_s is None else silence_timeout_s
         try:
             with self._mic_factory() as mic:
-                return self._capture_and_transcribe(mic, stop_event, hint_language, timeout_s)
+                return self._capture_and_transcribe(
+                    mic, stop_event, hint_language, timeout_s,
+                    on_speech_end=on_speech_end, on_transcribe_empty=on_transcribe_empty,
+                )
         except Exception as e:
             logging.error(f"Microphone capture failed: {e!r}")
             return ListenResult("error", error=str(e))
 
-    def _capture_and_transcribe(self, mic, stop_event: threading.Event,
-                                hint_language: str, timeout_s: float) -> ListenResult:
+    def _capture_and_transcribe(
+        self,
+        mic,
+        stop_event: threading.Event,
+        hint_language: str,
+        timeout_s: float,
+        on_speech_end: Optional[Callable[[], None]] = None,
+        on_transcribe_empty: Optional[Callable[[], None]] = None,
+    ) -> ListenResult:
         t_start = self._clock()
-        pre_roll = collections.deque(maxlen=3)  # ~300 ms pre-roll so the first syllable is kept
-        noise_samples: List[float] = []
+        pre_roll = collections.deque(maxlen=4)  # ~400 ms pre-roll so the first syllable is kept
+        noise_samples: collections.deque = collections.deque(maxlen=10)
         threshold = MIN_SPEECH_RMS
         speaking = False
         speech_chunks: List[np.ndarray] = []
@@ -493,23 +522,25 @@ class VoiceListener:
             rms = chunk_rms(chunk)
 
             if not speaking:
-                if len(noise_samples) < 3:
-                    noise_samples.append(rms)
-                    ambient = sum(noise_samples) / len(noise_samples)
-                    threshold = max(MIN_SPEECH_RMS, min(0.08, ambient * 2.5))
                 if rms >= threshold:
                     speaking = True
                     speech_started_at = now
                     last_voice_at = now
                     speech_chunks = list(pre_roll) + [chunk]
                     pre_roll.clear()
+                    logging.info(f"Voice VAD triggered (rms={rms:.4f} >= threshold={threshold:.4f}).")
                 else:
+                    # Only calibrate ambient noise from quiet frames so immediate speech never
+                    # raises the threshold above the speaker's voice.
+                    noise_samples.append(rms)
+                    ambient = sum(noise_samples) / len(noise_samples)
+                    threshold = max(MIN_SPEECH_RMS, min(0.04, ambient * 3.0))
                     pre_roll.append(chunk)
                     if now - t_start >= timeout_s:
                         return ListenResult("timeout")
             else:
                 speech_chunks.append(chunk)
-                if rms >= threshold * 0.75:
+                if rms >= threshold * 0.7:
                     last_voice_at = now
                 speech_dur = now - speech_started_at
                 quiet_dur = now - last_voice_at
@@ -522,9 +553,20 @@ class VoiceListener:
                             return ListenResult("timeout")
                         continue
                     audio = np.concatenate(speech_chunks) if speech_chunks else np.zeros(0, dtype=np.float32)
+                    logging.info(f"Voice utterance captured ({speech_dur:.2f}s); transcribing...")
+                    if callable(on_speech_end):
+                        try:
+                            on_speech_end()
+                        except Exception:
+                            pass
                     text, lang = self.transcriber.transcribe(audio, hint_language=hint_language)
                     if text and any(ch.isalnum() for ch in text):
                         return ListenResult("speech", text=text, language=lang)
+                    if callable(on_transcribe_empty):
+                        try:
+                            on_transcribe_empty()
+                        except Exception:
+                            pass
                     # Empty / non-speech noise: keep listening within remaining silence timeout
                     speaking = False
                     speech_chunks = []

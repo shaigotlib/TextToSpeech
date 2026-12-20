@@ -41,7 +41,9 @@ DEFAULTS: Dict[str, Any] = {
     "diagram_device": "auto",
     # Ctrl+Alt+L voice commands (offline Whisper via CTranslate2):
     "voice_silence_timeout_seconds": 30,
-    "voice_device": "auto",
+    # "cpu" (default): reliable fast int8 CPU transcription (~5 s, avoids CUDA hangs and GPU
+    # contention with the local diagram model); "cuda": NVIDIA GPU.
+    "voice_device": "cpu",
     "voice_idle_unload_minutes": 5,
 }
 

@@ -73,11 +73,11 @@ Many modern desktop and web apps display text inside controls that cannot be hig
 ### Focused-Window Overview & Voice Requests (`Ctrl + Alt + D`, `Ctrl + Alt + L`)
 
 - **High-level window overview (`Ctrl + Alt + D`):** Inspects the currently focused window via Windows UI Automation (and the local `Qwen3.5-4B` vision model when `diagram-reading` is installed; falls back cleanly to UIA-only otherwise) and describes its layout in your **current keyboard language** — including clear spatial keywords (such as *left*, *top*, *center*, *right*, *text menu*, *icon toolbar*, *folder list*, *selected item*, *paragraphs of text*, *visible images*).
-- **Interactive verbal requests (`Ctrl + Alt + L`, requires optional `voice-commands` component):** Starts a continuous, 100% offline listening session (Whisper `large-v3-turbo` via `ctranslate2`, English and Hebrew) scoped **strictly to the focused window's text, UI controls, and visible images**:
-  - Ask to read a specific part verbatim (e.g., *"read the second paragraph"*, *"read the list of emails"*, *"תקריא את הפסקה השנייה"*).
+- **Interactive verbal requests (`Ctrl + Alt + L`, requires optional `voice-commands` component):** Announces **"Listening."** (Hebrew keyboard: **"מקשיב."**) and starts a continuous, 100% offline listening session (Whisper `large-v3-turbo` int8 via `ctranslate2`, English and Hebrew) scoped **strictly to the focused window's text, UI controls, and visible images**:
+  - Ask to read a specific part verbatim (e.g., *"read the second paragraph"*, *"list the first 5 file names in the list"*, *"read the list of emails"*, *"תקריא את הפסקה השנייה"*, *"תקריא את חמשת הקבצים הראשונים"*).
   - Ask to describe an image or diagram in the focused window (e.g., *"describe the image on the right"*, *"תתאר את התמונה"*).
   - Ask follow-up questions strictly grounded in the focused window's content; anything outside the focused window is never guessed.
-  - Press **`Ctrl + Alt + L`** again to stop listening, or stay silent for **30 seconds** and the utility says **"Stop listening."** (Hebrew keyboard: **"מפסיק להקשיב."**) and stops automatically.
+  - Press **`Ctrl + Alt + L`** again to stop listening, or stay silent for **30 seconds** — in both cases the utility says **"Stop listening."** (Hebrew keyboard: **"מפסיק להקשיב."**) and stops listening.
 
 <a id="translate-and-read-ctrl--alt--t"></a>
 ### 🌐 Translate and Read (`Ctrl + Alt + T`)

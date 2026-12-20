@@ -24,6 +24,7 @@ from src.voice_listener import (
     slaney_mel_filters,
 )
 from src.window_assistant import (
+    NOTICE_LISTENING,
     NOTICE_NO_IMAGES,
     NOTICE_NOT_IN_WINDOW,
     NOTICE_STOP_LISTENING,
@@ -145,6 +146,34 @@ class TestWindowInspector(unittest.TestCase):
         self.assertIn("Inbox is selected", overview)
         self.assertIn("1 visible image", overview)
 
+    def test_file_explorer_data_grid_and_data_items_extracted(self):
+        win = El(50032, "Documents - File Explorer", (0, 0, 1400, 800), hwnd=30)
+        grid = El(50028, "Items View", (240, 120, 1380, 760), parent=win)
+        files = ["alpha.txt", "beta.pdf", "gamma.xlsx", "delta.docx", "epsilon.png", "zeta.md"]
+        grid.children = [
+            El(50029, name, (250, 130 + i * 28, 1200, 156 + i * 28), parent=grid)
+            for i, name in enumerate(files)
+        ]
+        # Also include a DataItem whose own Name is empty and filename lives in its first child cell
+        cell_row = El(50029, "", (250, 310, 1200, 336), parent=grid)
+        cell_row.children = [El(50004, "eta.csv", (250, 310, 500, 336), parent=cell_row)]
+        grid.children.append(cell_row)
+        win.children = [grid]
+
+        backend = UiaBackend(client=FakeUia(None, win), module=FakeUiaModule)
+        inspector = WindowInspector(
+            backend=backend,
+            foreground_info=lambda: (30, "CabinetWClass", "Documents - File Explorer", "explorer.exe"),
+            capture=lambda hwnd, r: png_bytes(300, 200),
+            window_rect_of=lambda h: (0, 0, 1400, 800),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        snap = inspector.inspect_focused()
+        self.assertEqual(snap.app_name, "File Explorer")
+        lists = [r for r in snap.regions if r.kind == "list"]
+        self.assertEqual(len(lists), 1)
+        self.assertEqual(lists[0].items, files + ["eta.csv"])
+
 
 # ------------------------------------------------------------------ Whisper helpers & VAD
 class TestVoiceListenerAndWhisperMath(unittest.TestCase):
@@ -195,14 +224,16 @@ class TestVoiceListenerAndWhisperMath(unittest.TestCase):
                 return self.chunks.pop(0)
 
         quiet = np.zeros(1600, dtype=np.float32)
-        loud = np.full(1600, 0.2, dtype=np.float32)
+        # Quiet-room normal speaking volume (~0.008 RMS) should still trigger VAD
+        speech = np.full(1600, 0.008, dtype=np.float32)
 
-        # 1) Speech followed by end silence -> transcribed
+        # 1) Speech followed by end silence -> fires on_speech_end and transcribes
         clock = [0.0]
         transcriber = mock.MagicMock()
         transcriber.is_available.return_value = True
         transcriber.transcribe.return_value = ("read the second paragraph", "en")
-        chunks = [quiet] * 4 + [loud] * 5 + [quiet] * 15
+        speech_ended = []
+        chunks = [quiet] * 4 + [speech] * 5 + [quiet] * 15
         listener = VoiceListener(
             transcriber=transcriber,
             mic_factory=lambda: FakeMic(chunks, step_s=0.1, clock_box=clock),
@@ -210,9 +241,12 @@ class TestVoiceListenerAndWhisperMath(unittest.TestCase):
             end_silence_s=1.0,
             clock=lambda: clock[0],
         )
-        res = listener.listen_once(threading.Event(), hint_language="en")
+        res = listener.listen_once(
+            threading.Event(), hint_language="en", on_speech_end=lambda: speech_ended.append(True)
+        )
         self.assertEqual(res.status, "speech")
         self.assertEqual(res.text, "read the second paragraph")
+        self.assertEqual(speech_ended, [True])
 
         # 2) Pure silence exceeding 30 s -> status="timeout"
         clock2 = [0.0]
@@ -304,6 +338,44 @@ class TestWindowAssistant(unittest.TestCase):
         self.assertEqual(pic, "Diagram. Boxes connected by arrows.")
         describer.describe.assert_called_once()
 
+    def test_answer_request_slices_first_and_last_file_names_en_and_he(self):
+        files = ["f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt", "f7.txt"]
+        snap = WindowSnapshot(
+            hwnd=200,
+            process_name="explorer.exe",
+            app_name="File Explorer",
+            title="Downloads",
+            regions=[
+                WindowRegion("list", "top", "Breadcrumbs", ["This PC", "Downloads"]),
+                WindowRegion("list", "center", "Items View", files),
+            ],
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        self.assertEqual(
+            assistant.answer_request(snap, "list the first 5 file names in the list", "en"),
+            "f1.txt, f2.txt, f3.txt, f4.txt, f5.txt",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "List the first five file names in the list.", "en"),
+            "f1.txt, f2.txt, f3.txt, f4.txt, f5.txt",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "what are the last two files", "en"),
+            "f6.txt, f7.txt",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "תקריא את חמשת הקבצים הראשונים", "he"),
+            "f1.txt, f2.txt, f3.txt, f4.txt, f5.txt",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "תקרי את חמשת הקבצים הראשוניים,", "he"),
+            "f1.txt, f2.txt, f3.txt, f4.txt, f5.txt",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "תקריא את שני הקבצים האחרונים", "he"),
+            "f6.txt, f7.txt",
+        )
+
     def test_answer_request_strictly_grounded_in_focused_window(self):
         prompts = []
         model = mock.MagicMock()
@@ -379,8 +451,11 @@ class TestServiceWindowHotkeys(unittest.TestCase):
                 engine.say_notice.assert_called_once_with(NOTICE_VOICE_NOT_INSTALLED[kb])
                 self.assertFalse(svc.is_listening())
 
-    def test_ctrl_alt_l_silence_timeout_says_stop_listening_en_and_he(self):
-        for kb, expected in (("en", "Stop listening."), ("he", "מפסיק להקשיב.")):
+    def test_ctrl_alt_l_silence_timeout_says_listening_and_stop_listening_en_and_he(self):
+        for kb, start_msg, stop_msg in (
+            ("en", "Listening.", "Stop listening."),
+            ("he", "מקשיב.", "מפסיק להקשיב."),
+        ):
             with self.subTest(kb=kb):
                 listener = mock.MagicMock()
                 listener.is_available.return_value = True
@@ -388,35 +463,46 @@ class TestServiceWindowHotkeys(unittest.TestCase):
                 svc, engine = self.make_service(kb=kb, listener=listener)
                 svc.on_voice_listen_pressed()
                 svc._listen_thread.join(timeout=3.0)
-                engine.say_notice.assert_called_once_with(expected)
+                self.assertEqual(
+                    engine.say_notice.call_args_list,
+                    [mock.call(start_msg), mock.call(stop_msg)],
+                )
                 self.assertFalse(svc.is_listening())
 
     def test_ctrl_alt_l_continuous_session_and_manual_stop_toggle(self):
-        gate = threading.Event()
-        calls = [0]
+        for kb, start_msg, stop_msg in (
+            ("en", NOTICE_LISTENING["en"], NOTICE_STOP_LISTENING["en"]),
+            ("he", NOTICE_LISTENING["he"], NOTICE_STOP_LISTENING["he"]),
+        ):
+            with self.subTest(kb=kb):
+                gate = threading.Event()
+                calls = [0]
 
-        def fake_listen(stop_event, hint_language="en", silence_timeout_s=30.0):
-            calls[0] += 1
-            if calls[0] == 1:
-                return ListenResult("speech", text="read the second paragraph", language="en")
-            gate.set()
-            stop_event.wait(timeout=3.0)
-            return ListenResult("stopped")
+                def fake_listen(stop_event, hint_language="en", silence_timeout_s=30.0):
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        return ListenResult("speech", text="read the second paragraph", language="en")
+                    gate.set()
+                    stop_event.wait(timeout=3.0)
+                    return ListenResult("stopped")
 
-        listener = mock.MagicMock()
-        listener.is_available.return_value = True
-        listener.listen_once.side_effect = fake_listen
-        svc, engine = self.make_service(kb="en", listener=listener)
-        svc.on_voice_listen_pressed()
-        self.assertTrue(gate.wait(timeout=3.0))  # answered first request and stayed listening!
-        engine.speak.assert_called_once_with("Para 2.", async_mode=True)
-        self.assertTrue(svc.is_listening())
+                listener = mock.MagicMock()
+                listener.is_available.return_value = True
+                listener.listen_once.side_effect = fake_listen
+                svc, engine = self.make_service(kb=kb, listener=listener)
+                svc.on_voice_listen_pressed()
+                self.assertTrue(gate.wait(timeout=3.0))  # answered first request and stayed listening!
+                engine.speak.assert_called_once_with("Para 2.", async_mode=True)
+                self.assertTrue(svc.is_listening())
 
-        # Second Ctrl+Alt+L stops listening cleanly (no "Stop listening." timeout notice)
-        svc.on_voice_listen_pressed()
-        svc._listen_thread.join(timeout=3.0)
-        self.assertFalse(svc.is_listening())
-        engine.say_notice.assert_not_called()
+                # Second Ctrl+Alt+L stops listening and speaks "Stop listening." / "מפסיק להקשיב."
+                svc.on_voice_listen_pressed()
+                svc._listen_thread.join(timeout=3.0)
+                self.assertFalse(svc.is_listening())
+                self.assertEqual(
+                    engine.say_notice.call_args_list,
+                    [mock.call(start_msg), mock.call(stop_msg)],
+                )
 
 
 class TestVoiceComponentManifest(unittest.TestCase):

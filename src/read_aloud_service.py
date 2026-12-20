@@ -1,4 +1,5 @@
 import concurrent.futures
+import inspect
 import logging
 import threading
 import time
@@ -840,7 +841,7 @@ class ReadAloudService:
 
             s = load_settings()
             transcriber = WhisperTranscriber(
-                device_pref=str(s.get("voice_device", "auto")),
+                device_pref=str(s.get("voice_device", "cpu")),
                 idle_seconds=60.0 * float(s.get("voice_idle_unload_minutes", 5)),
             )
             timeout = self._silence_timeout_s
@@ -885,6 +886,13 @@ class ReadAloudService:
         finally:
             stream.finish()
 
+    def _notice_lang(self, lang: str) -> str:
+        """Return 'he' only if Hebrew voice is available; otherwise 'en'."""
+        lang = norm_lang(lang)
+        if lang == LANG_HE and not self.engine.has_hebrew_voice():
+            return LANG_EN
+        return lang
+
     def _stop_listening(self) -> None:
         with self._listen_lock:
             ev = self._listen_stop
@@ -901,23 +909,23 @@ class ReadAloudService:
         """Triggered by Ctrl+Alt+L: toggle continuous listening for spoken requests about the
         focused window (stops on second Ctrl+Alt+L press or after 30 s of silence)."""
         kb_lang = norm_lang(self._keyboard_language())
+        notice_lang = self._notice_lang(kb_lang)
         logging.info(f"Hotkey Ctrl+Alt+L triggered (listening={self._listening}, keyboard={kb_lang}).")
+        from src.window_assistant import (
+            NOTICE_LISTENING,
+            NOTICE_NO_FOCUSED_WINDOW,
+            NOTICE_STOP_LISTENING,
+            NOTICE_VOICE_NOT_INSTALLED,
+        )
+
         if self._listening:
             self._stop_listening()
-            if self.feedback_beeps:
-                try:
-                    winsound.Beep(600, 80)
-                    time.sleep(0.03)
-                    winsound.Beep(450, 80)
-                except Exception:
-                    pass
+            self.engine.say_notice(NOTICE_STOP_LISTENING[notice_lang])
             return
-
-        from src.window_assistant import NOTICE_NO_FOCUSED_WINDOW, NOTICE_VOICE_NOT_INSTALLED
 
         if not self.voice_listener.is_available():
             logging.warning("Ctrl+Alt+L: voice-commands component is not installed.")
-            self.engine.say_notice(NOTICE_VOICE_NOT_INSTALLED[kb_lang])
+            self.engine.say_notice(NOTICE_VOICE_NOT_INSTALLED[notice_lang])
             return
 
         if self.engine.is_speaking():
@@ -927,7 +935,7 @@ class ReadAloudService:
         if snapshot is None or not snapshot.has_content():
             snapshot = self._last_window_snapshot
         if snapshot is None or not snapshot.has_content():
-            self.engine.say_notice(NOTICE_NO_FOCUSED_WINDOW[kb_lang])
+            self.engine.say_notice(NOTICE_NO_FOCUSED_WINDOW[notice_lang])
             return
         self._last_window_snapshot = snapshot
 
@@ -935,13 +943,7 @@ class ReadAloudService:
         with self._listen_lock:
             self._listening = True
             self._listen_stop = stop_event
-        if self.feedback_beeps:
-            try:
-                winsound.Beep(750, 70)
-                time.sleep(0.03)
-                winsound.Beep(1050, 90)
-            except Exception:
-                pass
+        self.engine.say_notice(NOTICE_LISTENING[notice_lang])
         worker = threading.Thread(
             target=self._voice_listen_loop,
             args=(snapshot, kb_lang, stop_event),
@@ -952,51 +954,104 @@ class ReadAloudService:
         worker.start()
 
     def _wait_speech_finish(self, stop_event: threading.Event, max_wait: float = 120.0) -> None:
-        """Wait until ongoing speech finishes (or listening is stopped) before re-opening the mic."""
-        wait_fn = getattr(self.engine, "wait_until_done", None)
+        """Wait until ongoing speech finishes (or listening is stopped) before opening the mic."""
+        saw_speaking = False
+        # For the real SpeechEngine, SAPI5 async Speak() may take a few milliseconds to flip
+        # RunningState to speaking; give it a brief window so we never open the mic over it.
+        if isinstance(self.engine, SpeechEngine) and not self.engine.is_speaking():
+            start_deadline = time.monotonic() + 0.2
+            while not stop_event.is_set() and time.monotonic() < start_deadline:
+                if self.engine.is_speaking():
+                    saw_speaking = True
+                    break
+                time.sleep(0.02)
+
         deadline = time.monotonic() + max_wait
         while not stop_event.is_set() and time.monotonic() < deadline:
             if not self.engine.is_speaking():
-                return
-            if callable(wait_fn):
-                try:
-                    if wait_fn(0.1):
-                        return
-                    continue
-                except Exception:
-                    pass
+                break
+            saw_speaking = True
             time.sleep(0.05)
+
+        if saw_speaking and not stop_event.is_set():
+            # Brief acoustic tail so speaker decay does not immediately trip the microphone VAD.
+            stop_event.wait(0.18)
+
+    def _listen_once_with_cue(self, stop_event: threading.Event, hint_language: str,
+                              timeout_s: Optional[float], on_speech_end, on_transcribe_empty):
+        fn = self.voice_listener.listen_once
+        try:
+            params = inspect.signature(fn).parameters
+            supports_hooks = "on_speech_end" in params and "on_transcribe_empty" in params
+        except (TypeError, ValueError):
+            supports_hooks = False
+        if supports_hooks:
+            return fn(
+                stop_event,
+                hint_language=hint_language,
+                silence_timeout_s=timeout_s,
+                on_speech_end=on_speech_end,
+                on_transcribe_empty=on_transcribe_empty,
+            )
+        return fn(stop_event, hint_language=hint_language, silence_timeout_s=timeout_s)
 
     def _voice_listen_loop(self, snapshot, initial_lang: str, stop_event: threading.Event) -> None:
         from src.window_assistant import NOTICE_STOP_LISTENING
 
         timeout_s = self._silence_timeout_s
+        cue = getattr(self.engine, "cue", None)
+
+        def cue_start() -> None:
+            fn = getattr(cue, "start", None)
+            if callable(fn):
+                try:
+                    fn(stop_event)
+                except Exception:
+                    pass
+
+        def cue_stop() -> None:
+            fn = getattr(cue, "stop", None)
+            if callable(fn):
+                try:
+                    fn(stop_event)
+                except Exception:
+                    pass
+
         try:
+            # Wait for the initial "Listening." / "מקשיב." announcement before opening the mic.
+            self._wait_speech_finish(stop_event)
             while not stop_event.is_set():
                 lang = norm_lang(self._keyboard_language()) or initial_lang
-                res = self.voice_listener.listen_once(stop_event, hint_language=lang, silence_timeout_s=timeout_s)
+                res = self._listen_once_with_cue(stop_event, lang, timeout_s, cue_start, cue_stop)
                 if stop_event.is_set() or res.status == "stopped":
+                    cue_stop()
                     break
                 if res.status == "timeout":
-                    timeout_lang = norm_lang(self._keyboard_language()) or lang
+                    cue_stop()
+                    timeout_lang = self._notice_lang(norm_lang(self._keyboard_language()) or lang)
                     logging.info(f"Ctrl+Alt+L: silence timeout reached; saying '{NOTICE_STOP_LISTENING[timeout_lang]}'.")
                     self.engine.say_notice(NOTICE_STOP_LISTENING[timeout_lang])
                     break
                 if res.status == "error":
+                    cue_stop()
                     logging.error(f"Ctrl+Alt+L: listening error: {res.error}")
                     break
                 if res.status == "speech" and res.text:
                     reply_lang = norm_lang(self._keyboard_language()) or res.language or lang
                     logging.info(f"Ctrl+Alt+L request ({res.language} -> {reply_lang}): {res.text[:80]!r}")
-                    answer = self.window_assistant.answer_request(
-                        snapshot, res.text, language=reply_lang, cancelled=stop_event.is_set
-                    )
+                    try:
+                        answer = self.window_assistant.answer_request(
+                            snapshot, res.text, language=reply_lang, cancelled=stop_event.is_set
+                        )
+                    finally:
+                        cue_stop()
                     if answer and not stop_event.is_set():
                         self._read_text(answer)
                         self._wait_speech_finish(stop_event)
         except Exception as e:
             logging.error(f"Ctrl+Alt+L listen loop failed: {e!r}")
         finally:
+            cue_stop()
             with self._listen_lock:
                 if self._listen_stop is stop_event:
                     self._listening = False

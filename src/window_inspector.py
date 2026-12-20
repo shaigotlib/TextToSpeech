@@ -50,10 +50,13 @@ UIA_MENU_BAR = 50010
 UIA_TAB = 50018
 UIA_TOOLBAR = 50021
 UIA_TREE = 50023
+UIA_DATA_GRID = 50028
+UIA_DATA_ITEM = 50029
+UIA_TABLE = 50036
 
 MAX_WALK_NODES = 650
 MAX_WALK_DEPTH = 14
-MAX_REGION_ITEMS = 40
+MAX_REGION_ITEMS = 60
 MAX_DOC_CHARS = 40_000
 MAX_PARAGRAPHS = 150
 MAX_WINDOW_IMAGES = 12
@@ -387,6 +390,27 @@ class WindowInspector:
             pass
         return ""
 
+    def _first_child_label(self, node, walker) -> str:
+        """Fallback label for a DataItem/ListItem whose own Name is empty (e.g. first cell)."""
+        try:
+            sub = walker.GetFirstChildElement(node)
+        except Exception:
+            return ""
+        checked = 0
+        while sub and checked < 6:
+            checked += 1
+            try:
+                lbl = self._clean(getattr(sub, "CurrentName", ""))
+            except Exception:
+                lbl = ""
+            if lbl:
+                return lbl
+            try:
+                sub = walker.GetNextSiblingElement(sub)
+            except Exception:
+                break
+        return ""
+
     def _collect_container_items(self, root, walker, UIA, item_types: Tuple[int, ...]) -> Tuple[List[str], str]:
         if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
             return [], ""
@@ -396,13 +420,13 @@ class WindowInspector:
 
         def walk(node, depth: int):
             nonlocal selected, visited
-            if depth > 4 or visited >= 120 or len(items) >= MAX_REGION_ITEMS:
+            if depth > 4 or visited >= 250 or len(items) >= MAX_REGION_ITEMS:
                 return
             try:
                 child = walker.GetFirstChildElement(node)
             except Exception:
                 return
-            while child and visited < 120 and len(items) < MAX_REGION_ITEMS:
+            while child and visited < 250 and len(items) < MAX_REGION_ITEMS:
                 visited += 1
                 try:
                     offscreen = bool(child.CurrentIsOffscreen)
@@ -412,10 +436,11 @@ class WindowInspector:
                     offscreen, ctype, name = False, 0, ""
                 if not offscreen:
                     if ctype in item_types:
-                        if name:
-                            items.append(name)
+                        label = name or self._first_child_label(child, walker)
+                        if label:
+                            items.append(label)
                             if not selected and self._is_selected(child, UIA):
-                                selected = name
+                                selected = label
                     else:
                         walk(child, depth + 1)
                 try:
@@ -451,7 +476,9 @@ class WindowInspector:
             UIA_MENU: ("menu", (UIA_MENU_ITEM,)),
             UIA_TOOLBAR: ("toolbar", (UIA_BUTTON, UIA_MENU_ITEM)),
             UIA_TAB: ("tabs", (UIA_TAB_ITEM,)),
-            UIA_LIST: ("list", (UIA_LIST_ITEM,)),
+            UIA_LIST: ("list", (UIA_LIST_ITEM, UIA_DATA_ITEM)),
+            UIA_DATA_GRID: ("list", (UIA_DATA_ITEM, UIA_LIST_ITEM)),
+            UIA_TABLE: ("list", (UIA_DATA_ITEM, UIA_LIST_ITEM)),
             UIA_TREE: ("tree", (UIA_TREE_ITEM,)),
             UIA_STATUS_BAR: ("status", (UIA_TEXT, UIA_BUTTON)),
         }

@@ -309,10 +309,13 @@ class SpeechEngine:
         return True if self.voices is None else self.voices.has_hebrew_voice()
 
     def say_notice(self, text: str) -> None:
-        """Speak a short spoken notice (e.g. a missing optional component) with the local
-        English voice, interrupting any current speech."""
+        """Speak a short spoken notice (English via SAPI5, Hebrew via the local Hebrew voice),
+        interrupting any current speech."""
         logging.info(f"Spoken notice: {text}")
         self.stop()
+        if self.uses_clip_pipeline(text) and self.has_hebrew_voice():
+            self._start_clips(text.strip(), base_word_index=0, async_mode=True)
+            return
         with self._lock:
             pythoncom.CoInitialize()
             self._voice.Speak(text, SVS_PURGE_BEFORE_SPEAK | SVS_FLAGS_ASYNC)

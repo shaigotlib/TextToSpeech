@@ -25,6 +25,8 @@ import sys
 import time
 import http.client
 import socket
+import ssl
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -69,26 +71,207 @@ class OfflineError(RuntimeError):
     """The download source could not be reached (no internet, DNS, proxy, timeouts)."""
 
 
+class SSLDownloadError(RuntimeError):
+    """TLS/SSL certificate verification failed for the download source."""
+
+
 class DiskSpaceError(RuntimeError):
     pass
 
 
 NETWORK_ERRORS = (urllib.error.URLError, socket.timeout, ConnectionError, http.client.HTTPException, TimeoutError)
 DISK_MARGIN_BYTES = 200_000_000
+_CURL_REVOKE_CACHE = {}
+_CURL_NETWORK_EXITS = {6, 7, 28, 52, 56}
+_CURL_SSL_EXITS = {35, 51, 60, 77, 83}
+
+
+def _is_ssl_cert_error(exc: BaseException) -> bool:
+    """True when exc (or a URLError's reason) is an SSL certificate verification failure."""
+    cur = exc
+    seen = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLCertVerificationError):
+            return True
+        if isinstance(cur, ssl.SSLError) and "certificate verify failed" in str(cur).lower():
+            return True
+        if isinstance(cur, urllib.error.URLError):
+            cur = cur.reason
+            continue
+        cur = getattr(cur, "__cause__", None)
+    return False
+
+
+def _system_curl() -> str:
+    """Return Windows' built-in Schannel curl.exe path if available."""
+    sys_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    cand = os.path.join(sys_root, "System32", "curl.exe")
+    if os.path.isfile(cand):
+        return cand
+    return shutil.which("curl.exe") or ""
+
+
+def _curl_supports_revoke_best_effort(curl: str) -> bool:
+    if curl not in _CURL_REVOKE_CACHE:
+        try:
+            res = subprocess.run(
+                [curl, "--help", "tls"], capture_output=True, text=True, timeout=5
+            )
+            _CURL_REVOKE_CACHE[curl] = "--ssl-revoke-best-effort" in (res.stdout or "")
+        except Exception:
+            _CURL_REVOKE_CACHE[curl] = False
+    return _CURL_REVOKE_CACHE[curl]
+
+
+def _poll_file_progress(proc: subprocess.Popen, tmp: str, label: str, size: int, have: int) -> None:
+    """Poll tmp's size while a child downloader runs, printing the same 10% milestones as urllib."""
+    next_report = (have / size if size else 0) + 0.1
+    t0 = time.time()
+    while proc.poll() is None:
+        if size > 20_000_000 and os.path.exists(tmp):
+            try:
+                got = os.path.getsize(tmp)
+            except OSError:
+                got = have
+            if got / size >= next_report:
+                rate = max(0, got - have) / max(0.001, time.time() - t0) / 1e6
+                print(f"      {label}: {min(100, got * 100 // size)}% ({rate:.1f} MB/s)", flush=True)
+                while got / size >= next_report:
+                    next_report += 0.1
+        time.sleep(0.25)
+
+
+def _download_with_curl(curl: str, url: str, tmp: str, size: int, have: int = 0) -> None:
+    """Download using Windows curl.exe (Schannel TLS: auto-updates Windows roots & AIA chains)."""
+    if have == 0 and os.path.exists(tmp):
+        os.remove(tmp)
+    cmd = [
+        curl,
+        "--fail",
+        "--location",
+        "--silent",
+        "--show-error",
+        "--user-agent", USER_AGENT,
+        "--connect-timeout", "30",
+        "--speed-limit", "1024",
+        "--speed-time", "60",
+    ]
+    if _curl_supports_revoke_best_effort(curl):
+        cmd.append("--ssl-revoke-best-effort")
+    if 0 < have < size:
+        cmd += ["--continue-at", "-"]
+    cmd += ["--output", tmp, "--", url]
+    label = os.path.basename(tmp[:-5] if tmp.endswith(".part") else tmp)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        _poll_file_progress(proc, tmp, label, size, have)
+        stderr = (proc.stderr.read() if proc.stderr else "").strip()
+    finally:
+        if proc.stderr:
+            proc.stderr.close()
+        proc.wait()
+    if proc.returncode != 0:
+        if proc.returncode in _CURL_NETWORK_EXITS:
+            raise ConnectionError(f"Windows TLS download failed (curl exit {proc.returncode}): {stderr}")
+        if proc.returncode in _CURL_SSL_EXITS:
+            raise SSLDownloadError(f"Windows TLS certificate check failed (curl exit {proc.returncode}): {stderr}")
+        if (proc.returncode == 33 or "416" in stderr) and os.path.exists(tmp):
+            os.remove(tmp)
+        raise IOError(f"Windows TLS download failed (curl exit {proc.returncode}): {stderr}")
+
+
+def _download_with_powershell(url: str, tmp: str, size: int, have: int = 0) -> None:
+    """Fallback Windows Schannel downloader via .NET HttpWebRequest when curl.exe is absent."""
+    if have == 0 and os.path.exists(tmp):
+        os.remove(tmp)
+    ps_script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "[System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12; "
+        "$req = [System.Net.HttpWebRequest]::Create($env:TTS_DL_URL); "
+        "$req.UserAgent = $env:TTS_DL_UA; "
+        "$req.Timeout = 60000; "
+        "$req.ReadWriteTimeout = 60000; "
+        "$have = [int64]$env:TTS_DL_HAVE; "
+        "if ($have -gt 0) { $req.AddRange($have) }; "
+        "$resp = $req.GetResponse(); "
+        "$append = ($have -gt 0 -and [int]$resp.StatusCode -eq 206); "
+        "$mode = if ($append) { [System.IO.FileMode]::Append } else { [System.IO.FileMode]::Create }; "
+        "$inStream = $resp.GetResponseStream(); "
+        "$outStream = [System.IO.File]::Open($env:TTS_DL_TMP, $mode, [System.IO.FileAccess]::Write); "
+        "try { $inStream.CopyTo($outStream, 1048576) } finally { $outStream.Close(); $inStream.Close(); $resp.Close() }"
+    )
+    env = dict(os.environ, TTS_DL_URL=url, TTS_DL_TMP=tmp, TTS_DL_HAVE=str(have), TTS_DL_UA=USER_AGENT)
+    label = os.path.basename(tmp[:-5] if tmp.endswith(".part") else tmp)
+    proc = subprocess.Popen(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        _poll_file_progress(proc, tmp, label, size, have)
+        stderr = (proc.stderr.read() if proc.stderr else "").strip()
+    finally:
+        if proc.stderr:
+            proc.stderr.close()
+        proc.wait()
+    if proc.returncode != 0:
+        low = stderr.lower()
+        if "ssl" in low or "trust relationship" in low or "certificate" in low:
+            raise SSLDownloadError(f"Windows TLS certificate check failed: {stderr}")
+        if any(k in low for k in ("remote name", "unable to connect", "timed out", "connection was closed")):
+            raise ConnectionError(f"Windows TLS download failed: {stderr}")
+        raise IOError(f"Windows TLS download failed: {stderr}")
+
+
+def download_with_windows_tls(url: str, tmp: str, size: int, have: int = 0) -> None:
+    """Download using Windows' native Schannel TLS stack (curl.exe, or .NET HttpWebRequest)."""
+    curl = _system_curl()
+    if curl:
+        _download_with_curl(curl, url, tmp, size, have)
+    else:
+        _download_with_powershell(url, tmp, size, have)
+
+
+def _download_with_urllib(url: str, tmp: str, dest: str, size: int, have: int, headers: dict, opener) -> None:
+    req = urllib.request.Request(url, headers=headers)
+    with opener(req, timeout=60) as resp:
+        status = getattr(resp, "status", None) or resp.getcode()
+        if have and status != 206:  # server ignored the range: start over
+            have = 0
+        elif have:
+            print(f"      resuming {os.path.basename(dest)} at {mb(have)}", flush=True)
+        with open(tmp, "ab" if have else "wb") as out:
+            got, next_report, t0 = have, (have / size if size else 0) + 0.1, time.time()
+            while True:
+                block = resp.read(CHUNK)
+                if not block:
+                    break
+                out.write(block)
+                got += len(block)
+                if size > 20_000_000 and got / size >= next_report:
+                    rate = (got - have) / max(0.001, time.time() - t0) / 1e6
+                    print(f"      {os.path.basename(dest)}: {got * 100 // size}% ({rate:.1f} MB/s)", flush=True)
+                    next_report += 0.1
 
 
 def download(url: str, dest: str, size: int, sha256: str, attempts: int = 3,
-              opener=urllib.request.urlopen, sleep=time.sleep) -> None:
+              opener=urllib.request.urlopen, sleep=time.sleep, windows_downloader=None) -> None:
     """Download to dest + '.part' and rename atomically after the size and sha256 match.
     An interrupted download is RESUMED (HTTP Range) on the next attempt or the next run; the
     partial file is discarded only if the server does not support resuming or the result
-    does not verify."""
+    does not verify. On Windows, if Python's OpenSSL cannot verify a newly rolled-over root or
+    intermediate certificate, falls back to Windows' native Schannel TLS stack (still verified)."""
     if os.path.exists(dest) and os.path.getsize(dest) == size and sha256_file(dest) == sha256:
         print(f"    [OK] already downloaded: {os.path.basename(dest)}")
         return
+    fallback = windows_downloader
+    if fallback is None and os.name == "nt" and opener is urllib.request.urlopen:
+        fallback = download_with_windows_tls
     tmp = dest + ".part"
     last = None
     network_only = True
+    ssl_error = False
+    use_windows_tls = False
     for attempt in range(1, attempts + 1):
         have = os.path.getsize(tmp) if os.path.exists(tmp) else 0
         if have > size:
@@ -99,25 +282,27 @@ def download(url: str, dest: str, size: int, sha256: str, attempts: int = 3,
             headers["Range"] = f"bytes={have}-"
         try:
             if have < size:
-                req = urllib.request.Request(url, headers=headers)
-                with opener(req, timeout=60) as resp:
-                    status = getattr(resp, "status", None) or resp.getcode()
-                    if have and status != 206:  # server ignored the range: start over
-                        have = 0
-                    elif have:
+                if use_windows_tls and fallback is not None:
+                    if have:
                         print(f"      resuming {os.path.basename(dest)} at {mb(have)}", flush=True)
-                    with open(tmp, "ab" if have else "wb") as out:
-                        got, next_report, t0 = have, (have / size if size else 0) + 0.1, time.time()
-                        while True:
-                            block = resp.read(CHUNK)
-                            if not block:
-                                break
-                            out.write(block)
-                            got += len(block)
-                            if size > 20_000_000 and got / size >= next_report:
-                                rate = (got - have) / max(0.001, time.time() - t0) / 1e6
-                                print(f"      {os.path.basename(dest)}: {got * 100 // size}% ({rate:.1f} MB/s)", flush=True)
-                                next_report += 0.1
+                    fallback(url, tmp, size, have)
+                else:
+                    need_windows_tls = False
+                    try:
+                        _download_with_urllib(url, tmp, dest, size, have, headers, opener)
+                    except Exception as e:
+                        if _is_ssl_cert_error(e):
+                            if fallback is not None:
+                                need_windows_tls = True
+                            else:
+                                raise SSLDownloadError(str(e)) from e
+                        else:
+                            raise
+                    if need_windows_tls:
+                        use_windows_tls = True
+                        host = urllib.parse.urlparse(url).netloc
+                        print(f"      [*] Python SSL could not verify {host}; using Windows TLS for {os.path.basename(dest)}...", flush=True)
+                        fallback(url, tmp, size, have)
             got = os.path.getsize(tmp)
             if got < size:
                 raise ConnectionError(f"connection ended early ({mb(got)} of {mb(size)})")
@@ -131,6 +316,10 @@ def download(url: str, dest: str, size: int, sha256: str, attempts: int = 3,
             os.replace(tmp, dest)
             print(f"    [OK] {os.path.basename(dest)} ({mb(size)}, sha256 verified)")
             return
+        except SSLDownloadError as e:
+            last = e
+            network_only = False
+            ssl_error = True
         except urllib.error.HTTPError as e:
             last = e
             network_only = False
@@ -138,12 +327,21 @@ def download(url: str, dest: str, size: int, sha256: str, attempts: int = 3,
                 os.remove(tmp)
         except NETWORK_ERRORS as e:  # keep the partial file: the next attempt/run resumes
             last = e
+            if _is_ssl_cert_error(e):
+                network_only = False
+                ssl_error = True
         except Exception as e:
             last = e
             network_only = False
         print(f"    [!] attempt {attempt}/{attempts} failed for {os.path.basename(dest)}: {last}", flush=True)
         if attempt < attempts:
             sleep(2 * attempt)
+    if ssl_error:
+        raise SSLDownloadError(
+            f"could not verify the TLS certificate for {urllib.parse.urlparse(url).netloc} "
+            f"({last}). Check your system clock, corporate proxy/antivirus HTTPS settings, "
+            f"or Windows root certificates, then run the installer again."
+        )
     if network_only:
         raise OfflineError(
             f"could not reach {urllib.parse.urlparse(url).netloc} "
@@ -327,6 +525,10 @@ def cmd_install(args, manifest) -> int:
                 install_model(root, name, manifest["models"][name], args.from_dir)
             except OfflineError as e:
                 print(f"  [ERROR] {name}: no internet connection: {e}")
+                failed.append(cname)
+                break
+            except SSLDownloadError as e:
+                print(f"  [ERROR] {name}: TLS/SSL certificate error: {e}")
                 failed.append(cname)
                 break
             except DiskSpaceError as e:

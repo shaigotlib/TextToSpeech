@@ -536,7 +536,7 @@ if (-not $pipCheck) {
     if ($installPip) {
         Write-Host "[*] Bootstrapping pip..." -ForegroundColor Yellow
         & "$PythonExe" -m ensurepip --default-pip
-        & "$PythonExe" -m pip install --upgrade pip
+        & "$PythonExe" -m pip install --upgrade --no-warn-script-location pip
     } else {
         Write-Host "Installation cancelled: pip installation was declined by user." -ForegroundColor Yellow
         exit 1
@@ -587,7 +587,8 @@ function Get-PipInstalledNames([string[]]$Lines) {
 
 function Install-PipPackage([string[]]$Specs) {
     # No pip cache (nothing left behind), --user unless Python is a virtual environment.
-    $pipArgs = @("-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check")
+    # Suppress script-location PATH warnings because the app imports Python modules directly.
+    $pipArgs = @("-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "--no-warn-script-location")
     if (-not $PythonIsVenv) { $pipArgs += "--user" }
     $lines = @(& "$PythonExe" @pipArgs @Specs)  # stdout only (stderr goes to the console as before)
     $ok = ($LASTEXITCODE -eq 0)
@@ -934,7 +935,23 @@ if ($SandboxRoot -and $env:READALOUD_TEST_FOREIGN_WHEEL) {
     & "$PythonExe" -m pip install -q --no-index --no-deps --disable-pip-version-check $env:READALOUD_TEST_FOREIGN_WHEEL | Out-Host
 }
 
+$ComponentFallbackNotes = @{
+    "hebrew-voice"         = "Hebrew falls back to the Windows voice Asaf."
+    "translation"          = "Ctrl+Alt+T will say 'Translation is not installed'."
+    "translation-gemma"    = "English -> Hebrew translation keeps using Opus-MT."
+    "image-labels"         = "Image OCR label reading will be unavailable."
+    "diagram-reading"      = "Local diagram descriptions will be unavailable."
+    "diagram-reading-cuda" = "Diagram reading will run on the processor (CPU) instead."
+}
+$failedComponents = @()
+
 foreach ($comp in $selected) {
+    $failedReq = @($comp.requires | Where-Object { $failedComponents -contains $_ })
+    if ($failedReq.Count -gt 0) {
+        Write-Host "`n[*] Skipping optional component '$($comp.name)': required component '$($failedReq -join "', '")' failed to install above. Run install.bat again to retry (downloads resume)." -ForegroundColor Yellow
+        $failedComponents += $comp.name
+        continue
+    }
     Write-Host "`n[*] Installing optional component '$($comp.name)'..." -ForegroundColor Yellow
     if (@($comp.packages).Count -gt 0) { Ensure-VCRuntime | Out-Null }
     $pkgOk = $true
@@ -943,6 +960,7 @@ foreach ($comp in $selected) {
     }
     if (-not $pkgOk) {
         Write-Warning "Skipping '$($comp.name)': its Python packages could not be installed. The app will say so when the feature is used."
+        $failedComponents += $comp.name
         continue
     }
     $toolArgs = @("$ModelTool", "install", "--components", $comp.name, "--root", "$ModelsRoot")
@@ -955,8 +973,11 @@ foreach ($comp in $selected) {
         Write-Host "[OK] Optional component '$($comp.name)' installed in $ModelsRoot" -ForegroundColor Green
     } elseif ($installExit -eq 0) {
         Write-Warning "Optional component '$($comp.name)' was reported installed, but these models are not in $ModelsRoot : $($notThere -join ', '). The app would not find them; please report this."
+        $failedComponents += $comp.name
     } else {
-        Write-Warning "Optional component '$($comp.name)' could not be installed. The app keeps working without it (Hebrew falls back to the Windows voice Asaf; Ctrl+Alt+T says 'Translation is not installed')."
+        $fallbackNote = if ($ComponentFallbackNotes.ContainsKey($comp.name)) { " $($ComponentFallbackNotes[$comp.name])" } else { "" }
+        Write-Warning "Optional component '$($comp.name)' could not be installed. The app keeps working without it.$fallbackNote"
+        $failedComponents += $comp.name
     }
 }
 if ($selected.Count -eq 0) {

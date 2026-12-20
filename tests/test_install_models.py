@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 import shutil
+import ssl
 import sys
 import tempfile
 import unittest
@@ -115,6 +116,106 @@ class TestDownload(unittest.TestCase):
         msg = str(ctx.exception)
         self.assertIn("example.invalid", msg)
         self.assertIn("run the installer again", msg)
+
+    def test_ssl_cert_error_falls_back_to_windows_tls_and_verifies_sha256(self):
+        def ssl_fail(req, timeout=None):
+            raise urllib.error.URLError(
+                ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get issuer certificate")
+            )
+
+        calls = []
+
+        def fake_windows_tls(url, tmp, size, have=0):
+            calls.append((url, have))
+            with open(tmp, "wb") as f:
+                f.write(DATA)
+
+        im.download(
+            "https://github.com/example/model.bin", self.dest, len(DATA), SHA,
+            attempts=2, opener=ssl_fail, sleep=lambda s: None, windows_downloader=fake_windows_tls,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], 0)
+        with open(self.dest, "rb") as f:
+            self.assertEqual(f.read(), DATA)
+        self.assertFalse(os.path.exists(self.dest + ".part"))
+
+    def test_ssl_cert_error_resumes_on_windows_tls_after_interruption(self):
+        urllib_calls = []
+
+        def ssl_fail(req, timeout=None):
+            urllib_calls.append(req.full_url)
+            raise urllib.error.URLError(
+                ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get issuer certificate")
+            )
+
+        tls_haves = []
+
+        def flaky_windows_tls(url, tmp, size, have=0):
+            tls_haves.append(have)
+            if len(tls_haves) == 1:
+                with open(tmp, "wb") as f:
+                    f.write(DATA[:40_000])
+                raise ConnectionError("transient reset")
+            with open(tmp, "ab") as f:
+                f.write(DATA[have:])
+
+        im.download(
+            "https://github.com/example/model.bin", self.dest, len(DATA), SHA,
+            attempts=3, opener=ssl_fail, sleep=lambda s: None, windows_downloader=flaky_windows_tls,
+        )
+        self.assertEqual(len(urllib_calls), 1)  # did not retry failing OpenSSL on attempt 2
+        self.assertEqual(tls_haves, [0, 40_000])
+        with open(self.dest, "rb") as f:
+            self.assertEqual(f.read(), DATA)
+
+    def test_ssl_cert_error_reports_tls_error_not_offline(self):
+        def ssl_fail(req, timeout=None):
+            raise urllib.error.URLError(
+                ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get issuer certificate")
+            )
+
+        with self.assertRaises(im.SSLDownloadError) as ctx:
+            im.download(
+                "https://github.com/example/model.bin", self.dest, len(DATA), SHA,
+                attempts=2, opener=ssl_fail, sleep=lambda s: None,
+            )
+        self.assertNotIsInstance(ctx.exception, im.OfflineError)
+        self.assertIn("TLS certificate", str(ctx.exception))
+
+    def test_windows_tls_corrupt_download_fails_sha256(self):
+        def ssl_fail(req, timeout=None):
+            raise urllib.error.URLError(
+                ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get issuer certificate")
+            )
+
+        def corrupt_windows_tls(url, tmp, size, have=0):
+            with open(tmp, "wb") as f:
+                f.write(DATA[:-1] + b"X")
+
+        with self.assertRaises(RuntimeError) as ctx:
+            im.download(
+                "https://github.com/example/model.bin", self.dest, len(DATA), SHA,
+                attempts=2, opener=ssl_fail, sleep=lambda s: None, windows_downloader=corrupt_windows_tls,
+            )
+        self.assertNotIsInstance(ctx.exception, im.OfflineError)
+        self.assertFalse(os.path.exists(self.dest))
+        self.assertFalse(os.path.exists(self.dest + ".part"))
+
+    def test_ssl_fallback_network_failure_raises_offline_not_ssl(self):
+        def ssl_fail(req, timeout=None):
+            raise urllib.error.URLError(
+                ssl.SSLCertVerificationError(1, "certificate verify failed: unable to get issuer certificate")
+            )
+
+        def offline_windows_tls(url, tmp, size, have=0):
+            raise ConnectionError("Could not resolve host")
+
+        with self.assertRaises(im.OfflineError):
+            im.download(
+                "https://github.com/example/model.bin", self.dest, len(DATA), SHA,
+                attempts=1, opener=ssl_fail, sleep=lambda s: None, windows_downloader=offline_windows_tls,
+            )
 
 
 Usage = namedtuple("Usage", "total used free")

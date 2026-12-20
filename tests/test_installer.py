@@ -142,6 +142,11 @@ class TestInstaller(unittest.TestCase):
             uninstall = f.read()
         self.assertIn("LocalCache\\Local\\$name", uninstall)
         self.assertIn('@("TextToSpeech", "ReadAloudTTS")', uninstall)
+        # Suppress pip script-location PATH warnings, report component-specific fallback notes,
+        # and skip dependent components if a prerequisite failed in the same run.
+        self.assertIn("--no-warn-script-location", script)
+        self.assertIn("$ComponentFallbackNotes", script)
+        self.assertIn("$failedComponents", script)
 
     def test_installer_declines_upgrade_when_user_refuses(self):
         _, out = self.run_installer("-TestOnly", "-SimulateOldPython", "-DeclineAll")

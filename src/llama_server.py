@@ -261,7 +261,7 @@ class LlamaServer:
         threading.Thread(target=watch, daemon=True, name=f"{self.name}ChatWatch").start()
         try:
             request = {"messages": [{"role": "user", "content": content}], "temperature": 0,
-                       "max_tokens": max_tokens, "cache_prompt": False}
+                       "repeat_penalty": 1.1, "max_tokens": max_tokens, "cache_prompt": False}
             if stop:
                 request["stop"] = list(stop)
             body = json.dumps(request).encode("utf-8")

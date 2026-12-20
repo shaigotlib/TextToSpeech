@@ -94,6 +94,10 @@ class TestSpeechFormatting(unittest.TestCase):
         self.assertEqual(chain.connections, [("Mic", "Amp", ""), ("Amp", "ADC", "digital")])  # duplicates dropped
         bare = dm.parse_model_output("A plain answer without the requested format.")
         self.assertEqual(bare.summary, "A plain answer without the requested format.")
+        placeholder = dm.parse_model_output(
+            "Summary: A radial chart.\nConnections:\nClients -> Center (no label)\nA -> B (arrow label)"
+        )
+        self.assertEqual(placeholder.connections, [("Clients", "Center", ""), ("A", "B", "")])
 
     def test_request_content_carries_the_image_and_prompt(self):
         content = dm.image_request_content("image/png", b"\x89PNG")

@@ -236,7 +236,7 @@ class TestEngineRouting(unittest.TestCase):
         model = FakeModel("cuda", ["TYPE: TEXT\nיום כיף לעובדים\n24.12.2026 30:16", TEXT_ANSWER])
         token = Token()
         desc = self.engine(model, OCR_TEXT).describe(img(1, 2000, 1200), [], token)
-        self.assertEqual(model.calls, [(768, False), (1024, True)])
+        self.assertEqual(model.calls, [(1024, False), (1024, True)])
         self.assertEqual(desc.kind, "text")
         self.assertIn("ביום חמישי 24.12.2026 בשעה 16:30", desc.text_lines)
         self.assertEqual(desc.visual, "Balloons.")
@@ -247,7 +247,7 @@ class TestEngineRouting(unittest.TestCase):
         model = FakeModel("cuda", [DIAGRAM_ANSWER])
         token = Token()
         desc = self.engine(model, "A\nB").describe(img(1, 2000, 1200), [], token)
-        self.assertEqual(model.calls, [(768, False)])
+        self.assertEqual(model.calls, [(1024, False)])
         self.assertEqual((desc.kind, desc.connections), ("diagram", [("A", "B", ""), ("B", "A", "again")]))
         self.assertEqual(token.stages, [])
 
@@ -330,7 +330,7 @@ class TestEngineRouting(unittest.TestCase):
     def test_without_tesseract_the_model_reads_alone(self):
         model = FakeModel("cuda", [TEXT_ANSWER])
         desc = self.engine(model, None).describe(img(1, 2000, 1200), [], Token())
-        self.assertEqual(model.calls, [(768, False)])
+        self.assertEqual(model.calls, [(1024, False)])
         self.assertEqual(desc.kind, "text")
 
     def test_cpu_few_labels_do_not_extend_the_cap(self):

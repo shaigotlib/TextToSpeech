@@ -91,6 +91,14 @@ class TestFinderCapture(unittest.TestCase):
         self.assertIsNone(f.capture(ScreenImage("x", (0, 790, 300, 1100), hwnd=1)))
         self.assertEqual(captured, [])
 
+    def test_pointer_targeted_tall_or_chrome_offscreen_image_captures_visible_part(self):
+        captured = []
+        f = self.finder(captured, window=(0, 0, 1000, 800))
+        # Chrome often sets CurrentIsOffscreen=True on partially scrolled tall diagrams (e.g. diagrams.mingrammer.com)
+        tall = ScreenImage("arch", (100, 200, 900, 1700), offscreen=True, hwnd=7, from_pointer=True)
+        self.assertEqual(f.capture(tall), b"BM")
+        self.assertEqual(captured, [(7, (100, 200, 900, 800))])
+
     def test_without_comtypes_nothing_is_looked_up(self):
         f = ScreenImageFinder(available=lambda: False)
         self.assertEqual(f.selection_images(1).images, [])
@@ -313,6 +321,30 @@ class TestUiaBackendWithMockedTree(unittest.TestCase):
         with mock.patch("src.screen_images.root_window", side_effect=lambda h: h):
             window.CurrentNativeWindowHandle = 5151
             self.assertIsNone(self.backend(None, window, hit=button).image_at(20, 20))
+
+    def test_textless_graphic_container_for_empty_alt_web_image(self):
+        """Chrome omits <img alt=''> (e.g. Figma hero diagrams) from UIA: ElementFromPoint lands
+        on its textless Group wrapper, which is captured when sized like a picture."""
+        window = El(50032, "Context diagram - Chrome", (0, 0, 1600, 1000), hwnd=77)
+        doc = El(50030, "page", (0, 80, 1600, 1000), parent=window)
+        box = El(50026, "", (200, 150, 1200, 650), parent=doc)  # 1000x500 graphic wrapper
+        doc.children = [box]
+        window.children = [doc]
+        with mock.patch("src.screen_images.root_window", side_effect=lambda h: h):
+            found = self.backend(None, window, hit=box).image_at(500, 300)
+            self.assertIsNotNone(found)
+            self.assertEqual(found.rect, (200, 150, 1200, 650))
+            self.assertTrue(found.from_pointer)
+
+    def test_single_window_image_for_standalone_image_tab(self):
+        window = El(50032, "Circle-spoke-diagram.png - Chrome", (0, 0, 1600, 1000), hwnd=88)
+        doc = El(50030, "", (0, 80, 1600, 1000), parent=window)
+        pic = El(50006, "", (400, 150, 1013, 787), parent=doc)
+        doc.children = [pic]
+        window.children = [doc]
+        found = self.backend(None, window).single_window_image(88)
+        self.assertIsNotNone(found)
+        self.assertEqual(found.rect, (400, 150, 1013, 787))
 
 
 class FakeValuePattern:
@@ -664,6 +696,17 @@ class TestServiceFlows(unittest.TestCase):
         svc.on_hotkey_pressed()
         engine.say_notice.assert_not_called()
         engine.speak.assert_called_once_with("4 files changed +253 -24", async_mode=True)
+
+    def test_image_only_selection_falls_back_to_single_window_image(self):
+        """Selecting a standalone .png tab (Ctrl+A) produces an unresolved ImagePart with no text
+        and 0 TextPattern images: falls back to the single prominent image in the window."""
+        parts = [ImagePart(None, "", "remote")]
+        finder = FakeFinder(SelectionImages([], ""))
+        finder.single_window_image = lambda hwnd: ScreenImage("", (100, 100, 700, 700), hwnd=hwnd, from_pointer=True)
+        svc, _ = self.service(finder, text="", parts=parts)
+        svc.on_hotkey_pressed()
+        self.assertEqual(len(self.describer.submitted), 1)
+        self.assertEqual(self.stream.pieces, ["Image with labels: X."])
 
 
 class TestUnreadableImageDiagnostics(unittest.TestCase):

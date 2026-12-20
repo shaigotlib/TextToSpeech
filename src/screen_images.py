@@ -111,7 +111,10 @@ VIEWER_PAGES = ("MediaViewerPage",)
 MIN_VIEWER_PICTURE = 128
 SCROLLBAR_STRIP = 24  # px at the right edge of a page band ignored when trimming  # words of text before / after an image used to find it on screen
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-MIN_VISIBLE_FRACTION = 0.6  # an image less than 60% visible counts as off screen
+MIN_VISIBLE_FRACTION = 0.6  # an image in a selection less than 60% visible counts as off screen
+POINTER_MIN_VISIBLE_FRACTION = 0.2  # a tall diagram the user points at directly: capture the visible part
+POINTER_MIN_VISIBLE_AREA = 200 * 200  # ...or at least a 200x200 px visible region on very tall images
+GRAPHIC_CONTAINER_MAX_WINDOW_FRACTION = 0.85  # never treat a whole-page background container as an image
 
 
 # ---------------------------------------------------------------------------------- geometry
@@ -142,9 +145,10 @@ def scale_rect(r: Rect, scale: float) -> Rect:
     return (int(round(r[0] * scale)), int(round(r[1] * scale)), int(round(r[2] * scale)), int(round(r[3] * scale)))
 
 
-def visible_rect(r: Rect, window: Optional[Rect], monitors: Sequence[Rect]) -> Optional[Rect]:
+def visible_rect(r: Rect, window: Optional[Rect], monitors: Sequence[Rect],
+                 min_fraction: float = MIN_VISIBLE_FRACTION, min_visible_area: int = 0) -> Optional[Rect]:
     """The part of an image that is really on a monitor and inside its window, or None when less
-    than MIN_VISIBLE_FRACTION of it is visible (scrolled away, minimized, off all monitors)."""
+    than ``min_fraction`` of it is visible (scrolled away, minimized, off all monitors)."""
     if area(r) == 0:
         return None
     clipped = intersect(r, window) if window else r
@@ -155,7 +159,10 @@ def visible_rect(r: Rect, window: Optional[Rect], monitors: Sequence[Rect]) -> O
         part = intersect(clipped, m)
         if part and (best is None or area(part) > area(best)):
             best = part
-    if best is None or area(best) < MIN_VISIBLE_FRACTION * area(r):
+    if best is None:
+        return None
+    vis_area = area(best)
+    if vis_area < min_fraction * area(r) and not (min_visible_area and vis_area >= min_visible_area):
         return None
     return best
 
@@ -170,6 +177,7 @@ class ScreenImage:
     hwnd: int = 0  # top-level window that shows it
     position: int = 0  # order inside the selection / document
     trim: bool = False  # a band located between two text lines: trim the page background around it
+    from_pointer: bool = False  # explicitly targeted under the mouse pointer (relax offscreen/tall-image clipping)
 
 
 @dataclass
@@ -538,7 +546,8 @@ class UiaBackend:
     def image_at(self, x: int, y: int) -> Optional[ScreenImage]:
         """The image element under the point: the hit element or an ancestor if it is an image,
         otherwise the smallest image of that window whose rectangle contains the point (web pages
-        sometimes put a transparent overlay above pictures)."""
+        sometimes put a transparent overlay above pictures), else a viewer picture (Windows Photos)
+        or a textless graphic container (web pages with <img alt=""> omitted from UIA)."""
         uia, UIA = self._client()
         hit = uia.ElementFromPoint(UIA.tagPOINT(x, y))
         if not hit:
@@ -549,7 +558,8 @@ class UiaBackend:
             if not e:
                 break
             if e.CurrentControlType == UIA_IMAGE:
-                return ScreenImage(e.CurrentName or "", self._rect(e), bool(e.CurrentIsOffscreen), self._native_root(e, uia))
+                return ScreenImage(e.CurrentName or "", self._rect(e), bool(e.CurrentIsOffscreen),
+                                   self._native_root(e, uia), from_pointer=True)
             e = walker.GetParentElement(e)
         hwnd = self._native_root(hit, uia)
         if not hwnd:
@@ -557,12 +567,21 @@ class UiaBackend:
         top = uia.ElementFromHandle(hwnd)
         images = top.FindAll(UIA.TreeScope_Descendants, uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_IMAGE))
         best = None
+        best_offscreen = None
         for i in range(images.Length if images else 0):
             e = images.GetElement(i)
             r = self._rect(e)
-            if contains(r, x, y) and not e.CurrentIsOffscreen and (best is None or area(r) < area(best.rect)):
-                best = ScreenImage(e.CurrentName or "", r, False, hwnd)
-        return best or self._viewer_picture(hit, walker, hwnd, x, y)
+            if not contains(r, x, y):
+                continue
+            cand = ScreenImage(e.CurrentName or "", r, bool(e.CurrentIsOffscreen), hwnd, from_pointer=True)
+            if not cand.offscreen:
+                if best is None or area(r) < area(best.rect):
+                    best = cand
+            elif best_offscreen is None or area(r) < area(best_offscreen.rect):
+                best_offscreen = cand
+        return (best or best_offscreen
+                or self._viewer_picture(hit, walker, hwnd, x, y)
+                or self._graphic_container_at(hit, walker, top, hwnd, x, y))
 
     def _viewer_picture(self, hit, walker, hwnd: int, x: int, y: int) -> Optional[ScreenImage]:
         """The picture shown by a viewer that doesn't expose it as an Image (Windows Photos)."""
@@ -574,10 +593,61 @@ class UiaBackend:
                 r = self._rect(hit)
                 if contains(r, x, y) and width(r) >= MIN_VIEWER_PICTURE and height(r) >= MIN_VIEWER_PICTURE \
                         and hit is not e:
-                    return ScreenImage("", r, False, hwnd)
+                    return ScreenImage("", r, False, hwnd, from_pointer=True)
                 return None
             e = walker.GetParentElement(e)
         return None
+
+    def _graphic_container_at(self, hit, walker, top, hwnd: int, x: int, y: int) -> Optional[ScreenImage]:
+        """A textless graphic wrapper under the pointer (e.g. <div class="..."><img alt=""></div>
+        or an <svg> block that Chromium omits from the UIA tree). Empty solid-colour containers are
+        filtered out later by capture_rect's mostly_blank() check."""
+        try:
+            win_area = area(self._rect(top)) if top else 0
+        except Exception:
+            win_area = 0
+        e = hit
+        for _ in range(2):
+            if not e:
+                return None
+            try:
+                ctype = e.CurrentControlType
+                r = self._rect(e)
+                name = self._clean_text(getattr(e, "CurrentName", ""))
+            except Exception:
+                return None
+            if ctype in (UIA_GROUP, UIA_CUSTOM) and not name and contains(r, x, y) \
+                    and width(r) >= MIN_VIEWER_PICTURE and height(r) >= MIN_VIEWER_PICTURE \
+                    and (not win_area or area(r) < GRAPHIC_CONTAINER_MAX_WINDOW_FRACTION * win_area) \
+                    and not self._has_interactive_pattern(e) and not self._has_interactive_child(e, walker) \
+                    and not self._collect_child_texts(e, walker, max_nodes=25, max_depth=4):
+                return ScreenImage("", r, False, hwnd, from_pointer=True)
+            try:
+                e = walker.GetParentElement(e)
+            except Exception:
+                return None
+        return None
+
+    def single_window_image(self, foreground_hwnd: int) -> Optional[ScreenImage]:
+        """When a window displays a single prominent visible Image (for example a standalone
+        .png/.jpg tab in Chrome/Edge where Ctrl+A yields no TextPattern selection), return it."""
+        if not foreground_hwnd:
+            return None
+        uia, UIA = self._client()
+        top = uia.ElementFromHandle(foreground_hwnd)
+        if not top:
+            return None
+        images = top.FindAll(UIA.TreeScope_Descendants, uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_IMAGE))
+        prominent: List[ScreenImage] = []
+        for i in range(images.Length if images else 0):
+            e = images.GetElement(i)
+            r = self._rect(e)
+            if width(r) >= MIN_VIEWER_PICTURE and height(r) >= MIN_VIEWER_PICTURE:
+                prominent.append(ScreenImage(e.CurrentName or "", r, bool(e.CurrentIsOffscreen),
+                                             foreground_hwnd, from_pointer=True))
+                if len(prominent) > 1:
+                    return None
+        return prominent[0] if len(prominent) == 1 else None
 
     # ------------------------------------------------------------------ unselectable text under pointer
     @staticmethod
@@ -948,13 +1018,30 @@ class ScreenImageFinder:
             logging.info(f"UIA pointer text lookup failed: {e!r}")
             return None
 
-    def capture(self, img: ScreenImage) -> Optional[bytes]:
-        """BMP bytes of the image as shown, or None when it is off screen, too small or blank."""
-        if img.offscreen:
+    def single_window_image(self, foreground_hwnd: int = 0) -> Optional[ScreenImage]:
+        """A single prominent Image element shown by ``foreground_hwnd`` (e.g. a standalone image tab)."""
+        if not self.available() or not foreground_hwnd:
             return None
         try:
             with per_monitor_dpi():
-                vis = visible_rect(img.rect, self._window_rect(img.hwnd) if img.hwnd else None, self._monitors())
+                return self.backend.single_window_image(foreground_hwnd)
+        except Exception as e:
+            logging.info(f"UIA single-window image lookup failed: {e!r}")
+            return None
+
+    def capture(self, img: ScreenImage) -> Optional[bytes]:
+        """BMP bytes of the image as shown, or None when it is off screen, too small or blank."""
+        if img.offscreen and not img.from_pointer:
+            return None
+        try:
+            with per_monitor_dpi():
+                win = self._window_rect(img.hwnd) if img.hwnd else None
+                if img.from_pointer:
+                    vis = visible_rect(img.rect, win, self._monitors(),
+                                       min_fraction=POINTER_MIN_VISIBLE_FRACTION,
+                                       min_visible_area=POINTER_MIN_VISIBLE_AREA)
+                else:
+                    vis = visible_rect(img.rect, win, self._monitors())
                 if vis is None or width(vis) < MIN_EDGE or height(vis) < MIN_EDGE:
                     return None
                 data = self._capture(img.hwnd, vis)

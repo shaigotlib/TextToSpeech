@@ -152,7 +152,7 @@ class LocalModelEngine(DescriptionEngine):
     def cache_id(self) -> str:
         from src.diagram_model import MODEL_QWEN
 
-        return f"local:{MODEL_QWEN}:v2"
+        return f"local:{MODEL_QWEN}:v3"
 
     def _get_model(self):
         with self._lock:
@@ -254,8 +254,10 @@ class LocalModelEngine(DescriptionEngine):
             combined = COMBINED_PROMPT + (SMALL_HINT if small else "")
             hinted = combined + (OCR_HINT.format(ocr=hint) if hint else "")
             # Without a hint stage 1 is also the final transcription of a text picture: give it room.
+            # On an NVIDIA GPU, send high-res images (>768 px) at 1024 px so small diagram labels stay crisp.
+            stage1_edge = TEXT_EDGE if (gpu and max(image.width or 0, image.height or 0) > INPUT_EDGE) else INPUT_EDGE
             t1 = time.perf_counter()
-            result = parse_combined(ask(INPUT_EDGE, combined, MAX_TOKENS if hint else TEXT_MAX_TOKENS))
+            result = parse_combined(ask(stage1_edge, combined, MAX_TOKENS if hint else TEXT_MAX_TOKENS))
             stage1 = time.perf_counter() - t1
             if result.kind == "text" and hint:
                 if callable(note):

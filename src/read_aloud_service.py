@@ -515,6 +515,21 @@ class ReadAloudService:
             if unresolved and found.text:
                 logging.info("Images of the selection are not in the accessibility tree; looking between the text.")
                 return merge_screen_images(text, parts, found, finder.capture, between, capturing)
+            if unresolved and not (text or "").strip():
+                # Image-only selection (e.g. Ctrl+A or dragging over a single image / standalone .png tab
+                # in Chrome, where UIA exposes no TextPattern selection): fall back to the image under the
+                # pointer, or the single prominent image in the window.
+                target = finder.image_under_cursor()
+                if target is None and sum(1 for p in (parts or []) if isinstance(p, ImagePart) and p.image is None) == 1:
+                    single = getattr(finder, "single_window_image", None)
+                    if callable(single):
+                        target = single(hwnd)
+                if target is not None:
+                    from src.screen_images import SelectionImages
+
+                    logging.info("Image-only selection had no UIA TextPattern; capturing the on-screen image directly.")
+                    merged = merge_screen_images(text, parts, SelectionImages([target], ""), finder.capture, between, capturing)
+                    return merged if merged is not None else parts
             return parts
         merged = merge_screen_images(text, parts, found, finder.capture, between, capturing)
         logging.info(f"Screen images: {len(found.images)} found in the selection, merged in {time.monotonic() - t0:.2f}s.")

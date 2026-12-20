@@ -32,9 +32,9 @@ MODEL_QWEN = "qwen3.5-4b-q4km"
 RUNTIME_CPU = "llama-cpp-b13465-cpu"
 RUNTIME_CUDA = "llama-cpp-b13465-cuda124"
 
-INPUT_EDGE = 768  # classification, diagrams, photos (measured sweet spot)
-TEXT_EDGE = 1024  # text images: more detail for small print (measured best with the OCR hint)
-MAX_TOKENS = 450
+INPUT_EDGE = 768  # classification, diagrams, photos on CPU (measured sweet spot)
+TEXT_EDGE = 1024  # text images & GPU high-res diagrams: more detail for small labels
+MAX_TOKENS = 650
 TEXT_MAX_TOKENS = 900  # a whole flyer / e-mail transcription
 CTX_SIZE = 12288
 IMAGE_MAX_TOKENS = 4096  # llama-server caps image tokens at 2116 by default; 1024 px needs more
@@ -56,16 +56,18 @@ COMBINED_PROMPT = (
     "First decide what kind of image this is and write exactly one of these on the first line: "
     "'TYPE: TEXT' (mostly text: a flyer, announcement, poster, document, letter, chat or e-mail screenshot, "
     "table or schedule), 'TYPE: DIAGRAM' (blocks or shapes connected by arrows or lines: flowchart, block "
-    "diagram, architecture, process), or 'TYPE: PHOTO' (anything else).\n"
+    "diagram, radial/spoke diagram, context diagram, architecture, process), or 'TYPE: PHOTO' (anything else).\n"
     "If TEXT: transcribe ALL the text exactly as written, in natural reading order (right-to-left for Hebrew; "
     "the title first, then the body, top to bottom; table rows one per line), one line per line of text. Keep "
     "dates, times, places, names, phone numbers, e-mail addresses and links exactly as written. Do not translate "
     "and do not describe fonts or colours. If there is a meaningful picture, add a last line 'VISUAL:' with at "
     "most one short sentence about it, in English.\n"
-    "If DIAGRAM: write one line 'Summary:' with one or two sentences in English: what kind of diagram it is and "
-    "its main flow. Then write 'Connections:' and list every arrow on its own line exactly as 'Source -> Target "
-    "(arrow label)', using the exact text written in the blocks, in its original language; omit the "
-    "parentheses if the arrow has no label. Only list arrows you can actually see.\n"
+    "If DIAGRAM: write one line 'Summary:' with one to three sentences in English: include the diagram's title "
+    "(if any), what kind of diagram it is, its main groups or components, and its overall flow. Then write "
+    "'Connections:' and list every distinct arrow or connection once on its own line as "
+    "'Source -> Target (arrow label)', paying close attention to arrow direction and using the exact text written "
+    "in each block in its original language. Omit the parentheses completely when an arrow has no label (never "
+    "write 'no label'). Only list arrows you can actually see.\n"
     "If PHOTO: write one line 'Summary:' with one or two sentences in English describing it."
 )
 
@@ -84,6 +86,7 @@ OCR_HINT = (
 )
 
 ARROW_SPLIT = re.compile(r"\s*(?:-->|->|→|=>)\s*")
+PLACEHOLDER_LABELS = frozenset({"no label", "none", "unlabeled", "unlabelled", "n/a", "arrow label"})
 
 
 # ------------------------------------------------------------------ output -> speech
@@ -180,7 +183,10 @@ def parse_model_output(raw: str) -> ParsedDescription:
                 if m:
                     label, dst = m.group(1), dst[: m.start()]
                 src = re.sub(r"\([^()]*\)\s*$", "", src)
-                connections.append((_clean(src), _clean(dst), _clean(label)))
+                clean_label = _clean(label)
+                if clean_label.lower() in PLACEHOLDER_LABELS:
+                    clean_label = ""
+                connections.append((_clean(src), _clean(dst), clean_label))
             continue
         if in_connections:
             continue  # stray text inside the list

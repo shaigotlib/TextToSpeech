@@ -63,7 +63,7 @@ def main():
         logging.info("Test speech requested from tray menu.")
         service.engine.speak(
             "Read aloud is active. Select any text and press Control Alt R. Press Control Alt T to translate. "
-            "Press Control Alt I to describe the image on the clipboard.",
+            "With nothing selected, point at a picture or unselectable button and press Control Alt R.",
             async_mode=True,
         )
 

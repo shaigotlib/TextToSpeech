@@ -1,52 +1,44 @@
-# Where and How to Get and Install Read Aloud Desktop Utility
+# Read Aloud Desktop Utility — Quick-Start Guide (English)
 
-A lightweight Windows background utility that reads aloud any selected text across your applications whenever you press **`Ctrl + Alt + R`**, and translates Hebrew ↔ English and reads the translation with **`Ctrl + Alt + T`**. Everything runs on your computer; the app makes no network calls.
+A lightweight Windows background utility that reads aloud selected text (and inline images) with **`Ctrl + Alt + R`**, translates Hebrew ↔ English and reads the translation with **`Ctrl + Alt + T`**, and reads **unselectable UI elements** or **pictures** directly under your mouse pointer. Everything runs **100% locally** with no network calls at runtime.
 
----
-
-## 🔗 Repository Download Link
-
-- **Public GitHub Repository**: [https://github.com/shaigotlib/TextToSpeech](https://github.com/shaigotlib/TextToSpeech)
-- **Direct ZIP Download**: [https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip](https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip)
+- **Full documentation & troubleshooting:** [README.md](README.md)
+- **Detailed installation, repair & uninstall guide:** [INSTALLATION_GUIDE.md](INSTALLATION_GUIDE.md)
+- **Repository:** [https://github.com/shaigotlib/TextToSpeech](https://github.com/shaigotlib/TextToSpeech)
+- **Direct ZIP download:** [https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip](https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip)
 
 ---
 
-## ⚡ Super Fast Installation (1-Line PowerShell Command)
+## ⚡ 1-Line PowerShell Install (No Git or Python Needed)
 
-Open **PowerShell** (press `Win + X` then choose **Terminal** or **PowerShell**) and paste this single command:
+Open **PowerShell** (`Win + X` → **Terminal** or **PowerShell**) and paste:
 
 ```powershell
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $d = "$env:TEMP\ReadAloudTTS-setup"; Invoke-WebRequest https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip -OutFile "$d.zip" -UseBasicParsing; Expand-Archive "$d.zip" $d -Force; & "$d\TextToSpeech-master\install.bat"
 ```
 
-The script will automatically:
-1. Verify whether Python 3.10+ is installed. If not, ask your permission and install Python 3.12 from python.org for your user only (no administrator rights needed; nothing else, such as Git, is required).
-2. Verify the required dependency (`pywin32`) and ask your permission before downloading it.
-3. Offer the **optional offline components**, each with its size, and ask before downloading any of them:
-   - **Natural Hebrew voice** (84 MB download; default Yes). Without it Hebrew is read by the Windows voice Asaf.
-   - **Translation for `Ctrl + Alt + T`** (Opus-MT, 798 MB download, 331 MB after local conversion; default Yes).
-   - **Higher-quality English → Hebrew translation** (TranslateGemma-4B, 2.5 GB download, ~4.6 GB RAM while in use, speech starts ~3-6 s after the shortcut; **default No**).
-4. Automatically deploy the tool to standard Windows application directory (`%LOCALAPPDATA%\ReadAloudTTS`).
-5. Configure Windows auto-start upon reboot/login (one Startup-folder shortcut).
-6. Launch the tool silently in the background (visible in your system tray).
+### Manual Install Options
 
----
+- **ZIP (no Git):** Download and extract [master.zip](https://github.com/shaigotlib/TextToSpeech/archive/refs/heads/master.zip), then double-click **`install.bat`**.
+- **Git:**
+  ```powershell
+  git clone https://github.com/shaigotlib/TextToSpeech.git
+  cd TextToSpeech
+  .\install.ps1
+  ```
 
-## 🛠️ Step-by-Step Manual Installation
+### What the Installer Offers
 
-### Option A: Using Git
-1. Open PowerShell and clone the project:
-   ```powershell
-   git clone https://github.com/shaigotlib/TextToSpeech.git
-   cd TextToSpeech
-   ```
-2. Double-click **`install.bat`** (or run `.\install.ps1` in PowerShell).
+After verifying Python 3.10+ (installing Python 3.12.10 per-user without admin rights if needed) and `pywin32`, the installer asks before downloading any optional offline component:
 
-### Option B: Download ZIP without Git
-1. Go to [https://github.com/shaigotlib/TextToSpeech](https://github.com/shaigotlib/TextToSpeech).
-2. Click the green **Code** button and select **Download ZIP**.
-3. Extract the downloaded ZIP folder to your computer.
-4. Open the extracted folder and double-click **`install.bat`**.
+1. **Natural Hebrew voice (`hebrew-voice`)** — Piper `"shaul"` + `renikud` (84 MB download; default **Yes**). Without it, Hebrew uses Windows Asaf.
+2. **Offline translation (`translation`)** — Opus-MT Hebrew ↔ English for `Ctrl + Alt + T` (798 MB download, 331 MB on disk; default **Yes**).
+3. **Higher-quality English → Hebrew (`translation-gemma`)** — TranslateGemma-4B (2.5 GB download, ~4.6 GB RAM while translating, ~3–6 s start; default **No**).
+4. **Image label reading & screen lookup (`image-labels`)** — Offline Hebrew & English Tesseract OCR + UI Automation screen capture (~45 MB; default **Yes**).
+5. **Diagram & image reading (`diagram-reading`)** — Local Qwen3.5-4B AI model describing diagrams, photos, and text-heavy flyers/screenshots in English or Hebrew (3.5 GB download, ~4 GB RAM while describing; default **No**).
+6. **NVIDIA GPU acceleration (`diagram-reading-cuda`)** — Cuts diagram time from ~8–80 s (CPU) to ~2–6 s (0.8 GB download / 1.4 GB on disk; offered only after choosing `diagram-reading` on eligible NVIDIA GPUs with ≥ 6 GB VRAM and CUDA 12.4+).
+
+It then deploys to `%LOCALAPPDATA%\ReadAloudTTS`, configures auto-start on login (one Startup shortcut), and starts silently in the system tray. Re-run `install.bat` anytime to add components or resume interrupted downloads.
 
 ---
 
@@ -54,60 +46,25 @@ The script will automatically:
 
 | Shortcut | Action |
 | :--- | :--- |
-| **`Ctrl + Alt + R`** | **Read Aloud** selected text / **Stop** ongoing speech |
-| **`Ctrl + Alt + T`** | **Translate** into your current keyboard language and read it (text already in that language is read as-is) / **Stop** ongoing speech |
-| **`Ctrl + Alt + Space`** | **Pause / Resume** speech |
-| **`Ctrl + Alt + Up`** | **Speed Up** speech rate (+1) |
-| **`Ctrl + Alt + Down`** | **Slow Down** speech rate (-1) |
-| **`Ctrl + Alt + Right`** | Skip forward one word (active while reading) |
-| **`Ctrl + Alt + Left`** | Move back one word and re-read it (active while reading) |
-| **`Ctrl + Alt + \`** | **Toggle Passthrough Mode** (passes shortcuts to focused app) |
+| **`Ctrl + Alt + R`** | **Read aloud** selected text (and inline images) / **Stop** ongoing speech. With nothing selected: reads a **picture** or **unselectable UI element** (button, dropdown, tab, label) under the mouse pointer, or a `Win + Shift + S` screenshot from the last minute. |
+| **`Ctrl + Alt + T`** | **Translate and read** selected text (or an unselectable UI element / picture under the pointer) into your **current keyboard language** / **Stop** ongoing speech. |
+| **`Ctrl + Alt + Space`** | **Pause / Resume** speech. |
+| **`Ctrl + Alt + Up` / `Down`** | **Speed up / Slow down** speech rate (`+1` / `-1`). |
+| **`Ctrl + Alt + Right` / `Left`** | **Skip forward / Move back** one word (active while reading; rapid clicks accumulate). |
+| **`Ctrl + Alt + \`** | **Toggle Passthrough Mode** — releases shortcuts to the focused app (useful for `Ctrl + Alt + T` in Word or JetBrains IDEs). |
 
 ---
 
-## 🏃 Running and Stopping
+## 🏃 Quick Tips & Management
 
-- **Launch manually**: Double-click `start.bat` (or run `pythonw main.pyw`).
-- **Stop running instance**: Double-click `stop.bat` (leaves auto-start intact for next reboot).
-- **Clean uninstall**: Double-click `uninstall.bat`. It removes everything the installer added (the app, all downloaded models, the autostart shortcut, the Python packages it added, temporary files) and never removes Python itself. `tools\verify_uninstall.ps1 -Before` / `-After` checks that nothing is left.
-- **Add a component later**: run `install.bat` again.
-
----
-
-## 🌐 Translate and Read (`Ctrl + Alt + T`)
-
-- Switch your keyboard to the language you want to **hear** (Hebrew layout → Hebrew; any other layout → English), select text, and press `Ctrl + Alt + T`.
-- Text already in that language is read as-is; otherwise it is translated and the translation is read. The first sentence plays after about a second while the rest is translated.
-- Press `Ctrl + Alt + T` again to **stop**, just like `Ctrl + Alt + R`: while anything is speaking or being prepared (a translation, a picture description, a normal read) it only stops, without starting a new translation.
-- `Ctrl + Alt + T` also means ™ in Word and "Surround with" in JetBrains IDEs: press `Ctrl + Alt + \` there to pass the shortcut to the app.
+- **Translate (`Ctrl + Alt + T`):** Switch your keyboard to the language you want to **hear** (Hebrew layout → Hebrew; any other layout → English). Text already in that language is read as-is; press `Ctrl + Alt + T` again to stop.
+- **Unselectable UI elements:** Hover over buttons, dropdowns, tabs, or `user-select: none` badges with nothing selected and press `Ctrl + Alt + R` (read) or `Ctrl + Alt + T` (translate).
+- **Images & diagrams:** Works inline in Word, Outlook, Chrome, Edge, Teams, and PDFs; point at any visible image (including tall diagrams or standalone `.png` tabs), or use `Win + Shift + S` and press `Ctrl + Alt + R` / `Ctrl + Alt + T` within 60 seconds.
+- **Start / Stop / Uninstall:** Use **`start.bat`**, **`stop.bat`**, or **`uninstall.bat`** in `%LOCALAPPDATA%\ReadAloudTTS`. Uninstall cleanly removes everything the installer added (models, settings, autostart shortcut, added pip packages) and never removes Python.
 
 ---
 
-## 🖼️ Images and Diagrams (`Ctrl + Alt + R`, `Ctrl + Alt + T`)
+## 🔒 Privacy & License
 
-- Images inside a selection copied from **Word or Outlook** are read in place. Without the diagram model you hear their labels: "Image with labels: A, B, C." (Tesseract OCR, Hebrew and English, optional `image-labels` component), and once per read "Diagram reading is not installed.".
-- **Optional diagram reading (offline, default No in the installer, about 3.5 GB):** a local AI model (Qwen3.5-4B) with Tesseract OCR recognizes each picture and reads it:
-  - a picture that is **mostly text** (an HR flyer, an announcement, a screenshot): "Image with text." and **all its text** in reading order, in its own languages, with dates, times, phone numbers and links exact;
-  - a **diagram**: "Diagram.", a short summary, then every connection ("Start leads to Read user input. Input valid? leads to Show error, labeled No."), labels as written;
-  - a **photo**: "Image." and a short description.
-- **Language:** a picture is described in the language of the text around it (a picture in a Hebrew e-mail in Hebrew); with nothing selected, and with `Ctrl + Alt + T`, in your keyboard language. `Ctrl + Alt + T` also translates the text of a picture into the keyboard language.
-- About 8-20 seconds per diagram and 50-80 seconds per text picture on the processor, 2-6 seconds with the optional NVIDIA add-on. If a description isn't ready when reading reaches it, you hear "Describing image...", a two-tone waiting sound, and "Still working on the image." every 10 seconds (up to about 45 seconds; for a text picture 75 seconds or more on a slow processor, at most 150; then "Image skipped.").
-- On **web pages (Chrome, Edge, including Gmail and Outlook on the web), in the new Outlook, in Teams and in PDF viewers**, pictures in your selection are taken from the screen (nothing is downloaded), so they must be visible when you press `Ctrl + Alt + R`; a picture scrolled out of view is announced as "Image off screen, skipped.". In e-mail, click "Download pictures" / "Show images" first if the program blocked them, and open attachments first.
-- **Nothing selected:** point at a picture and press `Ctrl + Alt + R` (or `Ctrl + Alt + T` for the keyboard language and a translation of its text), or press `Win + Shift + S`, select an area, and press the key within a minute.
-
----
-
-## 🔒 Privacy & Internet Use
-
-- **Nothing you select leaves your computer.** Reading, translating, reading image labels and describing diagrams, in Hebrew and English, run locally with local models and the built-in Windows features. The app makes no network calls and works the same offline.
-- Descriptions of images are kept in memory only; images are never written to disk or sent anywhere.
-- **Only the installer downloads**, and only the components you approve (from pinned sources, verified by sha256 checksums).
-- The optional TranslateGemma and diagram-reading components run a local helper program that the app talks to over the computer's internal loopback address (127.0.0.1) only.
-
----
-
-## ⚖️ License & Disclaimer
-
-This software is provided **100% free of charge for non-commercial use only**. Charging money, selling, or monetizing this code or derivative works is strictly prohibited. The software is provided **"AS IS" WITHOUT WARRANTY OF ANY KIND**; the author assumes no responsibility or liability for any consequences or results of using this software. See `LICENSE` for details.
-
-The optional models keep their own licenses: the Piper Hebrew voice is **non-commercial only, under the IPBC terms (no political or broadcast use)**; Opus-MT is CC-BY-4.0 (Hebrew → English) and Apache-2.0 (English → Hebrew); renikud is CC-BY-4.0; TranslateGemma is under the Gemma Terms of Use. See the README for the full list.
+- **100% local & private:** No text or image ever leaves your computer. Only the installer downloads approved, SHA-256-verified files. Optional local AI helpers (`llama-server`) bind strictly to `127.0.0.1` with `--offline`.
+- **Non-commercial license:** Free for personal and educational non-commercial use only, provided **"AS IS" without warranty** (see [LICENSE](LICENSE)). Optional models carry their own licenses — notably Piper Hebrew `"shaul"` is **non-commercial only under IPBC terms (no political or broadcast use)**; Opus-MT, Qwen3.5-4B, Tesseract OCR, renikud, llama.cpp, TranslateGemma (Gemma Terms of Use), and NVIDIA CUDA runtime (CUDA Toolkit EULA) are detailed in [README.md](README.md).

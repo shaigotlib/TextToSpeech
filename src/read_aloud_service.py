@@ -1017,12 +1017,33 @@ class ReadAloudService:
                 except Exception:
                     pass
 
+        snapshot_box = [snapshot]
+        refreshed_for_utterance = [False]
+
+        def on_speech_end() -> None:
+            cue_start()
+            try:
+                # Capture the live focused window (including any currently open popup menu) at
+                # the moment the user finishes speaking, before Whisper transcription takes ~5 s.
+                fresh = self.window_inspector.inspect_focused(include_screenshot=True)
+                if fresh is not None and fresh.has_content():
+                    snapshot_box[0] = fresh
+                    self._last_window_snapshot = fresh
+                    refreshed_for_utterance[0] = True
+            except Exception as e:
+                logging.debug(f"Ctrl+Alt+L: snapshot refresh on speech end failed: {e!r}")
+
+        def on_transcribe_empty() -> None:
+            refreshed_for_utterance[0] = False
+            cue_stop()
+
         try:
             # Wait for the initial "Listening." / "מקשיב." announcement before opening the mic.
             self._wait_speech_finish(stop_event)
             while not stop_event.is_set():
                 lang = norm_lang(self._keyboard_language()) or initial_lang
-                res = self._listen_once_with_cue(stop_event, lang, timeout_s, cue_start, cue_stop)
+                refreshed_for_utterance[0] = False
+                res = self._listen_once_with_cue(stop_event, lang, timeout_s, on_speech_end, on_transcribe_empty)
                 if stop_event.is_set() or res.status == "stopped":
                     cue_stop()
                     break
@@ -1040,8 +1061,13 @@ class ReadAloudService:
                     reply_lang = norm_lang(self._keyboard_language()) or res.language or lang
                     logging.info(f"Ctrl+Alt+L request ({res.language} -> {reply_lang}): {res.text[:80]!r}")
                     try:
+                        if not refreshed_for_utterance[0]:
+                            fresh = self.window_inspector.inspect_focused(include_screenshot=True)
+                            if fresh is not None and fresh.has_content():
+                                snapshot_box[0] = fresh
+                                self._last_window_snapshot = fresh
                         answer = self.window_assistant.answer_request(
-                            snapshot, res.text, language=reply_lang, cancelled=stop_event.is_set
+                            snapshot_box[0], res.text, language=reply_lang, cancelled=stop_event.is_set
                         )
                     finally:
                         cue_stop()

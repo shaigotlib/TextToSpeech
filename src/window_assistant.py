@@ -81,13 +81,33 @@ _ORDINALS: List[Tuple[str, int]] = [
     (r"\b(?:eighth|8th|eight)\b|שמינית|שמיני", 8),
     (r"\b(?:ninth|9th|nine)\b|תשיעית|תשיעי", 9),
     (r"\b(?:tenth|10th|ten)\b|עשירית|עשירי", 10),
+    (r"\b(?:eleventh|11th|eleven)\b", 11),
+    (r"\b(?:twelfth|12th|twelve)\b", 12),
+    (r"\b(?:thirteenth|13th|thirteen)\b", 13),
+    (r"\b(?:fourteenth|14th|fourteen)\b", 14),
+    (r"\b(?:fifteenth|15th|fifteen)\b", 15),
+    (r"\b(?:sixteenth|16th|sixteen)\b", 16),
+    (r"\b(?:seventeenth|17th|seventeen)\b", 17),
+    (r"\b(?:eighteenth|18th|eighteen)\b", 18),
+    (r"\b(?:nineteenth|19th|nineteen)\b", 19),
+    (r"\b(?:twentieth|20th|twenty)\b", 20),
 ]
 _LAST_RE = re.compile(r"\b(?:last|final)\b|אחרונה|אחרון", re.I)
 _ALL_RE = re.compile(r"\b(?:all|everything|entire|whole)\b|כל\s+הטקסט|הכל|את\s+כול", re.I)
 _PARAGRAPH_RE = re.compile(r"\bparagraphs?\b|פסק(?:ה|אות|ת)", re.I)
 _READ_RE = re.compile(
-    r"\b(?:read|say|tell\s+me|list|what\s+is\s+in|what\s+are|name|give\s+me|show)\b|"
-    r"תקריא?|הקרא|קרא|מה\s+יש|מה\s+כתוב|מהם|מהן|אילו|תן\s+לי|תגיד",
+    r"\b(?:read|say|tell\s+me|list|what(?:'s|\s+is)(?:\s+in)?|what\s+are|which(?:\s+is)?|name|give\s+me|show)\b|"
+    r"תקריא?|הקרא|קרא|מה\s+יש|מה\s+כתוב|מהו|מהי|מה\s+הוא|מה\s+היא|מהם|מהן|איזה|איזו|אילו|תן\s+לי|תגיד",
+    re.I,
+)
+_MAIN_MENU_RE = re.compile(
+    r"\b(?:main|top|application)\s+menu\b|\bmenu\s+bar\b|תפריט\s+(?:ראשי|עליון)|שורת\s+תפריטים",
+    re.I,
+)
+_OPEN_MENU_RE = re.compile(
+    r"\b(?:open(?:ed)?|dropdown|drop-down|popup|pop-up|context|presented|current)\s+menu\b|"
+    r"\bmenu\s+that(?:'s|\s+is|\s+i)\s+(?:open|opened|presented|shown)\b|"
+    r"תפריט\s+(?:פתוח|שפתחתי|הנפתח|שמוצג)",
     re.I,
 )
 _IMAGE_RE = re.compile(r"\b(?:image|images|picture|pictures|photo|photos|diagram|diagrams|chart|graphic)\b|תמונ(?:ה|ות)|תרשים|תרשימים|צילום|גרף", re.I)
@@ -116,14 +136,18 @@ _HE_SLICE_FIRST_RE = re.compile(rf"(?:^|\s)({_HE_NUM_ALT})\b.{{0,24}}ה?ראשו
 _HE_SLICE_LAST_RE = re.compile(rf"(?:^|\s)({_HE_NUM_ALT})\b.{{0,24}}ה?אחרונ(?:י?ים|ות)", re.I)
 
 _REGION_KEYWORDS = {
+    "popup_menu": (r"\bmenus?\b", r"תפריט"),
     "menu": (r"\bmenus?\b", r"תפריט"),
     "toolbar": (r"\b(?:toolbar|icon\s+menu|icons|buttons)\b", r"סרגל\s+כלים", r"סרגל\s+אייקונים", r"אייקונים"),
     "tabs": (r"\btabs?\b", r"לשוני(?:ת|ות)", r"טאבים"),
     "list": (
-        r"\b(?:list|files?|file\s+names?|emails?|messages?|inbox|items?|rows?|entries)\b",
+        r"\b(?:list|files?|file\s+names?|emails?|messages?|inbox|rows?|entries)\b",
         r"רשימ(?:ה|ת)", r"קבצים", r"קובץ", r"מיילים", r"אימיילים", r"הודעות",
     ),
-    "tree": (r"\b(?:tree|folders?|groups?|sidebar|navigation)\b", r"תיקיות", r"קבוצות", r"ניווט"),
+    "tree": (
+        r"\b(?:tree|folders?|groups?|side\s*bar|nav(?:igation)?(?:\s+(?:bar|pane|panel|tree))?|left\s+(?:bar|pane|panel))\b",
+        r"תיקיות", r"קבוצות", r"סרגל\s+ניווט", r"חלונית\s+ניווט", r"סרגל\s+שמאלי", r"ניווט",
+    ),
     "status": (r"\bstatus(?:\s+bar)?\b", r"שורת\s+מצב", r"סטטוס"),
 }
 _POSITION_KEYWORDS = {
@@ -178,7 +202,7 @@ def _parse_index(text: str) -> Optional[int]:
     """Extract a 1-based index (or -1 for 'last') from an English or Hebrew request."""
     if _LAST_RE.search(text):
         return -1
-    m = re.search(r"\b(\d{1,3})\b", text)
+    m = re.search(r"\b(\d{1,3})(?:st|nd|rd|th)?\b", text, re.I)
     if m:
         val = int(m.group(1))
         if val >= 1:
@@ -293,8 +317,10 @@ class WindowAssistant:
         if _READ_RE.search(q) and _ALL_RE.search(q) and snapshot.paragraphs:
             return snapshot.full_text
 
-        # 4. Direct region reading (menu, toolbar, list of emails, folders, tabs, status bar)
-        if _READ_RE.search(q) and snapshot.regions:
+        # 4. Direct region reading (open popup menu, main menu, toolbar, navigation bar, file/email list, tabs, status bar)
+        if snapshot.regions and (
+            _READ_RE.search(q) or _parse_slice(q) is not None or _parse_index(q) is not None
+        ):
             reg_ans = self._handle_region_request(snapshot, q, language)
             if reg_ans is not None:
                 return reg_ans
@@ -331,6 +357,8 @@ class WindowAssistant:
 
     def _handle_paragraph_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
         if not snapshot.paragraphs:
+            if snapshot.screenshot and self._vision_model() is not None:
+                return None  # custom editor (e.g. non-UIA canvas): let vision model read the screenshot
             return _localize_english("There are no text paragraphs in the focused window.", language, self.translate)
         if _ALL_RE.search(q):
             return snapshot.full_text
@@ -353,6 +381,9 @@ class WindowAssistant:
         kinds = _matched_kinds(q)
         positions = _matched_positions(q)
         q_low = q.lower()
+        wants_main_menu = bool(_MAIN_MENU_RE.search(q))
+        wants_open_menu = bool(_OPEN_MENU_RE.search(q))
+        has_popup = any(r.kind == "popup_menu" and r.items for r in snapshot.regions)
         best: Optional[Tuple[int, int, WindowRegion]] = None
         for r in snapshot.regions:
             score = 0
@@ -362,6 +393,15 @@ class WindowAssistant:
                 score += 2
             if r.name and r.name.lower() in q_low:
                 score += 4
+            if r.kind == "popup_menu" and ("menu" in kinds or wants_open_menu) and not wants_main_menu:
+                # When a dropdown/context menu is open (e.g. Notepad++ File menu), prefer it over
+                # the top menu bar unless the user explicitly asked for the main menu bar.
+                score += 6
+            elif r.kind == "menu" and wants_main_menu:
+                score += 5
+            elif r.kind == "menu" and wants_open_menu and not has_popup:
+                # User asked specifically for the opened menu, not the main bar; do not misread main bar.
+                score = 0
             if score > 0:
                 if r.items:
                     score += 1
@@ -386,6 +426,8 @@ class WindowAssistant:
                     return reg.items[-1]
                 if 1 <= idx <= len(reg.items):
                     return reg.items[idx - 1]
+                msg = f"There are only {len(reg.items)} visible items in the {reg.label()}."
+                return _localize_english(msg, language, self.translate)
             header = f"{reg.label()}: "
             if reg.selected:
                 header += f"{reg.selected} is selected. "

@@ -160,7 +160,8 @@ class WindowRegion:
         if self.name:
             return f"{self.name} ({self.kind})"
         return {
-            "menu": "text menu",
+            "menu": "main menu",
+            "popup_menu": "open menu",
             "toolbar": "icon toolbar",
             "tabs": "tab bar",
             "list": "list",
@@ -214,8 +215,8 @@ class WindowSnapshot:
                 if r.selected:
                     bits.append(f"selected='{r.selected}'")
                 if r.items:
-                    shown = ", ".join(r.items[:10])
-                    extra = f" (+{len(r.items) - 10} more)" if len(r.items) > 10 else ""
+                    shown = ", ".join(f"{i}. {it}" for i, it in enumerate(r.items[:25], 1))
+                    extra = f" (+{len(r.items) - 25} more)" if len(r.items) > 25 else ""
                     bits.append(f"items ({len(r.items)}): {shown}{extra}")
                 lines.append("  " + "; ".join(bits))
         if self.paragraphs:
@@ -411,22 +412,26 @@ class WindowInspector:
                 break
         return ""
 
-    def _collect_container_items(self, root, walker, UIA, item_types: Tuple[int, ...]) -> Tuple[List[str], str]:
+    def _collect_container_items(
+        self, root, walker, UIA, item_types: Tuple[int, ...], recurse_items: bool = False
+    ) -> Tuple[List[str], str]:
         if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
             return [], ""
         items: List[str] = []
         selected = ""
         visited = 0
+        max_depth = 10 if recurse_items else 4
+        max_visit = 500 if recurse_items else 250
 
         def walk(node, depth: int):
             nonlocal selected, visited
-            if depth > 4 or visited >= 250 or len(items) >= MAX_REGION_ITEMS:
+            if depth > max_depth or visited >= max_visit or len(items) >= MAX_REGION_ITEMS:
                 return
             try:
                 child = walker.GetFirstChildElement(node)
             except Exception:
                 return
-            while child and visited < 250 and len(items) < MAX_REGION_ITEMS:
+            while child and visited < max_visit and len(items) < MAX_REGION_ITEMS:
                 visited += 1
                 try:
                     offscreen = bool(child.CurrentIsOffscreen)
@@ -434,15 +439,19 @@ class WindowInspector:
                     name = self._clean(getattr(child, "CurrentName", ""))
                 except Exception:
                     offscreen, ctype, name = False, 0, ""
-                if not offscreen:
-                    if ctype in item_types:
+                if ctype in item_types:
+                    if not offscreen:
                         label = name or self._first_child_label(child, walker)
                         if label:
                             items.append(label)
                             if not selected and self._is_selected(child, UIA):
                                 selected = label
-                    else:
+                    if recurse_items:
+                        # TreeItems (e.g. File Explorer Navigation Pane) nest visible child
+                        # TreeItems inside parent TreeItems (even if a parent scrolled off-screen).
                         walk(child, depth + 1)
+                elif not offscreen or recurse_items:
+                    walk(child, depth + 1)
                 try:
                     child = walker.GetNextSiblingElement(child)
                 except Exception:
@@ -450,6 +459,210 @@ class WindowInspector:
 
         walk(root, 1)
         return items, selected
+
+    @staticmethod
+    def _clean_menu_label(raw: str) -> str:
+        """Strip Win32 '&' hotkey markers and make tab-separated shortcut labels speakable."""
+        if not raw:
+            return ""
+        # Preserve literal '&&' while removing single '&' mnemonic markers
+        s = raw.replace("&&", "\x00").replace("&", "").replace("\x00", "&")
+        if "\t" in s:
+            left, right = s.split("\t", 1)
+            s = left.strip() if not right.strip() else f"{left.strip()} ({right.strip()})"
+        return " ".join(s.split()).strip()
+
+    def _read_win32_popup_menu_items(self, popup_hwnd: int) -> List[str]:
+        """Fallback Win32 HMENU reader for classic '#32768' popup menus (e.g. Notepad++)."""
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            user32 = ctypes.windll.user32
+            send_timeout = user32.SendMessageTimeoutW
+            send_timeout.argtypes = [
+                wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_void_p,
+                wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t),
+            ]
+            send_timeout.restype = wt.LPARAM
+            MN_GETHMENU = 0x01E1
+            SMTO_ABORTIFHUNG = 0x0002
+            result = ctypes.c_size_t(0)
+            ok = send_timeout(
+                wt.HWND(popup_hwnd),
+                wt.UINT(MN_GETHMENU),
+                0,
+                None,
+                wt.UINT(SMTO_ABORTIFHUNG),
+                wt.UINT(200),
+                ctypes.byref(result),
+            )
+            hmenu = result.value
+            if not ok or not hmenu:
+                return []
+            count = int(user32.GetMenuItemCount(wt.HMENU(hmenu)))
+            if count <= 0:
+                return []
+            MF_BYPOSITION = 0x00000400
+            items: List[str] = []
+            buf = ctypes.create_unicode_buffer(256)
+            for i in range(min(count, MAX_REGION_ITEMS)):
+                n = user32.GetMenuStringW(wt.HMENU(hmenu), i, buf, len(buf), MF_BYPOSITION)
+                if n > 0:
+                    lbl = self._clean_menu_label(buf.value)
+                    if lbl:
+                        items.append(lbl)
+            return items
+        except Exception:
+            return []
+
+    def _collect_open_popup_menus(self, hwnd: int, win_r: Rect, uia, walker, UIA) -> List[WindowRegion]:
+        """Detect currently open top-level popup menus (e.g. Win32 '#32768' dropdown menus in
+        Notepad++ or owned XAML/Chromium menu popups) belonging to the focused window's process."""
+        if self._foreground_info is not None:
+            # Unit tests inject fake foreground_info / FakeUia and should never touch real Win32 windows
+            return []
+        try:
+            import win32con
+            import win32gui
+            import win32process
+
+            _, target_pid = win32process.GetWindowThreadProcessId(hwnd)
+            if not target_pid:
+                return []
+            candidates: List[Tuple[int, str]] = []
+
+            def cb(h, _):
+                if h == hwnd or not win32gui.IsWindowVisible(h):
+                    return True
+                try:
+                    _, pid = win32process.GetWindowThreadProcessId(h)
+                except Exception:
+                    return True
+                if pid != target_pid:
+                    return True
+                try:
+                    cls = win32gui.GetClassName(h) or ""
+                except Exception:
+                    cls = ""
+                cls_low = cls.lower()
+                is_win32_menu = cls == "#32768"
+                is_owned_popup = (
+                    win32gui.GetWindow(h, win32con.GW_OWNER) == hwnd
+                    and any(k in cls_low for k in ("popup", "menu", "dropdown", "flyout"))
+                )
+                if is_win32_menu or is_owned_popup:
+                    candidates.append((h, cls))
+                return True
+
+            win32gui.EnumWindows(cb, None)
+        except Exception:
+            return []
+
+        popups: List[WindowRegion] = []
+        for ph, cls in candidates[:4]:
+            items: List[str] = []
+            sel = ""
+            name = ""
+            r: Rect = (0, 0, 0, 0)
+            try:
+                pel = uia.ElementFromHandle(ph)
+                if pel:
+                    name = self._clean(getattr(pel, "CurrentName", ""))
+                    r = self.backend._rect(pel)
+                    items, sel = self._collect_container_items(
+                        pel, walker, UIA, (UIA_MENU_ITEM, UIA_BUTTON, UIA_LIST_ITEM)
+                    )
+            except Exception:
+                pass
+            if not items and cls == "#32768":
+                items = self._read_win32_popup_menu_items(ph)
+            if items:
+                if width(r) == 0 or height(r) == 0:
+                    try:
+                        r = self._window_rect(ph) or (0, 0, 0, 0)
+                    except Exception:
+                        pass
+                pos = spatial_position(r, win_r) if width(r) > 0 and height(r) > 0 else "top"
+                clean_items = [self._clean_menu_label(it) for it in items]
+                clean_items = [it for it in clean_items if it]
+                if clean_items:
+                    popups.append(
+                        WindowRegion(
+                            kind="popup_menu",
+                            position=pos,
+                            name=name or "Open Menu",
+                            items=clean_items,
+                            selected=self._clean_menu_label(sel) if sel else "",
+                            rect=r,
+                        )
+                    )
+        return popups
+
+    def _extract_win32_editor_text(self, hwnd: int) -> str:
+        """Fallback for Win32 custom editors (e.g. Notepad++ Scintilla) that do not expose
+        UIA TextPattern/ValuePattern, using cross-process SendMessageTimeoutW(WM_GETTEXT)."""
+        if self._foreground_info is not None:
+            return ""
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            import win32con
+            import win32gui
+
+            editors: List[int] = []
+
+            def cb(h, _):
+                try:
+                    if win32gui.IsWindowVisible(h):
+                        cls = win32gui.GetClassName(h) or ""
+                        if cls in ("Scintilla", "Edit", "RICHEDIT50W", "RichEdit20W"):
+                            editors.append(h)
+                except Exception:
+                    pass
+                return True
+
+            win32gui.EnumChildWindows(hwnd, cb, None)
+            user32 = ctypes.windll.user32
+            send_timeout = user32.SendMessageTimeoutW
+            send_timeout.argtypes = [
+                wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_void_p,
+                wt.UINT, wt.UINT, ctypes.POINTER(ctypes.c_size_t),
+            ]
+            send_timeout.restype = wt.LPARAM
+            SMTO_ABORTIFHUNG = 0x0002
+            best = ""
+            for eh in editors[:6]:
+                length = ctypes.c_size_t(0)
+                ok = send_timeout(
+                    wt.HWND(eh),
+                    wt.UINT(win32con.WM_GETTEXTLENGTH),
+                    0,
+                    None,
+                    wt.UINT(SMTO_ABORTIFHUNG),
+                    wt.UINT(200),
+                    ctypes.byref(length),
+                )
+                n = int(length.value)
+                if not ok or n <= 0:
+                    continue
+                cap = min(n + 2, MAX_DOC_CHARS + 2)
+                buf = ctypes.create_unicode_buffer(cap)
+                got = ctypes.c_size_t(0)
+                ok2 = send_timeout(
+                    wt.HWND(eh),
+                    wt.UINT(win32con.WM_GETTEXT),
+                    cap,
+                    ctypes.cast(buf, ctypes.c_void_p),
+                    wt.UINT(SMTO_ABORTIFHUNG),
+                    wt.UINT(250),
+                    ctypes.byref(got),
+                )
+                if ok2 and len(buf.value.strip()) > len(best):
+                    best = buf.value
+            return best
+        except Exception:
+            return ""
 
     def _inspect_uia(self, hwnd: int, win_r: Rect) -> Tuple[List[WindowRegion], List[str], List[WindowImage]]:
         uia, UIA = self.backend._client()
@@ -465,22 +678,22 @@ class WindowInspector:
         if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
             return [], [], []
 
-        regions: List[WindowRegion] = []
+        regions: List[WindowRegion] = self._collect_open_popup_menus(hwnd, win_r, uia, walker, UIA)
         doc_texts: List[str] = []
         loose_texts: List[str] = []
         images: List[WindowImage] = []
         visited = 0
 
         CONTAINER_KINDS = {
-            UIA_MENU_BAR: ("menu", (UIA_MENU_ITEM, UIA_BUTTON)),
-            UIA_MENU: ("menu", (UIA_MENU_ITEM,)),
-            UIA_TOOLBAR: ("toolbar", (UIA_BUTTON, UIA_MENU_ITEM)),
-            UIA_TAB: ("tabs", (UIA_TAB_ITEM,)),
-            UIA_LIST: ("list", (UIA_LIST_ITEM, UIA_DATA_ITEM)),
-            UIA_DATA_GRID: ("list", (UIA_DATA_ITEM, UIA_LIST_ITEM)),
-            UIA_TABLE: ("list", (UIA_DATA_ITEM, UIA_LIST_ITEM)),
-            UIA_TREE: ("tree", (UIA_TREE_ITEM,)),
-            UIA_STATUS_BAR: ("status", (UIA_TEXT, UIA_BUTTON)),
+            UIA_MENU_BAR: ("menu", (UIA_MENU_ITEM, UIA_BUTTON), False),
+            UIA_MENU: ("popup_menu", (UIA_MENU_ITEM,), False),
+            UIA_TOOLBAR: ("toolbar", (UIA_BUTTON, UIA_MENU_ITEM), False),
+            UIA_TAB: ("tabs", (UIA_TAB_ITEM,), False),
+            UIA_LIST: ("list", (UIA_LIST_ITEM, UIA_DATA_ITEM), False),
+            UIA_DATA_GRID: ("list", (UIA_DATA_ITEM, UIA_LIST_ITEM), False),
+            UIA_TABLE: ("list", (UIA_DATA_ITEM, UIA_LIST_ITEM), False),
+            UIA_TREE: ("tree", (UIA_TREE_ITEM,), True),
+            UIA_STATUS_BAR: ("status", (UIA_TEXT, UIA_BUTTON), False),
         }
 
         def walk(node, depth: int):
@@ -504,9 +717,16 @@ class WindowInspector:
                 if not offscreen:
                     pos = spatial_position(r, win_r)
                     if ctype in CONTAINER_KINDS:
-                        kind, item_types = CONTAINER_KINDS[ctype]
-                        items, sel = self._collect_container_items(child, walker, UIA, item_types)
-                        if items or name:
+                        kind, item_types, recurse_items = CONTAINER_KINDS[ctype]
+                        items, sel = self._collect_container_items(
+                            child, walker, UIA, item_types, recurse_items=recurse_items
+                        )
+                        if kind == "menu" and name.lower() == "system" and items == ["System"]:
+                            pass  # ignore the trivial Win32 top-left window icon menu
+                        elif items or name:
+                            if kind == "popup_menu":
+                                items = [self._clean_menu_label(it) for it in items if self._clean_menu_label(it)]
+                                sel = self._clean_menu_label(sel) if sel else ""
                             regions.append(WindowRegion(kind=kind, position=pos, name=name, items=items, selected=sel, rect=r))
                     elif ctype in (UIA_DOCUMENT, UIA_EDIT):
                         txt = self._extract_text_of(child, UIA)
@@ -534,6 +754,11 @@ class WindowInspector:
                     break
 
         walk(top, 1)
+
+        if not doc_texts:
+            win32_txt = self._extract_win32_editor_text(hwnd)
+            if win32_txt:
+                doc_texts.append(win32_txt)
 
         paragraphs: List[str] = []
         if doc_texts:

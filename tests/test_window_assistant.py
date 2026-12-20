@@ -174,6 +174,48 @@ class TestWindowInspector(unittest.TestCase):
         self.assertEqual(len(lists), 1)
         self.assertEqual(lists[0].items, files + ["eta.csv"])
 
+    def test_nested_tree_items_and_scrolled_parent_extracted(self):
+        win = El(50032, "Desktop - File Explorer", (0, 0, 1400, 800), hwnd=31)
+        nav = El(50023, "Navigation Pane", (0, 100, 260, 760), parent=win)
+        root_node = El(50024, "Desktop (OneDrive)", (10, 110, 220, 140), parent=nav)
+        home = El(50024, "Home", (20, 142, 220, 172), parent=root_node)
+        gallery = El(50024, "Gallery", (20, 174, 220, 204), parent=root_node)
+        # An expanded parent scrolled off-screen whose child IS visible on-screen
+        scrolled_parent = El(50024, "ScrolledFolder", (20, 60, 220, 90), parent=root_node, offscreen=True)
+        visible_child = El(50024, "VisibleSubfolder", (30, 206, 220, 236), parent=scrolled_parent, offscreen=False)
+        scrolled_parent.children = [visible_child]
+        root_node.children = [home, gallery, scrolled_parent]
+        nav.children = [root_node]
+        # Also include an open UIA_MENU (50009) and trivial System menu (50010)
+        sys_menu = El(50010, "System", (0, 0, 24, 24), parent=win)
+        sys_menu.children = [El(50011, "System", (0, 0, 24, 24), parent=sys_menu)]
+        popup = El(50009, "File", (10, 30, 220, 240), parent=win)
+        popup.children = [
+            El(50011, "&New\tCtrl+N", (12, 34, 218, 58), parent=popup),
+            El(50011, "&Open...\tCtrl+O", (12, 60, 218, 84), parent=popup),
+            El(50011, "&Save\tCtrl+S", (12, 86, 218, 110), parent=popup),
+        ]
+        win.children = [sys_menu, nav, popup]
+
+        backend = UiaBackend(client=FakeUia(None, win), module=FakeUiaModule)
+        inspector = WindowInspector(
+            backend=backend,
+            foreground_info=lambda: (31, "CabinetWClass", "Desktop - File Explorer", "explorer.exe"),
+            capture=lambda hwnd, r: png_bytes(300, 200),
+            window_rect_of=lambda h: (0, 0, 1400, 800),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        snap = inspector.inspect_focused()
+        trees = [r for r in snap.regions if r.kind == "tree"]
+        self.assertEqual(len(trees), 1)
+        self.assertEqual(trees[0].items, ["Desktop (OneDrive)", "Home", "Gallery", "VisibleSubfolder"])
+        popups = [r for r in snap.regions if r.kind == "popup_menu"]
+        self.assertEqual(len(popups), 1)
+        self.assertEqual(popups[0].items, ["New Ctrl+N", "Open... Ctrl+O", "Save Ctrl+S"])
+        self.assertEqual(WindowInspector._clean_menu_label("&Save\tCtrl+S"), "Save (Ctrl+S)")
+        # Trivial System menu is filtered out
+        self.assertFalse(any(r.kind == "menu" and r.name == "System" for r in snap.regions))
+
 
 # ------------------------------------------------------------------ Whisper helpers & VAD
 class TestVoiceListenerAndWhisperMath(unittest.TestCase):
@@ -376,6 +418,70 @@ class TestWindowAssistant(unittest.TestCase):
             "f6.txt, f7.txt",
         )
 
+    def test_navigation_bar_items_and_ordinals_do_not_confuse_with_file_list(self):
+        nav_items = [
+            "Desktop (OneDrive)", "Home", "Gallery", "Documents", "Pictures",
+            "Downloads", "Music", "Videos", "Work", "Projects", "Archive", "Tools",
+        ]
+        snap = WindowSnapshot(
+            hwnd=201,
+            process_name="explorer.exe",
+            app_name="File Explorer",
+            title="Desktop - File Explorer",
+            regions=[
+                WindowRegion("tree", "left", "Navigation Pane", nav_items),
+                WindowRegion("list", "center", "Items View", ["fileA.txt", "fileB.txt", "fileC.txt"]),
+            ],
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        self.assertEqual(
+            assistant.answer_request(snap, "Read for me the first five items in the left bar.", "en"),
+            "Desktop (OneDrive), Home, Gallery, Documents, Pictures",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "What is the third item in the navigation bar?", "en"),
+            "Gallery",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "the second item in the navigation bar", "en"),
+            "Home",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "What is the 10th item in the navigation bar?", "en"),
+            "Projects",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "What is the twelfth item in the navigation bar?", "en"),
+            "Tools",
+        )
+
+    def test_open_popup_menu_preferred_over_main_menu_bar(self):
+        snap = WindowSnapshot(
+            hwnd=202,
+            process_name="notepad++.exe",
+            app_name="Notepad++",
+            title="*new 3 - Notepad++",
+            regions=[
+                WindowRegion("popup_menu", "top-left", "Open Menu", ["New", "Open...", "Save", "Save As...", "Close", "Exit"]),
+                WindowRegion("menu", "top", "Application", ["File", "Edit", "Search", "View", "Encoding"]),
+            ],
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        for q in (
+            "What is in the file menu?",
+            "What is in the menu that I open?",
+            "Please read the menu that's presented now.",
+        ):
+            with self.subTest(q=q):
+                ans = assistant.answer_request(snap, q, "en")
+                self.assertIn("New, Open..., Save", ans)
+                self.assertNotIn("Encoding", ans)
+        # Asking explicitly for the main menu bar still reads the top Application menu
+        main = assistant.answer_request(snap, "Read the main menu bar", "en")
+        self.assertIn("File, Edit, Search, View", main)
+        # Asking for a specific item inside the open menu works too
+        self.assertEqual(assistant.answer_request(snap, "What is the third item in the open menu?", "en"), "Save")
+
     def test_answer_request_strictly_grounded_in_focused_window(self):
         prompts = []
         model = mock.MagicMock()
@@ -503,6 +609,43 @@ class TestServiceWindowHotkeys(unittest.TestCase):
                     engine.say_notice.call_args_list,
                     [mock.call(start_msg), mock.call(stop_msg)],
                 )
+
+    def test_ctrl_alt_l_refreshes_snapshot_when_popup_menu_opens_mid_session(self):
+        snap_before = WindowSnapshot(
+            1, "notepad++.exe", "Notepad++", "notes.txt - Notepad++",
+            regions=[WindowRegion("menu", "top", "Application", ["File", "Edit", "Search"])],
+        )
+        snap_after = WindowSnapshot(
+            1, "notepad++.exe", "Notepad++", "notes.txt - Notepad++",
+            regions=[
+                WindowRegion("popup_menu", "top-left", "Open Menu", ["New", "Open...", "Save", "Exit"]),
+                WindowRegion("menu", "top", "Application", ["File", "Edit", "Search"]),
+            ],
+        )
+        gate = threading.Event()
+        calls = [0]
+
+        def fake_listen(stop_event, hint_language="en", silence_timeout_s=30.0):
+            calls[0] += 1
+            if calls[0] == 1:
+                return ListenResult("speech", text="What is in the menu that I open?", language="en")
+            gate.set()
+            stop_event.wait(timeout=3.0)
+            return ListenResult("stopped")
+
+        listener = mock.MagicMock()
+        listener.is_available.return_value = True
+        listener.listen_once.side_effect = fake_listen
+        svc, engine = self.make_service(kb="en", listener=listener, snapshot=snap_before)
+        # Initial Ctrl+Alt+L sees snap_before; by the time the user speaks, the File menu opened!
+        svc._window_inspector.inspect_focused.side_effect = [snap_before, snap_after]
+
+        svc.on_voice_listen_pressed()
+        self.assertTrue(gate.wait(timeout=3.0))
+        spoken_text = engine.speak.call_args[0][0]
+        self.assertIn("New, Open..., Save, Exit", spoken_text)
+        svc.on_voice_listen_pressed()
+        svc._listen_thread.join(timeout=3.0)
 
 
 class TestVoiceComponentManifest(unittest.TestCase):

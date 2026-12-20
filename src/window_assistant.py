@@ -44,6 +44,10 @@ NOTICE_NOT_IN_WINDOW = {
     LANG_EN: "That information is not in the focused window.",
     LANG_HE: "המידע הזה אינו נמצא בחלון הפעיל.",
 }
+NOTICE_NO_OPEN_SUBMENU = {
+    LANG_EN: "There is no submenu currently open in the focused window.",
+    LANG_HE: "אין תפריט משנה פתוח כרגע בחלון הפעיל.",
+}
 
 WINDOW_OVERVIEW_PROMPT = (
     "Describe this focused application window at a high level for a blind listener in 2 to 5 concise "
@@ -105,9 +109,11 @@ _MAIN_MENU_RE = re.compile(
     re.I,
 )
 _OPEN_MENU_RE = re.compile(
-    r"\b(?:open(?:ed)?|dropdown|drop-down|popup|pop-up|context|presented|current)\s+menu\b|"
-    r"\bmenu\s+that(?:'s|\s+is|\s+i)\s+(?:open|opened|presented|shown)\b|"
-    r"תפריט\s+(?:פתוח|שפתחתי|הנפתח|שמוצג)",
+    r"\b(?:sub\s*-?\s*menus?|secondary\s+menus?|open(?:ed)?\s+menus?|drop\s*-?\s*down(?:\s+menu)?|"
+    r"pop\s*-?\s*up(?:\s+menu)?|context\s+menu|flyout)\b|"
+    r"\bmenu\s+(?:items?\s+)?that(?:'s|\s+is|\s+are|\s+i)\s+(?:open|opened|presented|shown)\b|"
+    r"\b(?:of|in)\s+the\s+(?:file|edit|view|search|format|tools|help|window|insert|encoding|language|settings|macro|run|plugins)\s+menu\b|"
+    r"תפריט\s+(?:משנה|פתוח|שפתחתי|הנפתח|שמוצג)|תת\s*-?\s*תפריט",
     re.I,
 )
 _IMAGE_RE = re.compile(r"\b(?:image|images|picture|pictures|photo|photos|diagram|diagrams|chart|graphic)\b|תמונ(?:ה|ות)|תרשים|תרשימים|צילום|גרף", re.I)
@@ -136,7 +142,10 @@ _HE_SLICE_FIRST_RE = re.compile(rf"(?:^|\s)({_HE_NUM_ALT})\b.{{0,24}}ה?ראשו
 _HE_SLICE_LAST_RE = re.compile(rf"(?:^|\s)({_HE_NUM_ALT})\b.{{0,24}}ה?אחרונ(?:י?ים|ות)", re.I)
 
 _REGION_KEYWORDS = {
-    "popup_menu": (r"\bmenus?\b", r"תפריט"),
+    "popup_menu": (
+        r"\b(?:menus?|sub\s*-?\s*menus?|secondary\s+menus?|drop\s*-?\s*downs?|flyouts?)\b",
+        r"תפריט", r"תת\s*-?\s*תפריט",
+    ),
     "menu": (r"\bmenus?\b", r"תפריט"),
     "toolbar": (r"\b(?:toolbar|icon\s+menu|icons|buttons)\b", r"סרגל\s+כלים", r"סרגל\s+אייקונים", r"אייקונים"),
     "tabs": (r"\btabs?\b", r"לשוני(?:ת|ות)", r"טאבים"),
@@ -313,13 +322,19 @@ class WindowAssistant:
             if para_ans is not None:
                 return para_ans
 
-        # 3. Direct "read all text" request
-        if _READ_RE.search(q) and _ALL_RE.search(q) and snapshot.paragraphs:
+        # 3. Direct "read all text" request (only when not asking for a specific region like "all the menu items")
+        if (
+            _READ_RE.search(q)
+            and _ALL_RE.search(q)
+            and snapshot.paragraphs
+            and not _matched_kinds(q)
+            and not _OPEN_MENU_RE.search(q)
+        ):
             return snapshot.full_text
 
         # 4. Direct region reading (open popup menu, main menu, toolbar, navigation bar, file/email list, tabs, status bar)
         if snapshot.regions and (
-            _READ_RE.search(q) or _parse_slice(q) is not None or _parse_index(q) is not None
+            _READ_RE.search(q) or _parse_slice(q) is not None or _parse_index(q) is not None or _OPEN_MENU_RE.search(q)
         ):
             reg_ans = self._handle_region_request(snapshot, q, language)
             if reg_ans is not None:
@@ -393,14 +408,14 @@ class WindowAssistant:
                 score += 2
             if r.name and r.name.lower() in q_low:
                 score += 4
-            if r.kind == "popup_menu" and ("menu" in kinds or wants_open_menu) and not wants_main_menu:
-                # When a dropdown/context menu is open (e.g. Notepad++ File menu), prefer it over
-                # the top menu bar unless the user explicitly asked for the main menu bar.
+            if r.kind == "popup_menu" and ("popup_menu" in kinds or "menu" in kinds or wants_open_menu) and not wants_main_menu:
+                # When a dropdown/context/submenu is open (e.g. Notepad File/Edit menu), prefer it
+                # over the top menu bar unless the user explicitly asked for the main menu bar.
                 score += 6
             elif r.kind == "menu" and wants_main_menu:
                 score += 5
             elif r.kind == "menu" and wants_open_menu and not has_popup:
-                # User asked specifically for the opened menu, not the main bar; do not misread main bar.
+                # User asked specifically for an opened submenu, not the main bar; do not misread main bar.
                 score = 0
             if score > 0:
                 if r.items:
@@ -490,4 +505,6 @@ class WindowAssistant:
         reg_ans = self._handle_region_request(snapshot, q, language)
         if reg_ans is not None:
             return reg_ans
+        if _OPEN_MENU_RE.search(q) and not any(r.kind == "popup_menu" and r.items for r in snapshot.regions):
+            return NOTICE_NO_OPEN_SUBMENU[language]
         return NOTICE_NOT_IN_WINDOW[language]

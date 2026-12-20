@@ -26,6 +26,7 @@ from src.voice_listener import (
 from src.window_assistant import (
     NOTICE_LISTENING,
     NOTICE_NO_IMAGES,
+    NOTICE_NO_OPEN_SUBMENU,
     NOTICE_NOT_IN_WINDOW,
     NOTICE_STOP_LISTENING,
     NOTICE_VOICE_NOT_INSTALLED,
@@ -458,29 +459,91 @@ class TestWindowAssistant(unittest.TestCase):
     def test_open_popup_menu_preferred_over_main_menu_bar(self):
         snap = WindowSnapshot(
             hwnd=202,
-            process_name="notepad++.exe",
-            app_name="Notepad++",
-            title="*new 3 - Notepad++",
+            process_name="Notepad.exe",
+            app_name="Notepad",
+            title="*notes.txt - Notepad",
             regions=[
-                WindowRegion("popup_menu", "top-left", "Open Menu", ["New", "Open...", "Save", "Save As...", "Close", "Exit"]),
-                WindowRegion("menu", "top", "Application", ["File", "Edit", "Search", "View", "Encoding"]),
+                WindowRegion("popup_menu", "top-left", "Open Menu", ["New tab", "New window", "Open", "Save", "Save as", "Exit"]),
+                WindowRegion("menu", "top", "", ["File", "Edit", "View"]),
             ],
+            paragraphs=["1. First requirement line.", "2. Second requirement line."],
         )
         assistant = WindowAssistant(local_model_getter=lambda: None)
         for q in (
             "What is in the file menu?",
             "What is in the menu that I open?",
             "Please read the menu that's presented now.",
+            "Can you read the submenu of the file menu item?",
+            "Please read the submenus",
+            "Please list all the menu items that are presented in the currently",
+            "Please list all the menu items of the notepad that open.",
+            "Please list the menu items.",
         ):
             with self.subTest(q=q):
                 ans = assistant.answer_request(snap, q, "en")
-                self.assertIn("New, Open..., Save", ans)
-                self.assertNotIn("Encoding", ans)
-        # Asking explicitly for the main menu bar still reads the top Application menu
+                self.assertIn("New tab, New window, Open, Save", ans)
+                self.assertNotIn("First requirement line", ans)
+                self.assertNotIn("File, Edit, View", ans)
+        # Asking explicitly for the main menu bar still reads the top File/Edit/View bar
         main = assistant.answer_request(snap, "Read the main menu bar", "en")
-        self.assertIn("File, Edit, Search, View", main)
+        self.assertIn("File, Edit, View", main)
         # Asking for a specific item inside the open menu works too
-        self.assertEqual(assistant.answer_request(snap, "What is the third item in the open menu?", "en"), "Save")
+        self.assertEqual(assistant.answer_request(snap, "What is the third item in the open menu?", "en"), "Open")
+        # When NO submenu is open, asking for a submenu never falsely reads the main menu bar
+        snap_closed = WindowSnapshot(
+            hwnd=202,
+            process_name="Notepad.exe",
+            app_name="Notepad",
+            title="*notes.txt - Notepad",
+            regions=[WindowRegion("menu", "top", "", ["File", "Edit", "View"])],
+            paragraphs=["1. First requirement line."],
+        )
+        self.assertEqual(
+            assistant.answer_request(snap_closed, "Can you read the submenu of the file menu item?", "en"),
+            NOTICE_NO_OPEN_SUBMENU["en"],
+        )
+
+    def test_deeply_nested_winui3_menu_flyout_extracted_and_uses_screen_capture(self):
+        # Simulate WinUI3 Notepad PopupWindowSiteBridge -> InputSite -> Popup -> Menu -> ScrollViewer -> MenuFlyoutItem (depth 6)
+        win = El(50032, "notes.txt - Notepad", (0, 0, 1200, 800), hwnd=42)
+        d1 = El(50033, "", (0, 0, 300, 400), parent=win)
+        d2 = El(50033, "", (0, 0, 300, 400), parent=d1)
+        d3 = El(50032, "Popup", (10, 40, 260, 380), parent=d2)
+        menu = El(50009, "File", (10, 40, 260, 380), parent=d3)
+        scroll = El(50033, "ScrollViewer", (12, 42, 258, 378), parent=menu)
+        presenter = El(50033, "ItemsPresenter", (12, 42, 258, 378), parent=scroll)
+        presenter.children = [
+            El(50011, "New tab", (14, 44, 250, 74), parent=presenter),
+            El(50011, "New window", (14, 76, 250, 106), parent=presenter),
+            El(50011, "Open", (14, 108, 250, 138), parent=presenter),
+        ]
+        scroll.children = [presenter]
+        menu.children = [scroll]
+        d3.children = [menu]
+        d2.children = [d3]
+        d1.children = [d2]
+        win.children = [d1]
+
+        captured_hwnds = []
+
+        def fake_capture(hwnd, r):
+            captured_hwnds.append(hwnd)
+            return png_bytes(300, 200)
+
+        backend = UiaBackend(client=FakeUia(None, win), module=FakeUiaModule)
+        inspector = WindowInspector(
+            backend=backend,
+            foreground_info=lambda: (42, "Notepad", "notes.txt - Notepad", "Notepad.exe"),
+            capture=fake_capture,
+            window_rect_of=lambda h: (0, 0, 1200, 800),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        snap = inspector.inspect_focused(include_screenshot=True)
+        popups = [r for r in snap.regions if r.kind == "popup_menu"]
+        self.assertEqual(len(popups), 1)
+        self.assertEqual(popups[0].items, ["New tab", "New window", "Open"])
+        # Because an open popup menu is present, screenshot captures composited desktop pixels (hwnd=0)
+        self.assertEqual(captured_hwnds, [0])
 
     def test_answer_request_strictly_grounded_in_focused_window(self):
         prompts = []

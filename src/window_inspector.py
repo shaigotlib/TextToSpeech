@@ -53,6 +53,8 @@ UIA_TREE = 50023
 UIA_DATA_GRID = 50028
 UIA_DATA_ITEM = 50029
 UIA_TABLE = 50036
+UIA_CONTROL_TYPE_PROP = 30003
+UIA_TREE_SCOPE_SUBTREE = 4
 
 MAX_WALK_NODES = 650
 MAX_WALK_DEPTH = 14
@@ -326,14 +328,21 @@ class WindowInspector:
         try:
             with per_monitor_dpi():
                 win_r = self._window_rect(hwnd) or (0, 0, 0, 0)
-                if include_screenshot and width(win_r) >= MIN_EDGE and height(win_r) >= MIN_EDGE:
-                    vis = visible_rect(win_r, None, self._monitors(), min_fraction=0.1) or win_r
-                    try:
-                        screenshot = self._capture(hwnd, vis)
-                    except Exception as e:
-                        logging.info(f"Window screenshot capture failed: {e!r}")
                 if self.available():
                     regions, paragraphs, images = self._inspect_uia(hwnd, win_r)
+                if include_screenshot and width(win_r) >= MIN_EDGE and height(win_r) >= MIN_EDGE:
+                    vis = visible_rect(win_r, None, self._monitors(), min_fraction=0.1) or win_r
+                    has_popup = any(r.kind == "popup_menu" for r in regions)
+                    try:
+                        # PrintWindow(hwnd) omits floating popup windows (#32768, WinUI3
+                        # PopupWindowSiteBridge); when a popup menu is open, capture the composited
+                        # screen pixels of the focused window rect (hwnd=0) so the menu is visible.
+                        if has_popup:
+                            screenshot = self._capture(0, vis) or self._capture(hwnd, vis)
+                        else:
+                            screenshot = self._capture(hwnd, vis)
+                    except Exception as e:
+                        logging.info(f"Window screenshot capture failed: {e!r}")
         except Exception as e:
             logging.info(f"Window inspection failed: {e!r}")
 
@@ -413,19 +422,25 @@ class WindowInspector:
         return ""
 
     def _collect_container_items(
-        self, root, walker, UIA, item_types: Tuple[int, ...], recurse_items: bool = False
+        self,
+        root,
+        walker,
+        UIA,
+        item_types: Tuple[int, ...],
+        recurse_items: bool = False,
+        max_depth: Optional[int] = None,
     ) -> Tuple[List[str], str]:
         if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
             return [], ""
         items: List[str] = []
         selected = ""
         visited = 0
-        max_depth = 10 if recurse_items else 4
-        max_visit = 500 if recurse_items else 250
+        depth_limit = max_depth if max_depth is not None else (10 if recurse_items else 4)
+        max_visit = 500 if (recurse_items or depth_limit >= 10) else 250
 
         def walk(node, depth: int):
             nonlocal selected, visited
-            if depth > max_depth or visited >= max_visit or len(items) >= MAX_REGION_ITEMS:
+            if depth > depth_limit or visited >= max_visit or len(items) >= MAX_REGION_ITEMS:
                 return
             try:
                 child = walker.GetFirstChildElement(node)
@@ -516,87 +531,205 @@ class WindowInspector:
         except Exception:
             return []
 
-    def _collect_open_popup_menus(self, hwnd: int, win_r: Rect, uia, walker, UIA) -> List[WindowRegion]:
-        """Detect currently open top-level popup menus (e.g. Win32 '#32768' dropdown menus in
-        Notepad++ or owned XAML/Chromium menu popups) belonging to the focused window's process."""
+    def _collect_menu_items_deep(self, root, uia, walker, UIA) -> Tuple[List[str], str]:
+        """Collect all visible menu items inside a popup menu or WinUI3 PopupWindowSiteBridge
+        regardless of nesting depth (FindAll subtree first, deep walker fallback)."""
+        items: List[str] = []
+        selected = ""
+        if hasattr(uia, "CreatePropertyCondition") and hasattr(root, "FindAll"):
+            try:
+                cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_MENU_ITEM)
+                found = root.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
+                count = int(getattr(found, "Length", 0) or 0)
+                for i in range(min(count, MAX_REGION_ITEMS * 2)):
+                    el = found.GetElement(i)
+                    try:
+                        if bool(el.CurrentIsOffscreen):
+                            continue
+                        raw_name = getattr(el, "CurrentName", "") or ""
+                        lbl = self._clean_menu_label(raw_name) or self._clean_menu_label(
+                            self._first_child_label(el, walker)
+                        )
+                    except Exception:
+                        lbl = ""
+                    if lbl:
+                        items.append(lbl)
+                        if not selected and self._is_selected(el, UIA):
+                            selected = lbl
+                        if len(items) >= MAX_REGION_ITEMS:
+                            break
+            except Exception:
+                items = []
+        if not items:
+            raw_items, raw_sel = self._collect_container_items(
+                root,
+                walker,
+                UIA,
+                (UIA_MENU_ITEM, UIA_BUTTON, UIA_LIST_ITEM),
+                max_depth=12,
+            )
+            items = [self._clean_menu_label(it) for it in raw_items if self._clean_menu_label(it)]
+            selected = self._clean_menu_label(raw_sel) if raw_sel else ""
+        return items, selected
+
+    def _collect_open_popup_menus(self, hwnd: int, top, win_r: Rect, uia, walker, UIA) -> List[WindowRegion]:
+        """Detect currently open popup / dropdown / submenu overlays belonging to the focused
+        window's process across Win32 ('#32768'), WinUI 3 ('PopupWindowSiteBridge' / MenuFlyout),
+        XAML/WPF, and Chromium/Electron apps."""
         if self._foreground_info is not None:
             # Unit tests inject fake foreground_info / FakeUia and should never touch real Win32 windows
             return []
+
+        popups: List[WindowRegion] = []
+        seen_keys = set()
+
+        def add_popup(items: List[str], name: str, sel: str, rect: Rect, source: str) -> None:
+            clean = [self._clean_menu_label(it) for it in items if self._clean_menu_label(it)]
+            if not clean:
+                return
+            key = tuple(clean)
+            if key in seen_keys:
+                return
+            seen_keys.add(key)
+            pos = spatial_position(rect, win_r) if width(rect) > 0 and height(rect) > 0 else "top"
+            popups.append(
+                WindowRegion(
+                    kind="popup_menu",
+                    position=pos,
+                    name=name or "Open Menu",
+                    items=clean,
+                    selected=self._clean_menu_label(sel) if sel else "",
+                    rect=rect,
+                )
+            )
+            logging.info(f"Detected open popup menu ({len(clean)} items via {source}): {clean[:6]}")
+
+        target_pid = 0
         try:
+            import ctypes
             import win32con
             import win32gui
             import win32process
 
             _, target_pid = win32process.GetWindowThreadProcessId(hwnd)
-            if not target_pid:
-                return []
             candidates: List[Tuple[int, str]] = []
-
-            def cb(h, _):
-                if h == hwnd or not win32gui.IsWindowVisible(h):
-                    return True
-                try:
-                    _, pid = win32process.GetWindowThreadProcessId(h)
-                except Exception:
-                    return True
-                if pid != target_pid:
-                    return True
-                try:
-                    cls = win32gui.GetClassName(h) or ""
-                except Exception:
-                    cls = ""
-                cls_low = cls.lower()
-                is_win32_menu = cls == "#32768"
-                is_owned_popup = (
-                    win32gui.GetWindow(h, win32con.GW_OWNER) == hwnd
-                    and any(k in cls_low for k in ("popup", "menu", "dropdown", "flyout"))
-                )
-                if is_win32_menu or is_owned_popup:
-                    candidates.append((h, cls))
-                return True
-
-            win32gui.EnumWindows(cb, None)
-        except Exception:
-            return []
-
-        popups: List[WindowRegion] = []
-        for ph, cls in candidates[:4]:
-            items: List[str] = []
-            sel = ""
-            name = ""
-            r: Rect = (0, 0, 0, 0)
-            try:
-                pel = uia.ElementFromHandle(ph)
-                if pel:
-                    name = self._clean(getattr(pel, "CurrentName", ""))
-                    r = self.backend._rect(pel)
-                    items, sel = self._collect_container_items(
-                        pel, walker, UIA, (UIA_MENU_ITEM, UIA_BUTTON, UIA_LIST_ITEM)
+            if target_pid:
+                def cb(h, _):
+                    if h == hwnd or not win32gui.IsWindowVisible(h):
+                        return True
+                    try:
+                        _, pid = win32process.GetWindowThreadProcessId(h)
+                    except Exception:
+                        return True
+                    if pid != target_pid:
+                        return True
+                    try:
+                        cls = win32gui.GetClassName(h) or ""
+                    except Exception:
+                        cls = ""
+                    cls_low = cls.lower()
+                    owner = win32gui.GetWindow(h, win32con.GW_OWNER)
+                    owner_root = ctypes.windll.user32.GetAncestor(owner, 2) if owner else 0
+                    is_win32_menu = cls == "#32768"
+                    is_popup_class = any(
+                        k in cls_low for k in ("popup", "menu", "dropdown", "flyout", "net ui tool window")
                     )
+                    is_owned_by_focused = owner == hwnd or owner_root == hwnd
+                    if is_win32_menu or is_popup_class or is_owned_by_focused:
+                        candidates.append((h, cls))
+                    return True
+
+                win32gui.EnumWindows(cb, None)
+
+            # 1) Visible floating popup windows of the focused process (Z-order: topmost first)
+            for ph, cls in candidates[:6]:
+                items: List[str] = []
+                sel = ""
+                name = ""
+                r: Rect = (0, 0, 0, 0)
+                try:
+                    pel = uia.ElementFromHandle(ph)
+                    if pel:
+                        name = self._clean(getattr(pel, "CurrentName", ""))
+                        r = self.backend._rect(pel)
+                        items, sel = self._collect_menu_items_deep(pel, uia, walker, UIA)
+                except Exception:
+                    pass
+                if not items and cls == "#32768":
+                    items = self._read_win32_popup_menu_items(ph)
+                if items:
+                    if width(r) == 0 or height(r) == 0:
+                        try:
+                            r = self._window_rect(ph) or (0, 0, 0, 0)
+                        except Exception:
+                            pass
+                    add_popup(items, name if name and name != "Pop-upHost" else "Open Menu", sel, r, f"window:{cls}")
+        except Exception:
+            pass
+
+        # 2) Any visible UIA_MENU (50009) anywhere inside the focused window subtree (catches
+        #    MenuFlyout / dropdown menus nested inside MenuBarItem or XAML/Electron containers)
+        if top is not None and hasattr(uia, "CreatePropertyCondition") and hasattr(top, "FindAll"):
+            try:
+                menu_cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_MENU)
+                menus = top.FindAll(UIA_TREE_SCOPE_SUBTREE, menu_cond)
+                mcount = int(getattr(menus, "Length", 0) or 0)
+                for i in range(min(mcount, 4)):
+                    mel = menus.GetElement(i)
+                    try:
+                        if bool(mel.CurrentIsOffscreen):
+                            continue
+                        mname = self._clean(getattr(mel, "CurrentName", ""))
+                        mr = self.backend._rect(mel)
+                    except Exception:
+                        mname, mr = "", (0, 0, 0, 0)
+                    mitems, msel = self._collect_menu_items_deep(mel, uia, walker, UIA)
+                    if mitems:
+                        add_popup(mitems, mname or "Open Menu", msel, mr, "subtree:UIA_MENU")
             except Exception:
                 pass
-            if not items and cls == "#32768":
-                items = self._read_win32_popup_menu_items(ph)
-            if items:
-                if width(r) == 0 or height(r) == 0:
+
+        # 3) Currently focused UIA element inside a UIA_MENU (or MenuItem inside a non-MenuBar popup)
+        if hasattr(uia, "GetFocusedElement") and hasattr(walker, "GetParentElement"):
+            try:
+                cur = uia.GetFocusedElement()
+                started_on_menu_item = False
+                try:
+                    started_on_menu_item = cur is not None and cur.CurrentControlType == UIA_MENU_ITEM
+                except Exception:
+                    started_on_menu_item = False
+                menu_item_parent = None
+                for hop in range(7):
+                    if not cur:
+                        break
                     try:
-                        r = self._window_rect(ph) or (0, 0, 0, 0)
+                        ctype = cur.CurrentControlType
+                        cpid = int(getattr(cur, "CurrentProcessId", 0) or 0)
+                        off = bool(cur.CurrentIsOffscreen)
                     except Exception:
-                        pass
-                pos = spatial_position(r, win_r) if width(r) > 0 and height(r) > 0 else "top"
-                clean_items = [self._clean_menu_label(it) for it in items]
-                clean_items = [it for it in clean_items if it]
-                if clean_items:
-                    popups.append(
-                        WindowRegion(
-                            kind="popup_menu",
-                            position=pos,
-                            name=name or "Open Menu",
-                            items=clean_items,
-                            selected=self._clean_menu_label(sel) if sel else "",
-                            rect=r,
-                        )
-                    )
+                        break
+                    if ctype == UIA_MENU_BAR:
+                        break  # focused on top menu bar, not an open dropdown submenu
+                    if ctype == UIA_MENU and not off and (not target_pid or cpid == target_pid):
+                        mname = self._clean(getattr(cur, "CurrentName", ""))
+                        mr = self.backend._rect(cur)
+                        mitems, msel = self._collect_menu_items_deep(cur, uia, walker, UIA)
+                        if mitems:
+                            add_popup(mitems, mname or "Open Menu", msel, mr, "focused:UIA_MENU")
+                        menu_item_parent = None
+                        break
+                    if started_on_menu_item and hop == 1 and not off and (not target_pid or cpid == target_pid):
+                        menu_item_parent = cur
+                    cur = walker.GetParentElement(cur)
+                if menu_item_parent is not None and not popups:
+                    mitems, msel = self._collect_menu_items_deep(menu_item_parent, uia, walker, UIA)
+                    if len(mitems) >= 2:
+                        mname = self._clean(getattr(menu_item_parent, "CurrentName", ""))
+                        mr = self.backend._rect(menu_item_parent)
+                        add_popup(mitems, mname or "Open Menu", msel, mr, "focused:menu_parent")
+            except Exception:
+                pass
+
         return popups
 
     def _extract_win32_editor_text(self, hwnd: int) -> str:
@@ -678,7 +811,8 @@ class WindowInspector:
         if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
             return [], [], []
 
-        regions: List[WindowRegion] = self._collect_open_popup_menus(hwnd, win_r, uia, walker, UIA)
+        regions: List[WindowRegion] = self._collect_open_popup_menus(hwnd, top, win_r, uia, walker, UIA)
+        seen_popup_keys = {tuple(r.items) for r in regions if r.kind == "popup_menu" and r.items}
         doc_texts: List[str] = []
         loose_texts: List[str] = []
         images: List[WindowImage] = []
@@ -727,7 +861,19 @@ class WindowInspector:
                             if kind == "popup_menu":
                                 items = [self._clean_menu_label(it) for it in items if self._clean_menu_label(it)]
                                 sel = self._clean_menu_label(sel) if sel else ""
-                            regions.append(WindowRegion(kind=kind, position=pos, name=name, items=items, selected=sel, rect=r))
+                                if not items or tuple(items) in seen_popup_keys:
+                                    items = []
+                                else:
+                                    seen_popup_keys.add(tuple(items))
+                                    regions.insert(
+                                        0,
+                                        WindowRegion(
+                                            kind=kind, position=pos, name=name or "Open Menu",
+                                            items=items, selected=sel, rect=r,
+                                        ),
+                                    )
+                            else:
+                                regions.append(WindowRegion(kind=kind, position=pos, name=name, items=items, selected=sel, rect=r))
                     elif ctype in (UIA_DOCUMENT, UIA_EDIT):
                         txt = self._extract_text_of(child, UIA)
                         if txt:

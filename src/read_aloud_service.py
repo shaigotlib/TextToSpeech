@@ -90,7 +90,9 @@ class ReadAloudService:
 
     Images inside a selection are described in place, on this computer (src/image_language.py
     has the language rule). With nothing selected, Ctrl+Alt+R / Ctrl+Alt+T describe the image
-    under the mouse pointer, else a picture copied to the clipboard in the last minute.
+    under the mouse pointer, read an unselectable UI element under the pointer (buttons, dropdowns,
+    tabs, labels, user-select:none areas) as if it were selected text, or describe a picture
+    copied to the clipboard in the last minute.
     """
 
     def __init__(
@@ -290,9 +292,17 @@ class ReadAloudService:
             self._read_text(text)
         else:
             logging.info(f"No valid speakable text captured (raw: {text!r}).")
+            kb_lang = self._keyboard_language()
+            if self._describe_image_under_cursor(language=kb_lang):
+                return
+            pointer_text = self._unselectable_text_under_cursor()
+            if pointer_text:
+                logging.info(f"Ctrl+Alt+R without a selection: reading unselectable element under the pointer ({len(pointer_text)} chars).")
+                self._read_text(pointer_text)
+                return
             if self._announce_capture_failure():
                 return
-            if self._describe_without_selection(language=self._keyboard_language()):
+            if self._describe_clipboard_image(language=kb_lang):
                 return
             if self._current_doc and self._current_doc.total_words > 0:
                 logging.info("Re-reading existing captured document from current position.")
@@ -510,10 +520,20 @@ class ReadAloudService:
         logging.info(f"Screen images: {len(found.images)} found in the selection, merged in {time.monotonic() - t0:.2f}s.")
         return merged if merged is not None else parts
 
-    def _describe_without_selection(self, language: str = LANG_EN, translate_text: bool = False) -> bool:
-        """Ctrl+Alt+R / Ctrl+Alt+T with nothing selected: the image under the mouse pointer, else an
-        image that arrived on the clipboard in the last minute (Win+Shift+S), described in the
-        keyboard language (``language``). True if one is being read."""
+    def _unselectable_text_under_cursor(self) -> str:
+        """Text of an unselectable UI element under the mouse pointer (e.g. a dropdown button,
+        tab, menu item, dialog label or user-select:none area), or '' when none is found."""
+        finder = self.screen_finder
+        lookup = getattr(finder, "unselectable_text_under_cursor", None)
+        if not callable(lookup) or not finder.available():
+            return ""
+        text = lookup() or ""
+        if text and self.capturer.has_speakable_content(text):
+            return text
+        return ""
+
+    def _describe_image_under_cursor(self, language: str = LANG_EN, translate_text: bool = False) -> bool:
+        """Describe the image directly under the mouse pointer, if any. True if one is being read."""
         hotkey = "Ctrl+Alt+T" if translate_text else "Ctrl+Alt+R"
         from src.image_utils import make_image
 
@@ -536,6 +556,11 @@ class ReadAloudService:
                                      f"class={self._diagnostics_context()[1] or '-'}).")
                         self._describe_single_image(img, language, translate_text)
                         return True
+        return False
+
+    def _describe_clipboard_image(self, language: str = LANG_EN, translate_text: bool = False) -> bool:
+        """Describe an image that arrived on the clipboard in the last minute (Win+Shift+S)."""
+        hotkey = "Ctrl+Alt+T" if translate_text else "Ctrl+Alt+R"
         watcher = self._clipboard_watcher
         if watcher is not None and watcher.has_fresh_image():
             img = self.capturer.get_clipboard_image()
@@ -545,6 +570,14 @@ class ReadAloudService:
                 self._describe_single_image(img, language, translate_text)
                 return True
         return False
+
+    def _describe_without_selection(self, language: str = LANG_EN, translate_text: bool = False) -> bool:
+        """Ctrl+Alt+R / Ctrl+Alt+T with nothing selected: the image under the mouse pointer, else an
+        image that arrived on the clipboard in the last minute (Win+Shift+S), described in the
+        keyboard language (``language``). True if one is being read."""
+        if self._describe_image_under_cursor(language=language, translate_text=translate_text):
+            return True
+        return self._describe_clipboard_image(language=language, translate_text=translate_text)
 
     @staticmethod
     def _announce_without_bytes(part: ImagePart, language: str = LANG_EN) -> str:
@@ -724,16 +757,23 @@ class ReadAloudService:
             return
         if not text or not self.capturer.has_speakable_content(text):
             logging.info(f"Ctrl+Alt+T: no valid text captured (raw: {text!r}).")
-            if self._announce_capture_failure():
+            if self._describe_image_under_cursor(language=kb_lang, translate_text=True):
                 return
-            if self._describe_without_selection(language=kb_lang, translate_text=True):
+            pointer_text = self._unselectable_text_under_cursor()
+            if pointer_text:
+                logging.info(f"Ctrl+Alt+T without a selection: using unselectable element under the pointer ({len(pointer_text)} chars).")
+                text = pointer_text
+            else:
+                if self._announce_capture_failure():
+                    return
+                if self._describe_clipboard_image(language=kb_lang, translate_text=True):
+                    return
+                if self.feedback_beeps:
+                    try:
+                        winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                    except Exception:
+                        pass
                 return
-            if self.feedback_beeps:
-                try:
-                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
-                except Exception:
-                    pass
-            return
 
         plan = plan_translation(text, kb_lang)
         if not plan.translate:

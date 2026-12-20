@@ -34,10 +34,71 @@ from src.image_utils import MIN_EDGE
 
 Rect = Tuple[int, int, int, int]  # left, top, right, bottom (physical pixels)
 
+UIA_BUTTON = 50000
+UIA_CHECKBOX = 50002
+UIA_COMBOBOX = 50003
+UIA_EDIT = 50004
+UIA_HYPERLINK = 50005
 UIA_IMAGE = 50006
+UIA_LIST_ITEM = 50007
+UIA_MENU_ITEM = 50011
+UIA_RADIO_BUTTON = 50013
+UIA_STATUS_BAR = 50017
+UIA_TAB_ITEM = 50019
+UIA_TEXT = 50020
+UIA_TOOLTIP = 50022
+UIA_TREE_ITEM = 50024
+UIA_CUSTOM = 50025
+UIA_GROUP = 50026
+UIA_DATA_ITEM = 50029
 UIA_DOCUMENT = 50030
+UIA_SPLIT_BUTTON = 50031
+UIA_WINDOW = 50032
+UIA_PANE = 50033
+UIA_HEADER_ITEM = 50035
+
+UIA_INVOKE_PATTERN = 10000
+UIA_VALUE_PATTERN = 10002
+UIA_EXPAND_COLLAPSE_PATTERN = 10005
+UIA_SELECTION_ITEM_PATTERN = 10010
 UIA_TEXT_PATTERN = 10014
+UIA_TOGGLE_PATTERN = 10015
 UIA_CONTROL_TYPE_PROP = 30003
+IDC_IBEAM = 32513
+CURSOR_SHOWING = 1
+
+# Controls whose text cannot be drag-selected with the mouse (buttons, dropdowns, tabs, menus, etc.).
+UNSELECTABLE_CONTROL_TYPES = frozenset({
+    UIA_BUTTON,
+    UIA_CHECKBOX,
+    UIA_COMBOBOX,
+    UIA_LIST_ITEM,
+    UIA_MENU_ITEM,
+    UIA_RADIO_BUTTON,
+    UIA_TAB_ITEM,
+    UIA_TOOLTIP,
+    UIA_TREE_ITEM,
+    UIA_DATA_ITEM,
+    UIA_SPLIT_BUTTON,
+    UIA_HEADER_ITEM,
+})
+# Interactive non-text-selection UIA patterns (e.g. React/Electron clickable or expandable divs).
+INTERACTIVE_PATTERNS = (
+    UIA_EXPAND_COLLAPSE_PATTERN,
+    UIA_INVOKE_PATTERN,
+    UIA_TOGGLE_PATTERN,
+    UIA_SELECTION_ITEM_PATTERN,
+)
+# Containers we never walk past or read as a single unselectable text item.
+POINTER_TEXT_STOP_TYPES = frozenset({UIA_DOCUMENT, UIA_WINDOW, UIA_PANE, UIA_EDIT})
+# Nested item types we don't recurse into when collecting text of an enclosing control (e.g. TreeView folders).
+CHILD_TEXT_STOP_TYPES = frozenset({UIA_TREE_ITEM, UIA_LIST_ITEM, UIA_MENU_ITEM, UIA_DOCUMENT, UIA_WINDOW, UIA_EDIT})
+COMPACT_GROUP_MAX_HEIGHT = 64
+COMPACT_GROUP_MAX_WIDTH = 700
+COMPACT_GROUP_MAX_CHARS = 250
+COMPACT_GROUP_MAX_LEAVES = 12
+MAX_POINTER_TEXT_CHARS = 4000
+MAX_INTERACTIVE_GROUP_AREA = 300_000  # avoid reading an entire viewport div that happens to have onClick
 OBJECT_REPLACEMENT = "￼"
 PW_RENDERFULLCONTENT = 2
 HIDE_SELECTION_REPAINT_SECONDS = 0.15
@@ -518,6 +579,253 @@ class UiaBackend:
             e = walker.GetParentElement(e)
         return None
 
+    # ------------------------------------------------------------------ unselectable text under pointer
+    @staticmethod
+    def _clean_text(text: Optional[str]) -> str:
+        if not text:
+            return ""
+        cleaned = text.replace(OBJECT_REPLACEMENT, " ")
+        return " ".join(cleaned.split()).strip()
+
+    def _has_interactive_pattern(self, element) -> bool:
+        for pid in INTERACTIVE_PATTERNS:
+            try:
+                if element.GetCurrentPattern(pid):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _value_of(self, element, UIA) -> str:
+        try:
+            p = element.GetCurrentPattern(UIA_VALUE_PATTERN)
+            if not p:
+                return ""
+            vp = p.QueryInterface(UIA.IUIAutomationValuePattern) if hasattr(UIA, "IUIAutomationValuePattern") else p
+            return self._clean_text(getattr(vp, "CurrentValue", "") or "")
+        except Exception:
+            return ""
+
+    def _has_selectable_text_ancestor(self, element, walker, UIA) -> bool:
+        """True if ``element`` or an ancestor is an Edit box or exposes a selectable TextPattern."""
+        e = element
+        for _ in range(40):
+            if not e:
+                return False
+            try:
+                ctype = e.CurrentControlType
+            except Exception:
+                ctype = 0
+            if ctype == UIA_EDIT:
+                return True
+            tp = self._text_pattern(e, UIA)
+            if tp is not None:
+                try:
+                    sel_mode = getattr(tp, "SupportedTextSelection", 1)
+                    if sel_mode != 0:
+                        return True
+                except Exception:
+                    return True
+            try:
+                e = walker.GetParentElement(e)
+            except Exception:
+                return False
+        return False
+
+    def _has_edit_ancestor(self, element, walker) -> bool:
+        e = element
+        for _ in range(10):
+            if not e:
+                return False
+            try:
+                if e.CurrentControlType == UIA_EDIT:
+                    return True
+                if e.CurrentControlType in (UIA_DOCUMENT, UIA_WINDOW):
+                    return False
+                e = walker.GetParentElement(e)
+            except Exception:
+                return False
+        return False
+
+    def _collect_child_texts(self, root, walker, max_nodes: int = 60, max_depth: int = 6) -> List[str]:
+        """Visible descendant Text labels of ``root`` in reading order (never recursing into nested items)."""
+        if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
+            return []
+        pieces: List[str] = []
+        visited = 0
+
+        def walk(node, depth: int):
+            nonlocal visited
+            if depth > max_depth or visited >= max_nodes:
+                return
+            try:
+                child = walker.GetFirstChildElement(node)
+            except Exception:
+                return
+            while child and visited < max_nodes:
+                visited += 1
+                try:
+                    offscreen = bool(child.CurrentIsOffscreen)
+                    ctype = child.CurrentControlType
+                except Exception:
+                    offscreen, ctype = False, 0
+                if not offscreen and ctype not in CHILD_TEXT_STOP_TYPES:
+                    if ctype == UIA_TEXT:
+                        t = self._clean_text(getattr(child, "CurrentName", ""))
+                        if t:
+                            pieces.append(t)
+                    else:
+                        walk(child, depth + 1)
+                try:
+                    child = walker.GetNextSiblingElement(child)
+                except Exception:
+                    break
+
+        walk(root, 1)
+        return pieces
+
+    def _has_interactive_child(self, element, walker) -> bool:
+        """True when ``element`` directly wraps distinct interactive controls (e.g. a toolbar row)."""
+        if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
+            return False
+        try:
+            child = walker.GetFirstChildElement(element)
+        except Exception:
+            return False
+        seen = 0
+        while child and seen < 20:
+            seen += 1
+            try:
+                ctype = child.CurrentControlType
+                if ctype in UNSELECTABLE_CONTROL_TYPES or ctype in (UIA_HYPERLINK, UIA_EDIT):
+                    return True
+                if self._has_interactive_pattern(child):
+                    return True
+                child = walker.GetNextSiblingElement(child)
+            except Exception:
+                break
+        return False
+
+    def _promote_compact_group(self, element, walker) -> object:
+        """For an unselectable Text span inside a compact single-line pill/badge Group (such as
+        '4 files changed +253 -24' built from sibling spans), promote to that pill Group so the
+        whole label is read rather than only one span."""
+        target = element
+        for _ in range(3):
+            try:
+                parent = walker.GetParentElement(target)
+            except Exception:
+                break
+            if not parent:
+                break
+            try:
+                ctype = parent.CurrentControlType
+                r = self._rect(parent)
+            except Exception:
+                break
+            if ctype not in (UIA_GROUP, UIA_CUSTOM):
+                break
+            if not (0 < height(r) <= COMPACT_GROUP_MAX_HEIGHT and 0 < width(r) <= COMPACT_GROUP_MAX_WIDTH):
+                break
+            if self._has_interactive_child(parent, walker):
+                break
+            leaves = self._collect_child_texts(parent, walker, max_nodes=30, max_depth=4)
+            joined = " ".join(leaves)
+            if not leaves or len(leaves) > COMPACT_GROUP_MAX_LEAVES or len(joined) > COMPACT_GROUP_MAX_CHARS:
+                break
+            target = parent
+        return target
+
+    def _element_text(self, element, walker, UIA) -> Optional[str]:
+        """Readable text of ``element`` combining Name, child Text spans, and Value without duplication."""
+        try:
+            name = self._clean_text(getattr(element, "CurrentName", ""))
+            ctype = element.CurrentControlType
+        except Exception:
+            name, ctype = "", 0
+        leaves = [] if ctype == UIA_TEXT else self._collect_child_texts(element, walker)
+        child_text = self._clean_text(" ".join(leaves))
+        if child_text:
+            if not name or name.lower() in child_text.lower():
+                chosen = child_text
+            elif child_text.lower() in name.lower():
+                chosen = name
+            else:
+                chosen = child_text  # prefer the actual visible inner text over a separate aria-label
+        else:
+            chosen = name
+        value = self._value_of(element, UIA) if ctype != UIA_EDIT else ""
+        if value and value.lower() not in chosen.lower():
+            chosen = f"{chosen} {value}".strip() if chosen else value
+        chosen = self._clean_text(chosen)
+        if not chosen or len(chosen) > MAX_POINTER_TEXT_CHARS or not any(c.isalnum() for c in chosen):
+            return None
+        return chosen
+
+    def unselectable_text_at(self, x: int, y: int, cursor_is_ibeam: bool = False) -> Optional[str]:
+        """Text of an unselectable UI element at ``(x, y)`` (buttons, dropdowns, tabs, menus,
+        clickable/expandable controls, static dialog labels, or CSS user-select:none elements
+        where the cursor is not an I-beam), or None when the pointer is over selectable text or
+        empty background."""
+        uia, UIA = self._client()
+        hit = uia.ElementFromPoint(UIA.tagPOINT(x, y))
+        if not hit:
+            return None
+        try:
+            hit_type = hit.CurrentControlType
+            if hit_type in POINTER_TEXT_STOP_TYPES or bool(hit.CurrentIsOffscreen):
+                return None
+        except Exception:
+            return None
+        walker = uia.RawViewWalker
+        if self._has_edit_ancestor(hit, walker):
+            return None
+
+        # 1. Enclosing inherently unselectable UI control (button, dropdown, menu item, tab, etc.,
+        #    or a custom/group element exposing ExpandCollapse/Invoke/Toggle/SelectionItem).
+        e = hit
+        for _ in range(6):
+            if not e:
+                break
+            try:
+                ctype = e.CurrentControlType
+            except Exception:
+                break
+            if ctype in POINTER_TEXT_STOP_TYPES:
+                break
+            if ctype in UNSELECTABLE_CONTROL_TYPES:
+                return self._element_text(e, walker, UIA)
+            if ctype == UIA_HYPERLINK and not cursor_is_ibeam:
+                return self._element_text(e, walker, UIA)
+            if ctype != UIA_HYPERLINK and self._text_pattern(e, UIA) is None and self._has_interactive_pattern(e):
+                try:
+                    r = self._rect(e)
+                except Exception:
+                    r = (0, 0, 0, 0)
+                if area(r) == 0 or area(r) <= MAX_INTERACTIVE_GROUP_AREA:
+                    return self._element_text(e, walker, UIA)
+            try:
+                e = walker.GetParentElement(e)
+            except Exception:
+                break
+
+        # 2. Static/unselectable text outside any selectable TextPattern (native dialogs, labels)
+        #    OR inside a Document where the mouse cursor is NOT an I-beam (CSS user-select: none).
+        if hit_type == UIA_TEXT:
+            selectable_doc = self._has_selectable_text_ancestor(hit, walker, UIA)
+            if not selectable_doc or not cursor_is_ibeam:
+                target = self._promote_compact_group(hit, walker)
+                return self._element_text(target, walker, UIA)
+        elif hit_type in (UIA_GROUP, UIA_CUSTOM) and not cursor_is_ibeam:
+            try:
+                r = self._rect(hit)
+            except Exception:
+                r = (0, 0, 0, 0)
+            if 0 < height(r) <= COMPACT_GROUP_MAX_HEIGHT and 0 < width(r) <= COMPACT_GROUP_MAX_WIDTH \
+                    and not self._has_interactive_child(hit, walker):
+                return self._element_text(hit, walker, UIA)
+        return None
+
 
 def cursor_pos() -> Tuple[int, int]:
     import ctypes.wintypes as wt
@@ -525,6 +833,25 @@ def cursor_pos() -> Tuple[int, int]:
     pt = wt.POINT()
     ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
     return pt.x, pt.y
+
+
+def cursor_is_ibeam() -> bool:
+    """True when Windows is currently showing the standard I-beam text-selection cursor."""
+    import ctypes.wintypes as wt
+
+    class CURSORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("flags", wt.DWORD), ("hCursor", wt.HANDLE), ("ptScreenPos", wt.POINT)]
+
+    try:
+        u32 = ctypes.windll.user32
+        ci = CURSORINFO(cbSize=ctypes.sizeof(CURSORINFO))
+        if not u32.GetCursorInfo(ctypes.byref(ci)) or not (ci.flags & CURSOR_SHOWING):
+            return False
+        u32.LoadCursorW.restype = wt.HANDLE
+        u32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+        return ci.hCursor == u32.LoadCursorW(0, IDC_IBEAM)
+    except Exception:
+        return False
 
 
 class ScreenImageFinder:
@@ -535,13 +862,15 @@ class ScreenImageFinder:
                  monitors: Callable[[], List[Rect]] = monitor_rects,
                  window_rect_of: Callable[[int], Optional[Rect]] = window_rect,
                  cursor: Callable[[], Tuple[int, int]] = cursor_pos,
-                 available: Callable[[], bool] = comtypes_available):
+                 available: Callable[[], bool] = comtypes_available,
+                 is_ibeam: Callable[[], bool] = cursor_is_ibeam):
         self._backend = backend
         self._capture = capture
         self._monitors = monitors
         self._window_rect = window_rect_of
         self._cursor = cursor
         self._available = available
+        self._is_ibeam = is_ibeam
 
     @property
     def backend(self):
@@ -605,6 +934,18 @@ class ScreenImageFinder:
                 return self.backend.image_at(x, y)
         except Exception as e:
             logging.info(f"UIA pointer lookup failed: {e!r}")
+            return None
+
+    def unselectable_text_under_cursor(self) -> Optional[str]:
+        """Text of an unselectable UI element under the mouse pointer, or None."""
+        if not self.available():
+            return None
+        try:
+            with per_monitor_dpi():
+                x, y = self._cursor()
+                return self.backend.unselectable_text_at(x, y, cursor_is_ibeam=self._is_ibeam())
+        except Exception as e:
+            logging.info(f"UIA pointer text lookup failed: {e!r}")
             return None
 
     def capture(self, img: ScreenImage) -> Optional[bytes]:

@@ -113,7 +113,8 @@ class Rect:
 
 
 class El:
-    def __init__(self, ctype, name="", rect=(0, 0, 0, 0), offscreen=False, parent=None, hwnd=0, pattern=None, start=0, end=0):
+    def __init__(self, ctype, name="", rect=(0, 0, 0, 0), offscreen=False, parent=None, hwnd=0, pattern=None,
+                 start=0, end=0, patterns=None):
         self.CurrentControlType = ctype
         self.CurrentName = name
         self.CurrentBoundingRectangle = Rect(*rect)
@@ -121,10 +122,13 @@ class El:
         self.CurrentNativeWindowHandle = hwnd
         self.parent = parent
         self.pattern = pattern
+        self.patterns = dict(patterns or {})
         self.start, self.end = start, end  # position in the document text (for ranges)
         self.children = []
 
     def GetCurrentPattern(self, pid):
+        if pid in self.patterns:
+            return self.patterns[pid]
         return self.pattern if pid == 10014 else None
 
     def FindAll(self, scope, cond):
@@ -183,6 +187,16 @@ class FakeWalker:
     def GetParentElement(self, e):
         return e.parent
 
+    def GetFirstChildElement(self, e):
+        return e.children[0] if e.children else None
+
+    def GetNextSiblingElement(self, e):
+        if not e.parent:
+            return None
+        sibs = e.parent.children
+        idx = sibs.index(e)
+        return sibs[idx + 1] if idx + 1 < len(sibs) else None
+
 
 class FakeUia:
     def __init__(self, focused, window, hit=None):
@@ -206,6 +220,9 @@ class FakeUiaModule:
     TreeScope_Descendants = 4
 
     class IUIAutomationTextPattern:
+        pass
+
+    class IUIAutomationValuePattern:
         pass
 
     @staticmethod
@@ -296,6 +313,104 @@ class TestUiaBackendWithMockedTree(unittest.TestCase):
         with mock.patch("src.screen_images.root_window", side_effect=lambda h: h):
             window.CurrentNativeWindowHandle = 5151
             self.assertIsNone(self.backend(None, window, hit=button).image_at(20, 20))
+
+
+class FakeValuePattern:
+    def __init__(self, value):
+        self.CurrentValue = value
+
+    def QueryInterface(self, iface):
+        return self
+
+
+class TestUnselectablePointerText(unittest.TestCase):
+    def backend(self, window, hit):
+        return UiaBackend(client=FakeUia(None, window, hit), module=FakeUiaModule)
+
+    def test_dropdown_button_reads_whole_label_when_pointing_at_inner_span_or_icon(self):
+        window, doc, _ = page()
+        btn = El(50000, "4 files changed +253 -24", (10, 10, 230, 38), parent=doc, patterns={10005: object()})
+        icon = El(50006, "", (14, 16, 30, 32), parent=btn)
+        t1 = El(50020, "4 files changed", (34, 14, 150, 34), parent=btn)
+        t2 = El(50020, "+253", (155, 14, 190, 34), parent=btn)
+        t3 = El(50020, "-24", (195, 14, 225, 34), parent=btn)
+        btn.children = [icon, t1, t2, t3]
+        doc.children.append(btn)
+        for hit in (btn, t1, t2, t3, icon):
+            with self.subTest(hit=hit.CurrentName or hit.CurrentControlType):
+                self.assertEqual(self.backend(window, hit).unselectable_text_at(160, 20, cursor_is_ibeam=False),
+                                 "4 files changed +253 -24")
+
+    def test_clickable_react_div_with_invoke_or_expand_pattern_reads_children(self):
+        window, doc, _ = page()
+        pill = El(50026, "", (10, 10, 220, 36), parent=doc, patterns={10000: object()})
+        s1 = El(50020, "4 files changed", (14, 14, 130, 32), parent=pill)
+        s2 = El(50020, "+253-24", (136, 14, 210, 32), parent=pill)
+        pill.children = [s1, s2]
+        doc.children.append(pill)
+        self.assertEqual(self.backend(window, s2).unselectable_text_at(150, 20, cursor_is_ibeam=False),
+                         "4 files changed +253-24")
+
+    def test_css_user_select_none_compact_pill_reads_full_pill_when_cursor_not_ibeam(self):
+        window, doc, _ = page()
+        pill = El(50026, "", (10, 10, 220, 34), parent=doc)  # no role, no InvokePattern
+        s1 = El(50020, "4 files changed", (14, 14, 130, 30), parent=pill)
+        s2 = El(50020, "+253", (134, 14, 175, 30), parent=pill)
+        s3 = El(50020, "-24", (178, 14, 212, 30), parent=pill)
+        pill.children = [s1, s2, s3]
+        doc.children.append(pill)
+        self.assertEqual(self.backend(window, s2).unselectable_text_at(150, 20, cursor_is_ibeam=False),
+                         "4 files changed +253 -24")
+        # Same text when selectable (I-beam cursor): must NOT be treated as unselectable.
+        self.assertIsNone(self.backend(window, s2).unselectable_text_at(150, 20, cursor_is_ibeam=True))
+
+    def test_native_dialog_static_text_without_text_pattern_is_read(self):
+        dialog = El(50032, "Confirm", (0, 0, 400, 200), hwnd=10)
+        label = El(50020, "Are you sure you want to continue?", (20, 40, 360, 70), parent=dialog)
+        dialog.children = [label]
+        self.assertEqual(self.backend(dialog, label).unselectable_text_at(50, 50, cursor_is_ibeam=False),
+                         "Are you sure you want to continue?")
+
+    def test_combobox_combines_name_and_value_without_duplication(self):
+        dialog = El(50032, "Settings", (0, 0, 500, 400), hwnd=10)
+        combo = El(50003, "Model", (20, 20, 220, 50), parent=dialog, patterns={10002: FakeValuePattern("Gemini")})
+        same = El(50003, "Gemini", (20, 60, 220, 90), parent=dialog, patterns={10002: FakeValuePattern("Gemini")})
+        dialog.children = [combo, same]
+        self.assertEqual(self.backend(dialog, combo).unselectable_text_at(40, 30), "Model Gemini")
+        self.assertEqual(self.backend(dialog, same).unselectable_text_at(40, 70), "Gemini")
+
+    def test_expanded_tree_item_does_not_read_nested_child_items(self):
+        window = El(50032, "Explorer", (0, 0, 500, 500), hwnd=10)
+        folder = El(50024, "src", (0, 0, 200, 120), parent=window)
+        folder_lbl = El(50020, "src", (10, 2, 60, 22), parent=folder)
+        child_file = El(50024, "main.py", (20, 24, 200, 44), parent=folder)
+        child_lbl = El(50020, "main.py", (24, 24, 120, 44), parent=child_file)
+        child_file.children = [child_lbl]
+        folder.children = [folder_lbl, child_file]
+        window.children = [folder]
+        self.assertEqual(self.backend(window, folder_lbl).unselectable_text_at(20, 10), "src")
+        self.assertEqual(self.backend(window, child_lbl).unselectable_text_at(40, 30), "main.py")
+
+    def test_selectable_document_text_edit_box_and_blank_background_return_none(self):
+        window, doc, _ = page()
+        para = El(50020, "Selectable paragraph text", (10, 10, 500, 40), parent=doc)
+        edit = El(50004, "Input", (10, 60, 300, 90), parent=doc)
+        edit_txt = El(50020, "typed", (12, 62, 100, 88), parent=edit)
+        edit.children = [edit_txt]
+        doc.children.extend([para, edit])
+        self.assertIsNone(self.backend(window, para).unselectable_text_at(50, 20, cursor_is_ibeam=True))
+        self.assertIsNone(self.backend(window, edit).unselectable_text_at(50, 70, cursor_is_ibeam=False))
+        self.assertIsNone(self.backend(window, edit_txt).unselectable_text_at(50, 70, cursor_is_ibeam=False))
+        self.assertIsNone(self.backend(window, doc).unselectable_text_at(500, 500, cursor_is_ibeam=False))
+        self.assertIsNone(self.backend(window, window).unselectable_text_at(5, 5, cursor_is_ibeam=False))
+
+    def test_finder_wrapper_respects_available_and_is_ibeam(self):
+        self.assertIsNone(ScreenImageFinder(available=lambda: False).unselectable_text_under_cursor())
+        backend = mock.MagicMock()
+        backend.unselectable_text_at.return_value = "4 files changed +253-24"
+        f = ScreenImageFinder(backend=backend, cursor=lambda: (100, 200), is_ibeam=lambda: False)
+        self.assertEqual(f.unselectable_text_under_cursor(), "4 files changed +253-24")
+        backend.unselectable_text_at.assert_called_once_with(100, 200, cursor_is_ibeam=False)
 
 
 # ---------------------------------------------------------------------------------- merging
@@ -394,11 +509,12 @@ class TestClipboardWatcher(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------- service flows
 class FakeFinder:
-    def __init__(self, found=None, under_cursor=None, capture_ok=True, available=True):
+    def __init__(self, found=None, under_cursor=None, capture_ok=True, available=True, pointer_text=None):
         self.found = found or SelectionImages()
         self.under_cursor = under_cursor
         self.capture_ok = capture_ok
         self._available = available
+        self.pointer_text = pointer_text
         self.lookups = 0
 
     def available(self):
@@ -410,6 +526,9 @@ class FakeFinder:
 
     def image_under_cursor(self):
         return self.under_cursor
+
+    def unselectable_text_under_cursor(self):
+        return self.pointer_text
 
     def image_between(self, hwnd, before, after):
         self.between_calls = getattr(self, "between_calls", []) + [(before, after)]
@@ -507,6 +626,44 @@ class TestServiceFlows(unittest.TestCase):
         svc = ras.ReadAloudService(engine=engine, capturer=mock.MagicMock(), hotkey_mgr=mock.MagicMock(), feedback_beeps=False)
         self.assertFalse(svc.screen_finder.available())
         self.assertIsNone(svc._clipboard_watcher)
+
+    def test_no_selection_reads_unselectable_element_under_pointer_as_selected_text(self):
+        finder = FakeFinder(pointer_text="4 files changed +253 -24")
+        svc, engine = self.service(finder, text="")
+        svc.on_hotkey_pressed()
+        engine.speak.assert_called_once_with("4 files changed +253 -24", async_mode=True)
+        self.assertEqual(svc.get_current_doc().raw_text, "4 files changed +253 -24")
+        self.assertTrue(svc.is_navigation_hooked())
+
+    def test_no_selection_translates_unselectable_element_under_pointer(self):
+        from tests.test_service_integration import FakeTranslationService
+
+        finder = FakeFinder(pointer_text="4 files changed +253 -24")
+        svc, engine = self.service(finder, text="", kb="he")
+        engine.has_hebrew_voice.return_value = True
+        svc._translator = FakeTranslationService()
+        svc.on_translate_pressed()
+        self.assertEqual(svc._translator.requests, [("4 files changed +253 -24", "en", "he")])
+        self.assertEqual(self.stream.pieces, ["first(en->he)", "rest"])
+
+    def test_tiny_icon_inside_button_falls_through_to_reading_button_text(self):
+        finder = FakeFinder(under_cursor=ScreenImage("chevron", (0, 0, 20, 20), hwnd=1),
+                            pointer_text="4 files changed +253 -24")
+        finder.capture = lambda img: fake_bmp(20, 20)
+        svc, engine = self.service(finder, text="")
+        svc.on_hotkey_pressed()
+        self.assertEqual(self.describer.submitted, [])
+        engine.speak.assert_called_once_with("4 files changed +253 -24", async_mode=True)
+
+    def test_unselectable_element_in_ide_reads_instead_of_capture_failure_notice(self):
+        from src.text_capturer import CAPTURE_ISSUE_NOTHING_COPIED
+
+        finder = FakeFinder(pointer_text="4 files changed +253 -24")
+        svc, engine = self.service(finder, text="", process="Code.exe")
+        svc.capturer.last_capture_issue = CAPTURE_ISSUE_NOTHING_COPIED
+        svc.on_hotkey_pressed()
+        engine.say_notice.assert_not_called()
+        engine.speak.assert_called_once_with("4 files changed +253 -24", async_mode=True)
 
 
 class TestUnreadableImageDiagnostics(unittest.TestCase):

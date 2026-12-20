@@ -942,6 +942,7 @@ $ComponentFallbackNotes = @{
     "image-labels"         = "Image OCR label reading will be unavailable."
     "diagram-reading"      = "Local diagram descriptions will be unavailable."
     "diagram-reading-cuda" = "Diagram reading will run on the processor (CPU) instead."
+    "voice-commands"       = "Ctrl+Alt+L will say 'Voice commands are not installed'."
 }
 $failedComponents = @()
 

@@ -11,6 +11,8 @@ from src.read_aloud_service import (
     HOTKEY_ID_SKIP_FORWARD,
     HOTKEY_ID_SKIP_BACKWARD,
     HOTKEY_ID_TRANSLATE,
+    HOTKEY_ID_DESCRIBE_WINDOW,
+    HOTKEY_ID_VOICE_LISTEN,
     NOTICE_NO_HEBREW_VOICE,
     NOTICE_TRANSLATION_NOT_INSTALLED,
 )
@@ -80,10 +82,10 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
         self.mock_engine.set_rate.assert_called_with(1)
 
     def test_service_start_registers_base_four_hotkeys_and_navigation_when_reading(self):
-        # On start, base hotkeys (Read, Pause, Speed Up, Speed Down, Translate, Passthrough Toggle x2 for ANSI & ISO) are registered
+        # On start, base hotkeys (Read, Pause, Speed Up, Speed Down, Translate, Describe Window, Voice Listen, Passthrough Toggle x2) are registered
         self.service.start()
         self.assertTrue(self.service.is_active())
-        self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 7)
+        self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 9)
         # Ctrl+Alt+I (describe clipboard image) was removed: Ctrl+Alt+R/T with nothing selected do it
         self.assertNotIn(ord("I"), [c.kwargs.get("vk_code") for c in self.mock_hotkey.add_hotkey.call_args_list])
         self.assertFalse(hasattr(self.service, "on_describe_clipboard_image_pressed"))
@@ -95,8 +97,8 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
         self.mock_capturer.get_selected_text.return_value = "Word one word two"
         self.service.on_hotkey_pressed()
         self.assertTrue(self.service.is_navigation_hooked())
-        # Total hotkey additions now 9 (7 base + 2 navigation)
-        self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 9)
+        # Total hotkey additions now 11 (9 base + 2 navigation)
+        self.assertEqual(self.mock_hotkey.add_hotkey.call_count, 11)
 
         # When speech stops, navigation hotkeys remain hooked while document is active
         self.mock_engine.is_speaking.return_value = True
@@ -210,6 +212,8 @@ class TestReadAloudServiceIntegration(unittest.TestCase):
         self.mock_hotkey.remove_hotkey.assert_any_call(HOTKEY_ID_SPEED_DOWN)
         # Ctrl+Alt+T conflicts with Word (TM symbol) and JetBrains, so passthrough releases it too
         self.mock_hotkey.remove_hotkey.assert_any_call(HOTKEY_ID_TRANSLATE)
+        self.mock_hotkey.remove_hotkey.assert_any_call(HOTKEY_ID_DESCRIBE_WINDOW)
+        self.mock_hotkey.remove_hotkey.assert_any_call(HOTKEY_ID_VOICE_LISTEN)
         registered_t = [c for c in self.mock_hotkey.add_hotkey.call_args_list if c.kwargs.get("hotkey_id") == HOTKEY_ID_TRANSLATE]
         self.assertEqual(len(registered_t), 1)
         self.assertEqual(registered_t[0].kwargs["vk_code"], ord("T"))

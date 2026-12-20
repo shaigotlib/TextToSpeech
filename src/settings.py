@@ -39,6 +39,10 @@ DEFAULTS: Dict[str, Any] = {
     "diagram_threads": 0,  # 0 = automatic (half the logical CPUs, at most 8)
     # "auto": NVIDIA acceleration when installed and verified, else the CPU; "cpu": always CPU.
     "diagram_device": "auto",
+    # Ctrl+Alt+L voice commands (offline Whisper via CTranslate2):
+    "voice_silence_timeout_seconds": 30,
+    "voice_device": "auto",
+    "voice_idle_unload_minutes": 5,
 }
 
 

@@ -37,6 +37,7 @@ After verifying Python 3.10+ (installing Python 3.12.10 per-user without admin r
 4. **Image label reading & screen lookup (`image-labels`)** — Offline Hebrew & English Tesseract OCR + UI Automation screen capture (~45 MB; default **Yes**).
 5. **Diagram & image reading (`diagram-reading`)** — Local Qwen3.5-4B AI model describing diagrams, photos, and text-heavy flyers/screenshots in English or Hebrew (3.5 GB download, ~4 GB RAM while describing; default **No**).
 6. **NVIDIA GPU acceleration (`diagram-reading-cuda`)** — Cuts diagram time from ~8–80 s (CPU) to ~2–6 s (0.8 GB download / 1.4 GB on disk; offered only after choosing `diagram-reading` on eligible NVIDIA GPUs with ≥ 6 GB VRAM and CUDA 12.4+).
+7. **Offline voice commands (`voice-commands`)** — Whisper `large-v3-turbo` int8 for `Ctrl + Alt + L` verbal requests about the focused window in English and Hebrew (0.8 GB download, ~1.2 GB RAM while listening; default **No**).
 
 It then deploys to `%LOCALAPPDATA%\ReadAloudTTS`, configures auto-start on login (one Startup shortcut), and starts silently in the system tray. Re-run `install.bat` anytime to add components or resume interrupted downloads.
 
@@ -48,6 +49,8 @@ It then deploys to `%LOCALAPPDATA%\ReadAloudTTS`, configures auto-start on login
 | :--- | :--- |
 | **`Ctrl + Alt + R`** | **Read aloud** selected text (and inline images) / **Stop** ongoing speech. With nothing selected: reads a **picture** or **unselectable UI element** (button, dropdown, tab, label) under the mouse pointer, or a `Win + Shift + S` screenshot from the last minute. |
 | **`Ctrl + Alt + T`** | **Translate and read** selected text (or an unselectable UI element / picture under the pointer) into your **current keyboard language** / **Stop** ongoing speech. |
+| **`Ctrl + Alt + D`** | **Describe focused window** at a high level in your keyboard language (regions, counts, selected items, images). |
+| **`Ctrl + Alt + L`** | **Listen for verbal requests** about the focused window (read specific parts, describe images, Q&A strictly from the window; press again to stop, or auto-stops after 30 s silence with *"Stop listening."* / *"מפסיק להקשיב."*). |
 | **`Ctrl + Alt + Space`** | **Pause / Resume** speech. |
 | **`Ctrl + Alt + Up` / `Down`** | **Speed up / Slow down** speech rate (`+1` / `-1`). |
 | **`Ctrl + Alt + Right` / `Left`** | **Skip forward / Move back** one word (active while reading; rapid clicks accumulate). |

@@ -1,0 +1,436 @@
+"""Tests for focused-window high-level description (Ctrl+Alt+D) and continuous voice listening
+(Ctrl+Alt+L): UIA window inspection, spatial layout, Whisper BPE/mel math, VAD & 30 s silence
+timeout, strictly grounded window Q&A, verbatim reading, image descriptions, and service toggles.
+No real screen, UIA, microphone, or network is touched."""
+
+import re
+import threading
+import time
+import unittest
+from unittest import mock
+
+import numpy as np
+
+from src.image_description import DescriptionResult
+from src.model_manager import load_manifest
+from src.read_aloud_service import ReadAloudService
+from src.screen_images import ScreenImage, UiaBackend
+from src.voice_listener import (
+    ListenResult,
+    VoiceListener,
+    _bytes_to_unicode,
+    decode_whisper_tokens,
+    log_mel_spectrogram,
+    slaney_mel_filters,
+)
+from src.window_assistant import (
+    NOTICE_NO_IMAGES,
+    NOTICE_NOT_IN_WINDOW,
+    NOTICE_STOP_LISTENING,
+    NOTICE_VOICE_NOT_INSTALLED,
+    WindowAssistant,
+)
+from src.window_inspector import (
+    WindowImage,
+    WindowInspector,
+    WindowRegion,
+    WindowSnapshot,
+    friendly_app_name,
+    spatial_position,
+    split_paragraphs,
+)
+from tests.image_fixtures import png_bytes
+from tests.test_screen_images import El, FakeUia, FakeUiaModule
+from tests.test_service_integration import FakeStream
+
+
+class FakeSelectionItemPattern:
+    def __init__(self, selected):
+        self.CurrentIsSelected = selected
+
+
+class FakeValuePattern:
+    def __init__(self, value):
+        self.CurrentValue = value
+
+
+class FakeDocRange:
+    def __init__(self, text):
+        self._text = text
+
+    def GetText(self, n):
+        return self._text[:n] if n > 0 else self._text
+
+
+class FakeWindowTextPattern:
+    def __init__(self, text):
+        self.DocumentRange = FakeDocRange(text)
+
+
+# ------------------------------------------------------------------ WindowInspector & Snapshot
+class TestWindowInspector(unittest.TestCase):
+    def test_spatial_position_and_friendly_name(self):
+        win = (0, 0, 1000, 800)
+        self.assertEqual(spatial_position((0, 0, 1000, 40), win), "top")
+        self.assertEqual(spatial_position((0, 40, 80, 760), win), "left")
+        self.assertEqual(spatial_position((800, 100, 1000, 760), win), "right")
+        self.assertEqual(spatial_position((0, 760, 1000, 800), win), "bottom")
+        self.assertEqual(spatial_position((350, 300, 650, 500), win), "center")
+        self.assertEqual(friendly_app_name("Notepad.exe"), "Notepad")
+        self.assertEqual(friendly_app_name("OUTLOOK.EXE"), "Microsoft Outlook")
+
+    def test_split_paragraphs(self):
+        text = "First paragraph here.\n\nSecond paragraph here.\n\nThird paragraph."
+        self.assertEqual(split_paragraphs(text), ["First paragraph here.", "Second paragraph here.", "Third paragraph."])
+
+    def test_notepad_window_overview_counts_paragraphs(self):
+        win = El(50032, "notes.txt - Notepad", (0, 0, 1000, 700), hwnd=10)
+        editor = El(50004, "Text Editor", (0, 40, 1000, 680), parent=win,
+                    patterns={10014: FakeWindowTextPattern("Para one.\n\nPara two.\n\nPara three.")})
+        win.children = [editor]
+        backend = UiaBackend(client=FakeUia(None, win), module=FakeUiaModule)
+        inspector = WindowInspector(
+            backend=backend,
+            foreground_info=lambda: (10, "Notepad", "notes.txt - Notepad", "Notepad.exe"),
+            capture=lambda hwnd, r: png_bytes(200, 120),
+            window_rect_of=lambda h: (0, 0, 1000, 700),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        snap = inspector.inspect_focused()
+        self.assertEqual(snap.app_name, "Notepad")
+        self.assertEqual(len(snap.paragraphs), 3)
+        overview = snap.fallback_overview()
+        self.assertIn("Notepad", overview)
+        self.assertIn("3 paragraphs of text", overview)
+
+    def test_outlook_window_regions_selected_item_and_images(self):
+        win = El(50032, "Inbox - Outlook", (0, 0, 1600, 900), hwnd=20)
+        top_menu = El(50010, "Main Menu", (0, 0, 1600, 32), parent=win)
+        top_menu.children = [El(50011, n, (i * 60, 0, (i + 1) * 60, 32), parent=top_menu) for i, n in enumerate(["Home", "View", "Help"])]
+        toolbar = El(50021, "Ribbon", (0, 32, 1600, 78), parent=win)
+        toolbar.children = [El(50000, n, (i * 80, 32, (i + 1) * 80, 78), parent=toolbar) for i, n in enumerate(["New Mail", "Delete"])]
+        left_nav = El(50021, "App Icons", (0, 80, 60, 880), parent=win)
+        left_nav.children = [El(50000, n, (0, 80 + i * 50, 60, 130 + i * 50), parent=left_nav) for i, n in enumerate(["Mail", "Calendar"])]
+        folders = El(50023, "Folders", (60, 80, 320, 880), parent=win)
+        inbox = El(50024, "Inbox", (60, 90, 320, 120), parent=folders, patterns={10010: FakeSelectionItemPattern(True)})
+        sent = El(50024, "Sent", (60, 125, 320, 155), parent=folders, patterns={10010: FakeSelectionItemPattern(False)})
+        folders.children = [inbox, sent]
+        emails = El(50008, "Email List", (320, 80, 820, 880), parent=win)
+        emails.children = [
+            El(50007, "Alice: Project update", (320, 90, 820, 150), parent=emails),
+            El(50007, "Bob: Quarterly budget", (320, 155, 820, 215), parent=emails),
+        ]
+        reading = El(50030, "Reading Pane", (820, 80, 1600, 880), parent=win,
+                     patterns={10014: FakeWindowTextPattern("Hello team.\n\nPlease see the chart below.")})
+        chart = El(50006, "Budget chart", (900, 260, 1450, 660), parent=reading)
+        reading.children = [chart]
+        win.children = [top_menu, toolbar, left_nav, folders, emails, reading]
+
+        backend = UiaBackend(client=FakeUia(None, win), module=FakeUiaModule)
+        inspector = WindowInspector(
+            backend=backend,
+            foreground_info=lambda: (20, "rctrl_renwnd32", "Inbox - Outlook", "OUTLOOK.EXE"),
+            capture=lambda hwnd, r: png_bytes(400, 250),
+            window_rect_of=lambda h: (0, 0, 1600, 900),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        snap = inspector.inspect_focused()
+        self.assertEqual(snap.app_name, "Microsoft Outlook")
+        self.assertEqual(len(snap.images), 1)
+        self.assertEqual(snap.images[0].name, "Budget chart")
+        tree = [r for r in snap.regions if r.kind == "tree"][0]
+        self.assertEqual(tree.selected, "Inbox")
+        overview = snap.fallback_overview()
+        self.assertIn("Microsoft Outlook", overview)
+        self.assertIn("Inbox is selected", overview)
+        self.assertIn("1 visible image", overview)
+
+
+# ------------------------------------------------------------------ Whisper helpers & VAD
+class TestVoiceListenerAndWhisperMath(unittest.TestCase):
+    def test_decode_whisper_tokens_english_and_hebrew(self):
+        b2u = _bytes_to_unicode()
+
+        def encode_bpe(s: str) -> str:
+            return "".join(b2u[b] for b in s.encode("utf-8"))
+
+        vocab = [
+            encode_bpe("read "),
+            encode_bpe("paragraph 2"),
+            encode_bpe("תקריא "),
+            encode_bpe("את הפסקה"),
+            "<|endoftext|>",
+            "<|startoftranscript|>",
+        ]
+        self.assertEqual(decode_whisper_tokens([5, 0, 1, 4], vocab, eot_id=4), "read paragraph 2")
+        self.assertEqual(decode_whisper_tokens([5, 2, 3, 4], vocab, eot_id=4), "תקריא את הפסקה")
+
+    def test_mel_spectrogram_shape_and_finite(self):
+        fb = slaney_mel_filters(16000, 400, 128)
+        self.assertEqual(fb.shape, (128, 201))
+        audio = (0.1 * np.sin(np.linspace(0, 200 * np.pi, 16000))).astype(np.float32)
+        mel = log_mel_spectrogram(audio, n_mels=128, filters=fb)
+        self.assertEqual(mel.shape, (128, 3000))
+        self.assertEqual(mel.dtype, np.float32)
+        self.assertTrue(np.all(np.isfinite(mel)))
+
+    def test_vad_transcribes_utterance_and_times_out_after_silence(self):
+        class FakeMic:
+            def __init__(self, chunks, step_s=0.1, clock_box=None):
+                self.chunks = list(chunks)
+                self.step_s = step_s
+                self.clock_box = clock_box
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read_chunk(self, stop_event):
+                if stop_event.is_set() or not self.chunks:
+                    return None
+                if self.clock_box is not None:
+                    self.clock_box[0] += self.step_s
+                return self.chunks.pop(0)
+
+        quiet = np.zeros(1600, dtype=np.float32)
+        loud = np.full(1600, 0.2, dtype=np.float32)
+
+        # 1) Speech followed by end silence -> transcribed
+        clock = [0.0]
+        transcriber = mock.MagicMock()
+        transcriber.is_available.return_value = True
+        transcriber.transcribe.return_value = ("read the second paragraph", "en")
+        chunks = [quiet] * 4 + [loud] * 5 + [quiet] * 15
+        listener = VoiceListener(
+            transcriber=transcriber,
+            mic_factory=lambda: FakeMic(chunks, step_s=0.1, clock_box=clock),
+            silence_timeout_s=30.0,
+            end_silence_s=1.0,
+            clock=lambda: clock[0],
+        )
+        res = listener.listen_once(threading.Event(), hint_language="en")
+        self.assertEqual(res.status, "speech")
+        self.assertEqual(res.text, "read the second paragraph")
+
+        # 2) Pure silence exceeding 30 s -> status="timeout"
+        clock2 = [0.0]
+        silent_chunks = [quiet] * 320  # 32.0 s
+        listener2 = VoiceListener(
+            transcriber=transcriber,
+            mic_factory=lambda: FakeMic(silent_chunks, step_s=0.1, clock_box=clock2),
+            silence_timeout_s=30.0,
+            clock=lambda: clock2[0],
+        )
+        res2 = listener2.listen_once(threading.Event(), hint_language="he")
+        self.assertEqual(res2.status, "timeout")
+
+
+# ------------------------------------------------------------------ WindowAssistant
+class TestWindowAssistant(unittest.TestCase):
+    def sample_snapshot(self):
+        return WindowSnapshot(
+            hwnd=100,
+            process_name="OUTLOOK.EXE",
+            app_name="Microsoft Outlook",
+            title="Inbox - Outlook",
+            rect=(0, 0, 1600, 900),
+            regions=[
+                WindowRegion("menu", "top", "Main Menu", ["Home", "View", "Help"]),
+                WindowRegion("tree", "left", "Folders", ["Inbox", "Sent", "Drafts"], selected="Inbox"),
+                WindowRegion("list", "center", "Email List", ["Alice: Kickoff", "Bob: Budget"]),
+            ],
+            paragraphs=[
+                "First paragraph about the kickoff meeting.",
+                "Second paragraph with the schedule details.",
+                "Third paragraph with next steps.",
+            ],
+            images=[
+                WindowImage(1, "Architecture chart", "right", (1000, 200, 1500, 600),
+                            ScreenImage("Architecture chart", (1000, 200, 1500, 600), hwnd=100, from_pointer=True)),
+            ],
+            screenshot=png_bytes(400, 250),
+        )
+
+    def test_describe_window_hybrid_and_hebrew_translation(self):
+        model = mock.MagicMock()
+        model.device = "cuda"
+        model.describe_raw.return_value = "The focused window is Microsoft Outlook. At the top is a text menu."
+        translated_calls = []
+
+        def fake_translate(text, src, dst):
+            translated_calls.append((text, src, dst))
+            return "החלון הפעיל הוא Outlook." if "Outlook" in text else "למעלה יש תפריט טקסט."
+
+        assistant = WindowAssistant(local_model_getter=lambda: model, translate=fake_translate)
+        snap = self.sample_snapshot()
+        en = assistant.describe_window(snap, language="en")
+        self.assertIn("Microsoft Outlook", en)
+        he = assistant.describe_window(snap, language="he")
+        self.assertEqual(he, "החלון הפעיל הוא Outlook. למעלה יש תפריט טקסט.")
+        self.assertEqual(len(translated_calls), 2)
+
+    def test_describe_window_falls_back_to_uia_without_vision_model(self):
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        out = assistant.describe_window(self.sample_snapshot(), language="en")
+        self.assertIn("Microsoft Outlook", out)
+        self.assertIn("Inbox is selected", out)
+
+    def test_answer_request_reads_verbatim_paragraphs_in_english_and_hebrew(self):
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        snap = self.sample_snapshot()
+        self.assertEqual(assistant.answer_request(snap, "read the second paragraph", "en"),
+                         "Second paragraph with the schedule details.")
+        self.assertEqual(assistant.answer_request(snap, "תקריא את הפסקה השלישית", "he"),
+                         "Third paragraph with next steps.")
+        self.assertEqual(assistant.answer_request(snap, "read the first paragraph", "en"),
+                         "First paragraph about the kickoff meeting.")
+
+    def test_answer_request_reads_region_and_describes_focused_window_image(self):
+        describer = mock.MagicMock()
+        describer.describe.return_value = DescriptionResult("Diagram. Boxes connected by arrows.", engine="local")
+        assistant = WindowAssistant(
+            local_model_getter=lambda: None,
+            image_describer=describer,
+            screen_capture=lambda simg: png_bytes(300, 200),
+        )
+        snap = self.sample_snapshot()
+        emails = assistant.answer_request(snap, "read the list of emails", "en")
+        self.assertIn("Alice: Kickoff", emails)
+        self.assertIn("Bob: Budget", emails)
+
+        pic = assistant.answer_request(snap, "describe the image on the right", "en")
+        self.assertEqual(pic, "Diagram. Boxes connected by arrows.")
+        describer.describe.assert_called_once()
+
+    def test_answer_request_strictly_grounded_in_focused_window(self):
+        prompts = []
+        model = mock.MagicMock()
+        model.device = "cpu"
+
+        def fake_raw(media, data, cancelled=None, prompt="", max_tokens=0):
+            prompts.append(prompt)
+            return "That information is not in the focused window."
+
+        model.describe_raw.side_effect = fake_raw
+        assistant = WindowAssistant(local_model_getter=lambda: model)
+        ans = assistant.answer_request(self.sample_snapshot(), "What is the weather in Paris?", "en")
+        self.assertEqual(ans, NOTICE_NOT_IN_WINDOW["en"])
+        self.assertIn("Answer ONLY using text, UI controls, images", prompts[0])
+        self.assertIn("Alice: Kickoff", prompts[0])
+
+    def test_image_request_when_no_images_in_window(self):
+        snap = WindowSnapshot(1, "Notepad.exe", "Notepad", "a.txt", paragraphs=["Hello."])
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        self.assertEqual(assistant.answer_request(snap, "describe the picture", "en"), NOTICE_NO_IMAGES["en"])
+        self.assertEqual(assistant.answer_request(snap, "תתאר את התמונה", "he"), NOTICE_NO_IMAGES["he"])
+
+
+# ------------------------------------------------------------------ ReadAloudService Ctrl+Alt+D / L
+class TestServiceWindowHotkeys(unittest.TestCase):
+    def make_service(self, kb="en", listener=None, snapshot=None):
+        engine = mock.MagicMock()
+        engine.is_speaking.return_value = False
+        engine.has_hebrew_voice.return_value = True
+        engine.is_hebrew.side_effect = lambda t: any("\u0590" <= c <= "\u05ff" for c in (t or ""))
+        self.stream = FakeStream()
+        engine.start_stream.return_value = self.stream
+        capturer = mock.MagicMock()
+        capturer.has_speakable_content.side_effect = lambda t: bool(t) and any(c.isalnum() for c in t)
+        inspector = mock.MagicMock()
+        inspector.inspect_focused.return_value = snapshot or WindowSnapshot(
+            1, "Notepad.exe", "Notepad", "notes.txt", paragraphs=["Para 1.", "Para 2."]
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        svc = ReadAloudService(
+            engine=engine,
+            capturer=capturer,
+            hotkey_mgr=mock.MagicMock(),
+            feedback_beeps=False,
+            keyboard_language_fn=lambda: self.kb,
+            window_inspector=inspector,
+            window_assistant=assistant,
+            voice_listener=listener,
+            silence_timeout_s=30.0,
+        )
+        self.kb = kb
+        return svc, engine
+
+    def test_ctrl_alt_d_describes_focused_window_and_toggles_stop(self):
+        svc, engine = self.make_service(kb="en")
+        svc.on_describe_window_pressed()
+        self.assertTrue(self.stream.finished)
+        self.assertIn("Notepad", self.stream.text)
+        self.assertIn("2 paragraphs of text", self.stream.text)
+        self.assertTrue(svc.is_navigation_hooked())
+
+        engine.is_speaking.return_value = True
+        svc.on_describe_window_pressed()
+        engine.stop.assert_called_once()
+
+    def test_ctrl_alt_l_not_installed_announces_in_keyboard_language(self):
+        listener = mock.MagicMock()
+        listener.is_available.return_value = False
+        for kb in ("en", "he"):
+            with self.subTest(kb=kb):
+                svc, engine = self.make_service(kb=kb, listener=listener)
+                svc.on_voice_listen_pressed()
+                engine.say_notice.assert_called_once_with(NOTICE_VOICE_NOT_INSTALLED[kb])
+                self.assertFalse(svc.is_listening())
+
+    def test_ctrl_alt_l_silence_timeout_says_stop_listening_en_and_he(self):
+        for kb, expected in (("en", "Stop listening."), ("he", "מפסיק להקשיב.")):
+            with self.subTest(kb=kb):
+                listener = mock.MagicMock()
+                listener.is_available.return_value = True
+                listener.listen_once.return_value = ListenResult("timeout")
+                svc, engine = self.make_service(kb=kb, listener=listener)
+                svc.on_voice_listen_pressed()
+                svc._listen_thread.join(timeout=3.0)
+                engine.say_notice.assert_called_once_with(expected)
+                self.assertFalse(svc.is_listening())
+
+    def test_ctrl_alt_l_continuous_session_and_manual_stop_toggle(self):
+        gate = threading.Event()
+        calls = [0]
+
+        def fake_listen(stop_event, hint_language="en", silence_timeout_s=30.0):
+            calls[0] += 1
+            if calls[0] == 1:
+                return ListenResult("speech", text="read the second paragraph", language="en")
+            gate.set()
+            stop_event.wait(timeout=3.0)
+            return ListenResult("stopped")
+
+        listener = mock.MagicMock()
+        listener.is_available.return_value = True
+        listener.listen_once.side_effect = fake_listen
+        svc, engine = self.make_service(kb="en", listener=listener)
+        svc.on_voice_listen_pressed()
+        self.assertTrue(gate.wait(timeout=3.0))  # answered first request and stayed listening!
+        engine.speak.assert_called_once_with("Para 2.", async_mode=True)
+        self.assertTrue(svc.is_listening())
+
+        # Second Ctrl+Alt+L stops listening cleanly (no "Stop listening." timeout notice)
+        svc.on_voice_listen_pressed()
+        svc._listen_thread.join(timeout=3.0)
+        self.assertFalse(svc.is_listening())
+        engine.say_notice.assert_not_called()
+
+
+class TestVoiceComponentManifest(unittest.TestCase):
+    def test_voice_commands_component_is_pinned(self):
+        m = load_manifest()
+        c = m["components"]["voice-commands"]
+        self.assertFalse(c["default"])
+        self.assertEqual(c["models"], ["whisper-large-v3-turbo-ct2int8"])
+        model = m["models"]["whisper-large-v3-turbo-ct2int8"]
+        self.assertEqual(model["repo"], "Zoont/faster-whisper-large-v3-turbo-int8-ct2")
+        for f in model["files"]:
+            self.assertRegex(f["sha256"], r"^[0-9a-f]{64}$")
+            self.assertGreater(f["size"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -153,6 +153,28 @@
       ],
       "license_note": "llama.cpp: MIT. NVIDIA CUDA runtime (cudart, cuBLAS): redistributed under the NVIDIA CUDA Toolkit EULA.",
       "default": true
+    },
+    "voice-commands": {
+      "title": "[Optional] Voice commands for Ctrl+Alt+L (offline Whisper large-v3-turbo, Hebrew & English)",
+      "description": "Listens to spoken requests about the focused window (Ctrl+Alt+L) in English or Hebrew, completely on this computer.",
+      "models": [
+        "whisper-large-v3-turbo-ct2int8"
+      ],
+      "packages": [
+        "numpy",
+        "ctranslate2>=4.4,<5"
+      ],
+      "verify_imports": [
+        "numpy",
+        "ctranslate2"
+      ],
+      "ram_mb": 1200,
+      "notes": [
+        "Runs locally via CTranslate2 (uses your NVIDIA GPU if available, otherwise the processor); unloaded when idle."
+      ],
+      "question": "Install offline voice commands for Ctrl+Alt+L (815 MB download)?",
+      "license_note": "Whisper large-v3-turbo: MIT (OpenAI; CTranslate2 int8 conversion by Zoont).",
+      "default": false
     }
   },
   "models": {
@@ -431,6 +453,42 @@
       ],
       "disk_bytes": 1455347485,
       "license": "MIT; NVIDIA CUDA runtime under the CUDA Toolkit EULA"
+    },
+    "whisper-large-v3-turbo-ct2int8": {
+      "version": "846f7479-ct2int8",
+      "kind": "ct2-whisper",
+      "repo": "Zoont/faster-whisper-large-v3-turbo-int8-ct2",
+      "revision": "846f74797293e5f605d509a6ab5395a1f2f2874e",
+      "files": [
+        {
+          "path": "model.bin",
+          "size": 814054531,
+          "sha256": "7482f978f9493b93b3d0bf68a148a1a62ca02547e8ee981358ff8ef2de8a9418"
+        },
+        {
+          "path": "config.json",
+          "size": 2487,
+          "sha256": "27ec8ecb8ba05f3ac81522a7a035bd5ab19a5b567640bf68ccec90ded4fc1726"
+        },
+        {
+          "path": "vocabulary.json",
+          "size": 1119981,
+          "sha256": "697ee5a65726e46b4d294d1a243d98e1878f5d81caba17891b1c5ebab7a912a9"
+        },
+        {
+          "path": "preprocessor_config.json",
+          "size": 340,
+          "sha256": "7ccc62c6f2765af1f3b46c00c9b5894426835a05021c8b9c01eecb6dfb542711"
+        }
+      ],
+      "runtime_files": [
+        "model.bin",
+        "config.json",
+        "vocabulary.json",
+        "preprocessor_config.json"
+      ],
+      "disk_bytes": 815177339,
+      "license": "MIT"
     }
   }
 }

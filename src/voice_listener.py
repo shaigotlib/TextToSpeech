@@ -1,0 +1,534 @@
+"""Offline microphone capture, Voice Activity Detection (VAD), and Whisper STT for Ctrl+Alt+L.
+
+Everything runs 100% locally on this computer with ZERO network calls and ZERO extra audio
+packages:
+- Microphone capture uses Windows' built-in ``winmm.dll`` (``waveIn*``) via ``ctypes``.
+- Speech-to-text runs the optional ``voice-commands`` component (Whisper large-v3-turbo int8)
+  directly on ``ctranslate2`` + ``numpy`` (already installed by the app), supporting both
+  English and Hebrew.
+- A 30-second silence timeout ends listening cleanly so the caller can speak
+  ``"Stop listening."`` / ``"מפסיק להקשיב."``.
+"""
+
+import collections
+import ctypes
+import ctypes.wintypes as wt
+import json
+import logging
+import math
+import os
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Tuple
+
+import numpy as np
+
+COMPONENT_VOICE = "voice-commands"
+MODEL_WHISPER = "whisper-large-v3-turbo-ct2int8"
+
+SAMPLE_RATE = 16000
+N_FFT = 400
+HOP_LENGTH = 160
+CHUNK_SECONDS = 30
+N_SAMPLES = SAMPLE_RATE * CHUNK_SECONDS  # 480,000
+N_FRAMES = N_SAMPLES // HOP_LENGTH  # 3,000
+
+FRAME_MS = 100
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 1,600 samples = 3,200 bytes
+DEFAULT_SILENCE_TIMEOUT_S = 30.0
+END_SILENCE_S = 1.1
+MIN_SPEECH_S = 0.25
+MAX_UTTERANCE_S = 20.0
+MIN_SPEECH_RMS = 0.015
+
+# Win32 waveIn constants
+WAVE_MAPPER = 0xFFFFFFFF
+WAVE_FORMAT_PCM = 1
+CALLBACK_NULL = 0x00000000
+WHDR_DONE = 0x00000001
+
+
+# ------------------------------------------------------------------ GPT-2 byte-level BPE decoder
+def _bytes_to_unicode() -> dict:
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return dict(zip(bs, (chr(c) for c in cs)))
+
+
+_UNICODE_TO_BYTE = {ch: b for b, ch in _bytes_to_unicode().items()}
+
+
+def decode_whisper_tokens(token_ids: List[int], vocabulary: List[str], eot_id: int = 50257) -> str:
+    """Decode Whisper BPE token IDs into clean UTF-8 text (handles English and Hebrew)."""
+    raw_bytes = bytearray()
+    for tid in token_ids:
+        if tid < 0 or tid >= len(vocabulary):
+            continue
+        if tid >= eot_id:
+            continue
+        tok = vocabulary[tid]
+        if tok.startswith("<|") and tok.endswith("|>"):
+            continue
+        for ch in tok:
+            b = _UNICODE_TO_BYTE.get(ch)
+            if b is not None:
+                raw_bytes.append(b)
+            else:
+                raw_bytes.extend(ch.encode("utf-8"))
+    return raw_bytes.decode("utf-8", errors="replace").strip()
+
+
+# ------------------------------------------------------------------ Slaney Mel filterbank + log-mel
+def slaney_mel_filters(sample_rate: int = SAMPLE_RATE, n_fft: int = N_FFT, n_mels: int = 128) -> np.ndarray:
+    """Exact Slaney-normalized mel filterbank matching OpenAI Whisper / librosa."""
+    f_min = 0.0
+    f_max = sample_rate / 2.0
+    f_sp = 200.0 / 3.0
+    min_log_hz = 1000.0
+    min_log_mel = min_log_hz / f_sp
+    logstep = math.log(6.4) / 27.0
+
+    def hz_to_mel(hz: float) -> float:
+        return min_log_mel + math.log(hz / min_log_hz) / logstep if hz >= min_log_hz else hz / f_sp
+
+    def mel_to_hz(mel: np.ndarray) -> np.ndarray:
+        hz = mel * f_sp
+        mask = mel >= min_log_mel
+        hz[mask] = min_log_hz * np.exp(logstep * (mel[mask] - min_log_mel))
+        return hz
+
+    mels = np.linspace(hz_to_mel(f_min), hz_to_mel(f_max), n_mels + 2)
+    freqs = mel_to_hz(mels)
+    fftfreqs = np.linspace(0.0, f_max, n_fft // 2 + 1)
+
+    weights = np.zeros((n_mels, n_fft // 2 + 1), dtype=np.float32)
+    fdiff = np.diff(freqs)
+    ramps = freqs[:, None] - fftfreqs[None, :]
+    for i in range(n_mels):
+        lower = -ramps[i] / fdiff[i]
+        upper = ramps[i + 2] / fdiff[i + 1]
+        weights[i] = np.maximum(0.0, np.minimum(lower, upper))
+    enorm = 2.0 / (freqs[2:n_mels + 2] - freqs[:n_mels])
+    weights *= enorm[:, None].astype(np.float32)
+    return weights
+
+
+def log_mel_spectrogram(audio: np.ndarray, n_mels: int = 128, filters: Optional[np.ndarray] = None) -> np.ndarray:
+    """Compute Whisper's ``(n_mels, 3000)`` float32 log-mel spectrogram from 16 kHz mono audio."""
+    pcm = np.asarray(audio, dtype=np.float32).reshape(-1)
+    if len(pcm) < N_SAMPLES:
+        pcm = np.pad(pcm, (0, N_SAMPLES - len(pcm)))
+    else:
+        pcm = pcm[:N_SAMPLES]
+
+    pad = N_FFT // 2
+    padded = np.pad(pcm, (pad, pad), mode="reflect")
+    num_frames = 1 + (len(padded) - N_FFT) // HOP_LENGTH
+    strides = (padded.strides[0] * HOP_LENGTH, padded.strides[0])
+    frames = np.lib.stride_tricks.as_strided(padded, shape=(num_frames, N_FFT), strides=strides)
+    window = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
+    stft = np.fft.rfft(frames * window, axis=1)
+    magnitudes = (stft.real ** 2 + stft.imag ** 2).T[:, :-1]  # (201, N_FRAMES)
+
+    mel_fb = filters if filters is not None else slaney_mel_filters(SAMPLE_RATE, N_FFT, n_mels)
+    mel_spec = mel_fb @ magnitudes
+    log_spec = np.log10(np.maximum(mel_spec, 1e-10))
+    log_spec = np.maximum(log_spec, log_spec.max() - 8.0)
+    log_spec = (log_spec + 4.0) / 4.0
+    if log_spec.shape[1] < N_FRAMES:
+        log_spec = np.pad(log_spec, ((0, 0), (0, N_FRAMES - log_spec.shape[1])))
+    return log_spec[:, :N_FRAMES].astype(np.float32)
+
+
+# ------------------------------------------------------------------ Win32 waveIn mic stream
+class _WAVEFORMATEX(ctypes.Structure):
+    _fields_ = [
+        ("wFormatTag", wt.WORD),
+        ("nChannels", wt.WORD),
+        ("nSamplesPerSec", wt.DWORD),
+        ("nAvgBytesPerSec", wt.DWORD),
+        ("nBlockAlign", wt.WORD),
+        ("wBitsPerSample", wt.WORD),
+        ("cbSize", wt.WORD),
+    ]
+
+
+class _WAVEHDR(ctypes.Structure):
+    _fields_ = [
+        ("lpData", ctypes.c_char_p),
+        ("dwBufferLength", wt.DWORD),
+        ("dwBytesRecorded", wt.DWORD),
+        ("dwUser", ctypes.c_void_p),
+        ("dwFlags", wt.DWORD),
+        ("dwLoops", wt.DWORD),
+        ("lpNext", ctypes.c_void_p),
+        ("reserved", ctypes.c_void_p),
+    ]
+
+
+class Win32MicStream:
+    """Zero-dependency 16 kHz mono 16-bit PCM microphone stream via Windows ``winmm.dll``."""
+
+    def __init__(self, sample_rate: int = SAMPLE_RATE, frame_samples: int = FRAME_SAMPLES, num_buffers: int = 8):
+        self.sample_rate = sample_rate
+        self.frame_samples = frame_samples
+        self.num_buffers = num_buffers
+        self._winmm = ctypes.windll.winmm
+        self._hwi = wt.HANDLE(0)
+        self._headers: List[_WAVEHDR] = []
+        self._buffers: List[ctypes.Array] = []
+        self._idx = 0
+        self._open = False
+
+    def __enter__(self) -> "Win32MicStream":
+        self.open()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    def open(self) -> None:
+        if self._open:
+            return
+        wfx = _WAVEFORMATEX(
+            wFormatTag=WAVE_FORMAT_PCM,
+            nChannels=1,
+            nSamplesPerSec=self.sample_rate,
+            nAvgBytesPerSec=self.sample_rate * 2,
+            nBlockAlign=2,
+            wBitsPerSample=16,
+            cbSize=0,
+        )
+        res = self._winmm.waveInOpen(
+            ctypes.byref(self._hwi),
+            wt.UINT(WAVE_MAPPER),
+            ctypes.byref(wfx),
+            ctypes.c_void_p(0),
+            ctypes.c_void_p(0),
+            wt.DWORD(CALLBACK_NULL),
+        )
+        if res != 0:
+            raise OSError(f"Could not open Windows microphone (waveInOpen error {res}).")
+
+        buf_bytes = self.frame_samples * 2
+        self._headers = []
+        self._buffers = []
+        for _ in range(self.num_buffers):
+            buf = ctypes.create_string_buffer(buf_bytes)
+            hdr = _WAVEHDR(lpData=ctypes.cast(buf, ctypes.c_char_p), dwBufferLength=buf_bytes)
+            self._winmm.waveInPrepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            self._buffers.append(buf)
+            self._headers.append(hdr)
+        self._winmm.waveInStart(self._hwi)
+        self._idx = 0
+        self._open = True
+
+    def read_chunk(self, stop_event: threading.Event, poll_s: float = 0.02) -> Optional[np.ndarray]:
+        """Wait for the next 100 ms PCM chunk as float32 in [-1, 1], or None when stopped."""
+        if not self._open:
+            return None
+        hdr = self._headers[self._idx]
+        buf = self._buffers[self._idx]
+        while not (hdr.dwFlags & WHDR_DONE):
+            if stop_event.is_set():
+                return None
+            time.sleep(poll_s)
+        recorded = int(hdr.dwBytesRecorded)
+        raw = buf.raw[:recorded]
+        hdr.dwFlags &= ~WHDR_DONE
+        hdr.dwBytesRecorded = 0
+        self._winmm.waveInAddBuffer(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+        self._idx = (self._idx + 1) % self.num_buffers
+        if recorded < 2:
+            return np.zeros(0, dtype=np.float32)
+        return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+
+    def close(self) -> None:
+        if not self._open:
+            return
+        self._open = False
+        try:
+            self._winmm.waveInReset(self._hwi)
+        except Exception:
+            pass
+        for hdr in self._headers:
+            try:
+                self._winmm.waveInUnprepareHeader(self._hwi, ctypes.byref(hdr), ctypes.sizeof(hdr))
+            except Exception:
+                pass
+        try:
+            self._winmm.waveInClose(self._hwi)
+        except Exception:
+            pass
+        self._headers = []
+        self._buffers = []
+
+
+# ------------------------------------------------------------------ Offline Whisper transcriber
+class WhisperTranscriber:
+    """Offline Hebrew + English speech recognizer backed by ``ctranslate2.models.Whisper``."""
+
+    def __init__(self, models=None, device_pref: str = "auto", idle_seconds: float = 300.0):
+        self._models = models
+        self.device_pref = device_pref
+        self.idle_seconds = idle_seconds
+        self._lock = threading.RLock()
+        self._model = None
+        self._vocab: List[str] = []
+        self._config: dict = {}
+        self._n_mels = 128
+        self._mel_filters: Optional[np.ndarray] = None
+        self._sot = 50258
+        self._eot = 50257
+        self._en_id = 50259
+        self._he_id = 50279
+        self._transcribe_id = 50360
+        self._notimestamps_id = 50364
+        self._idle_timer: Optional[threading.Timer] = None
+
+    @property
+    def models(self):
+        if self._models is None:
+            from src.model_manager import ModelManager
+
+            self._models = ModelManager()
+        return self._models
+
+    def is_available(self) -> bool:
+        return self.models.is_component_installed(COMPONENT_VOICE)
+
+    def _model_dir(self) -> Optional[str]:
+        return self.models.model_dir(MODEL_WHISPER)
+
+    def _ensure_loaded(self) -> None:
+        if self._model is not None:
+            return
+        model_dir = self._model_dir()
+        if not model_dir:
+            raise RuntimeError("Voice commands component is not installed.")
+        import ctranslate2
+
+        with open(os.path.join(model_dir, "vocabulary.json"), encoding="utf-8") as f:
+            self._vocab = json.load(f)
+        with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+            self._config = json.load(f)
+        pre_path = os.path.join(model_dir, "preprocessor_config.json")
+        if os.path.isfile(pre_path):
+            with open(pre_path, encoding="utf-8") as f:
+                self._n_mels = int(json.load(f).get("feature_size", 128))
+
+        def idx(tok: str, fallback: int) -> int:
+            try:
+                return self._vocab.index(tok)
+            except ValueError:
+                return fallback
+
+        self._eot = idx("<|endoftext|>", 50257)
+        self._sot = idx("<|startoftranscript|>", 50258)
+        self._en_id = idx("<|en|>", 50259)
+        self._he_id = idx("<|he|>", 50279)
+        self._transcribe_id = idx("<|transcribe|>", 50360)
+        self._notimestamps_id = idx("<|notimestamps|>", 50364)
+        self._mel_filters = slaney_mel_filters(SAMPLE_RATE, N_FFT, self._n_mels)
+
+        device = "cpu"
+        if self.device_pref != "cpu":
+            try:
+                if ctranslate2.get_cuda_device_count() > 0:
+                    device = "cuda"
+            except Exception:
+                device = "cpu"
+        try:
+            self._model = ctranslate2.models.Whisper(model_dir, device=device, compute_type="int8")
+        except Exception as e:
+            if device != "cpu":
+                logging.warning(f"Whisper CUDA load failed ({e!r}); falling back to CPU.")
+                self._model = ctranslate2.models.Whisper(model_dir, device="cpu", compute_type="int8")
+            else:
+                raise
+        logging.info(f"Loaded offline Whisper STT ({MODEL_WHISPER}) on {self._model.device}.")
+
+    def _cancel_idle(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _arm_idle(self) -> None:
+        self._cancel_idle()
+        if self.idle_seconds > 0:
+            self._idle_timer = threading.Timer(self.idle_seconds, self.unload)
+            self._idle_timer.daemon = True
+            self._idle_timer.start()
+
+    def unload(self) -> None:
+        with self._lock:
+            self._cancel_idle()
+            if self._model is not None:
+                try:
+                    self._model.unload_model()
+                except Exception:
+                    pass
+                self._model = None
+                logging.info("Offline Whisper STT unloaded to free memory.")
+
+    def transcribe(self, audio: np.ndarray, hint_language: str = "en") -> Tuple[str, str]:
+        """Transcribe 16 kHz mono float32 ``audio`` -> ``(text, detected_lang)`` ('en' or 'he')."""
+        with self._lock:
+            self._cancel_idle()
+            try:
+                self._ensure_loaded()
+                import ctranslate2
+
+                mel = log_mel_spectrogram(audio, n_mels=self._n_mels, filters=self._mel_filters)
+                features = ctranslate2.StorageView.from_array(mel[None, :, :])
+
+                # Restrict auto-detection to Hebrew vs English (prevents false Arabic/Russian guesses)
+                lang = "he" if hint_language == "he" else "en"
+                try:
+                    det = self._model.detect_language(features)
+                    if det and det[0]:
+                        probs = {tok: p for tok, p in det[0]}
+                        p_he = probs.get("<|he|>", 0.0)
+                        p_en = probs.get("<|en|>", 0.0)
+                        if p_he > 0 or p_en > 0:
+                            lang = "he" if p_he > p_en else "en"
+                except Exception as e:
+                    logging.debug(f"Whisper language detection skipped: {e!r}")
+
+                lang_id = self._he_id if lang == "he" else self._en_id
+                prompt = [self._sot, lang_id, self._transcribe_id, self._notimestamps_id]
+                suppress = list(self._config.get("suppress_ids", []))
+                res = self._model.generate(
+                    features,
+                    [prompt],
+                    beam_size=3,
+                    max_length=224,
+                    suppress_blank=True,
+                    suppress_tokens=suppress,
+                    no_repeat_ngram_size=3,
+                )
+                tokens = res[0].sequences_ids[0] if res and res[0].sequences_ids else []
+                text = decode_whisper_tokens(tokens, self._vocab, eot_id=self._eot)
+                return text.strip(), lang
+            finally:
+                self._arm_idle()
+
+
+# ------------------------------------------------------------------ Voice Listener with VAD + 30s timeout
+@dataclass
+class ListenResult:
+    status: str  # "speech", "timeout", "stopped", "error"
+    text: str = ""
+    language: str = "en"
+    error: str = ""
+
+
+def chunk_rms(samples: np.ndarray) -> float:
+    if samples.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(samples * samples)))
+
+
+class VoiceListener:
+    """Listens from the microphone for one utterance with adaptive VAD and a silence timeout."""
+
+    def __init__(
+        self,
+        transcriber: Optional[WhisperTranscriber] = None,
+        mic_factory: Callable[[], object] = Win32MicStream,
+        silence_timeout_s: float = DEFAULT_SILENCE_TIMEOUT_S,
+        end_silence_s: float = END_SILENCE_S,
+        min_speech_s: float = MIN_SPEECH_S,
+        max_utterance_s: float = MAX_UTTERANCE_S,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.transcriber = transcriber or WhisperTranscriber()
+        self._mic_factory = mic_factory
+        self.silence_timeout_s = silence_timeout_s
+        self.end_silence_s = end_silence_s
+        self.min_speech_s = min_speech_s
+        self.max_utterance_s = max_utterance_s
+        self._clock = clock
+
+    def is_available(self) -> bool:
+        return self.transcriber.is_available()
+
+    def listen_once(self, stop_event: threading.Event, hint_language: str = "en",
+                    silence_timeout_s: Optional[float] = None) -> ListenResult:
+        """Record one spoken utterance from the mic and transcribe it.
+        Returns ``status="timeout"`` if silent for ``silence_timeout_s`` (default 30 s), or
+        ``status="stopped"`` if ``stop_event`` is set."""
+        timeout_s = self.silence_timeout_s if silence_timeout_s is None else silence_timeout_s
+        try:
+            with self._mic_factory() as mic:
+                return self._capture_and_transcribe(mic, stop_event, hint_language, timeout_s)
+        except Exception as e:
+            logging.error(f"Microphone capture failed: {e!r}")
+            return ListenResult("error", error=str(e))
+
+    def _capture_and_transcribe(self, mic, stop_event: threading.Event,
+                                hint_language: str, timeout_s: float) -> ListenResult:
+        t_start = self._clock()
+        pre_roll = collections.deque(maxlen=3)  # ~300 ms pre-roll so the first syllable is kept
+        noise_samples: List[float] = []
+        threshold = MIN_SPEECH_RMS
+        speaking = False
+        speech_chunks: List[np.ndarray] = []
+        speech_started_at = 0.0
+        last_voice_at = 0.0
+
+        while not stop_event.is_set():
+            chunk = mic.read_chunk(stop_event)
+            if chunk is None or stop_event.is_set():
+                return ListenResult("stopped")
+            now = self._clock()
+            rms = chunk_rms(chunk)
+
+            if not speaking:
+                if len(noise_samples) < 3:
+                    noise_samples.append(rms)
+                    ambient = sum(noise_samples) / len(noise_samples)
+                    threshold = max(MIN_SPEECH_RMS, min(0.08, ambient * 2.5))
+                if rms >= threshold:
+                    speaking = True
+                    speech_started_at = now
+                    last_voice_at = now
+                    speech_chunks = list(pre_roll) + [chunk]
+                    pre_roll.clear()
+                else:
+                    pre_roll.append(chunk)
+                    if now - t_start >= timeout_s:
+                        return ListenResult("timeout")
+            else:
+                speech_chunks.append(chunk)
+                if rms >= threshold * 0.75:
+                    last_voice_at = now
+                speech_dur = now - speech_started_at
+                quiet_dur = now - last_voice_at
+                if quiet_dur >= self.end_silence_s or speech_dur >= self.max_utterance_s:
+                    if speech_dur < self.min_speech_s:
+                        # Too brief (e.g. a click/cough): discard and keep waiting for real speech
+                        speaking = False
+                        speech_chunks = []
+                        if now - t_start >= timeout_s:
+                            return ListenResult("timeout")
+                        continue
+                    audio = np.concatenate(speech_chunks) if speech_chunks else np.zeros(0, dtype=np.float32)
+                    text, lang = self.transcriber.transcribe(audio, hint_language=hint_language)
+                    if text and any(ch.isalnum() for ch in text):
+                        return ListenResult("speech", text=text, language=lang)
+                    # Empty / non-speech noise: keep listening within remaining silence timeout
+                    speaking = False
+                    speech_chunks = []
+                    if now - t_start >= timeout_s:
+                        return ListenResult("timeout")
+
+        return ListenResult("stopped")

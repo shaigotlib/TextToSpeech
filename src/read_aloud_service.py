@@ -1,5 +1,6 @@
 import concurrent.futures
 import logging
+import threading
 import time
 import winsound
 from typing import Callable, List, Optional
@@ -39,6 +40,8 @@ HOTKEY_ID_TOGGLE_PASSTHROUGH_1 = 1007
 HOTKEY_ID_TOGGLE_PASSTHROUGH_2 = 1008
 HOTKEY_ID_TOGGLE_PASSTHROUGH = 1007  # Backward compatibility alias
 HOTKEY_ID_TRANSLATE = 1009
+HOTKEY_ID_DESCRIBE_WINDOW = 1011
+HOTKEY_ID_VOICE_LISTEN = 1012
 
 # Waiting at an image whose description is not ready yet (describing takes ~8-20 s on a CPU):
 # - while earlier text is still being read, wait silently (descriptions start at capture time);
@@ -86,6 +89,8 @@ class ReadAloudService:
     - Ctrl + Alt + Down  : Decrease speech speed (-1, min -10)
     - Ctrl + Alt + Right : Skip one word forward (accumulates on sequence of clicks)
     - Ctrl + Alt + Left  : Move back one word and re-read it (accumulates on sequence of clicks)
+    - Ctrl + Alt + D     : Describe the currently focused window at a high level (keyboard language)
+    - Ctrl + Alt + L     : Toggle listening for verbal requests about the focused window (30 s silence timeout)
     - Ctrl + Alt + \     : Toggle shortcut passthrough mode (release all hotkeys to focused app)
 
     Images inside a selection are described in place, on this computer (src/image_language.py
@@ -107,6 +112,10 @@ class ReadAloudService:
         image_describer=None,
         screen_finder=None,
         clipboard_watcher=None,
+        window_inspector=None,
+        window_assistant=None,
+        voice_listener=None,
+        silence_timeout_s: Optional[float] = None,
     ):
         self.engine = engine or SpeechEngine()
         self.capturer = capturer or TextCapturer()
@@ -117,6 +126,15 @@ class ReadAloudService:
         # real TextCapturer (unit tests with mocked capturers never touch the real screen).
         self._screen_finder = screen_finder
         self._clipboard_watcher = clipboard_watcher
+        self._window_inspector = window_inspector
+        self._window_assistant = window_assistant
+        self._voice_listener = voice_listener
+        self._silence_timeout_s = silence_timeout_s
+        self._last_window_snapshot = None
+        self._listening = False
+        self._listen_lock = threading.Lock()
+        self._listen_stop: Optional[threading.Event] = None
+        self._listen_thread: Optional[threading.Thread] = None
         if self._clipboard_watcher is None and isinstance(self.capturer, TextCapturer):
             from src.clipboard_watch import ClipboardImageWatcher
 
@@ -148,6 +166,7 @@ class ReadAloudService:
         if not self._passthrough_active:
             # Activate passthrough: release all shortcuts to the focused application
             self._passthrough_active = True
+            self._stop_listening()
             self.stop_speech()
             self._disable_navigation_hotkeys()
             self._unregister_functional_hotkeys()
@@ -225,6 +244,22 @@ class ReadAloudService:
             callback=self.on_translate_pressed,
         )
 
+        # 6. Ctrl + Alt + D : High-level description of the focused window
+        self.hotkey_mgr.add_hotkey(
+            hotkey_id=HOTKEY_ID_DESCRIBE_WINDOW,
+            modifiers=MOD_CONTROL | MOD_ALT,
+            vk_code=ord("D"),
+            callback=self.on_describe_window_pressed,
+        )
+
+        # 7. Ctrl + Alt + L : Listen for verbal requests about the focused window
+        self.hotkey_mgr.add_hotkey(
+            hotkey_id=HOTKEY_ID_VOICE_LISTEN,
+            modifiers=MOD_CONTROL | MOD_ALT,
+            vk_code=ord("L"),
+            callback=self.on_voice_listen_pressed,
+        )
+
     def _unregister_functional_hotkeys(self) -> None:
         """Unregister functional shortcuts so the active app receives them."""
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_READ)
@@ -232,6 +267,8 @@ class ReadAloudService:
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_SPEED_UP)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_SPEED_DOWN)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_TRANSLATE)
+        self.hotkey_mgr.remove_hotkey(HOTKEY_ID_DESCRIBE_WINDOW)
+        self.hotkey_mgr.remove_hotkey(HOTKEY_ID_VOICE_LISTEN)
 
     def _enable_navigation_hotkeys(self) -> None:
         """Dynamically register Ctrl+Alt+Left and Ctrl+Alt+Right arrow hotkeys while reading."""
@@ -750,6 +787,221 @@ class ReadAloudService:
             self._translator = TranslationService()
         return self._translator
 
+    # ------------------------------------------------------------------ focused window (Ctrl+Alt+D / Ctrl+Alt+L)
+    def is_listening(self) -> bool:
+        return self._listening
+
+    @property
+    def window_inspector(self):
+        if self._window_inspector is None:
+            from src.window_inspector import WindowInspector
+
+            if isinstance(self.capturer, TextCapturer):
+                self._window_inspector = WindowInspector()
+            else:
+                self._window_inspector = WindowInspector(available=lambda: False)
+        return self._window_inspector
+
+    def _local_vision_model(self):
+        """Return the loaded/ready local DiagramModel when diagram-reading is installed, else None."""
+        try:
+            describer = self.image_describer
+            from src.description_engines import ENGINE_LOCAL
+
+            eng = getattr(describer, "engines", {}).get(ENGINE_LOCAL)
+            if eng is not None and eng.is_available() and hasattr(eng, "_get_model"):
+                model = eng._get_model()
+                ensure = getattr(model, "ensure_server", None)
+                if callable(ensure):
+                    ensure()
+                return model
+        except Exception as e:
+            logging.debug(f"Local vision model not available for window assistant: {e!r}")
+        return None
+
+    @property
+    def window_assistant(self):
+        if self._window_assistant is None:
+            from src.window_assistant import WindowAssistant
+
+            self._window_assistant = WindowAssistant(
+                local_model_getter=self._local_vision_model,
+                translate=self._translate_for_images,
+                image_describer=self.image_describer,
+                screen_capture=self.screen_finder.capture,
+            )
+        return self._window_assistant
+
+    @property
+    def voice_listener(self):
+        if self._voice_listener is None:
+            from src.settings import load_settings
+            from src.voice_listener import DEFAULT_SILENCE_TIMEOUT_S, VoiceListener, WhisperTranscriber
+
+            s = load_settings()
+            transcriber = WhisperTranscriber(
+                device_pref=str(s.get("voice_device", "auto")),
+                idle_seconds=60.0 * float(s.get("voice_idle_unload_minutes", 5)),
+            )
+            timeout = self._silence_timeout_s
+            if timeout is None:
+                timeout = float(s.get("voice_silence_timeout_seconds", DEFAULT_SILENCE_TIMEOUT_S))
+            self._voice_listener = VoiceListener(transcriber=transcriber, silence_timeout_s=timeout)
+        return self._voice_listener
+
+    def on_describe_window_pressed(self) -> None:
+        """Triggered by Ctrl+Alt+D: describe the currently focused window at a high level in the
+        keyboard language, providing spatial keywords usable in follow-up Ctrl+Alt+L requests."""
+        kb_lang = norm_lang(self._keyboard_language())
+        logging.info(f"Hotkey Ctrl+Alt+D triggered (keyboard language: {kb_lang}).")
+        if self.engine.is_speaking():
+            logging.info("Currently speaking - stopping speech.")
+            self.engine.stop()
+            return
+        if self._listening:
+            self._stop_listening()
+        if kb_lang == LANG_HE and not self.engine.has_hebrew_voice():
+            self.engine.say_notice(NOTICE_NO_HEBREW_VOICE)
+            return
+
+        from src.window_assistant import NOTICE_NO_FOCUSED_WINDOW
+
+        snapshot = self.window_inspector.inspect_focused(include_screenshot=True)
+        if snapshot is None or not snapshot.has_content():
+            self.engine.say_notice(NOTICE_NO_FOCUSED_WINDOW[kb_lang])
+            return
+        self._last_window_snapshot = snapshot
+        stream = self.engine.start_stream()
+        self._current_doc = None
+        self._enable_navigation_hotkeys()
+        try:
+            description = self.window_assistant.describe_window(
+                snapshot, language=kb_lang, cancelled=lambda: stream.cancelled
+            )
+            if description and not stream.cancelled and stream.append(description):
+                self._current_doc = TextDocument(stream.text)
+        except Exception as e:
+            logging.error(f"Ctrl+Alt+D: window description failed: {e!r}")
+        finally:
+            stream.finish()
+
+    def _stop_listening(self) -> None:
+        with self._listen_lock:
+            ev = self._listen_stop
+            was_listening = self._listening
+            self._listening = False
+            self._listen_stop = None
+        if ev is not None:
+            ev.set()
+        if was_listening:
+            self.engine.stop()
+            logging.info("Ctrl+Alt+L: voice listening stopped.")
+
+    def on_voice_listen_pressed(self) -> None:
+        """Triggered by Ctrl+Alt+L: toggle continuous listening for spoken requests about the
+        focused window (stops on second Ctrl+Alt+L press or after 30 s of silence)."""
+        kb_lang = norm_lang(self._keyboard_language())
+        logging.info(f"Hotkey Ctrl+Alt+L triggered (listening={self._listening}, keyboard={kb_lang}).")
+        if self._listening:
+            self._stop_listening()
+            if self.feedback_beeps:
+                try:
+                    winsound.Beep(600, 80)
+                    time.sleep(0.03)
+                    winsound.Beep(450, 80)
+                except Exception:
+                    pass
+            return
+
+        from src.window_assistant import NOTICE_NO_FOCUSED_WINDOW, NOTICE_VOICE_NOT_INSTALLED
+
+        if not self.voice_listener.is_available():
+            logging.warning("Ctrl+Alt+L: voice-commands component is not installed.")
+            self.engine.say_notice(NOTICE_VOICE_NOT_INSTALLED[kb_lang])
+            return
+
+        if self.engine.is_speaking():
+            self.engine.stop()
+
+        snapshot = self.window_inspector.inspect_focused(include_screenshot=True)
+        if snapshot is None or not snapshot.has_content():
+            snapshot = self._last_window_snapshot
+        if snapshot is None or not snapshot.has_content():
+            self.engine.say_notice(NOTICE_NO_FOCUSED_WINDOW[kb_lang])
+            return
+        self._last_window_snapshot = snapshot
+
+        stop_event = threading.Event()
+        with self._listen_lock:
+            self._listening = True
+            self._listen_stop = stop_event
+        if self.feedback_beeps:
+            try:
+                winsound.Beep(750, 70)
+                time.sleep(0.03)
+                winsound.Beep(1050, 90)
+            except Exception:
+                pass
+        worker = threading.Thread(
+            target=self._voice_listen_loop,
+            args=(snapshot, kb_lang, stop_event),
+            daemon=True,
+            name="VoiceListenLoop",
+        )
+        self._listen_thread = worker
+        worker.start()
+
+    def _wait_speech_finish(self, stop_event: threading.Event, max_wait: float = 120.0) -> None:
+        """Wait until ongoing speech finishes (or listening is stopped) before re-opening the mic."""
+        wait_fn = getattr(self.engine, "wait_until_done", None)
+        deadline = time.monotonic() + max_wait
+        while not stop_event.is_set() and time.monotonic() < deadline:
+            if not self.engine.is_speaking():
+                return
+            if callable(wait_fn):
+                try:
+                    if wait_fn(0.1):
+                        return
+                    continue
+                except Exception:
+                    pass
+            time.sleep(0.05)
+
+    def _voice_listen_loop(self, snapshot, initial_lang: str, stop_event: threading.Event) -> None:
+        from src.window_assistant import NOTICE_STOP_LISTENING
+
+        timeout_s = self._silence_timeout_s
+        try:
+            while not stop_event.is_set():
+                lang = norm_lang(self._keyboard_language()) or initial_lang
+                res = self.voice_listener.listen_once(stop_event, hint_language=lang, silence_timeout_s=timeout_s)
+                if stop_event.is_set() or res.status == "stopped":
+                    break
+                if res.status == "timeout":
+                    timeout_lang = norm_lang(self._keyboard_language()) or lang
+                    logging.info(f"Ctrl+Alt+L: silence timeout reached; saying '{NOTICE_STOP_LISTENING[timeout_lang]}'.")
+                    self.engine.say_notice(NOTICE_STOP_LISTENING[timeout_lang])
+                    break
+                if res.status == "error":
+                    logging.error(f"Ctrl+Alt+L: listening error: {res.error}")
+                    break
+                if res.status == "speech" and res.text:
+                    reply_lang = norm_lang(self._keyboard_language()) or res.language or lang
+                    logging.info(f"Ctrl+Alt+L request ({res.language} -> {reply_lang}): {res.text[:80]!r}")
+                    answer = self.window_assistant.answer_request(
+                        snapshot, res.text, language=reply_lang, cancelled=stop_event.is_set
+                    )
+                    if answer and not stop_event.is_set():
+                        self._read_text(answer)
+                        self._wait_speech_finish(stop_event)
+        except Exception as e:
+            logging.error(f"Ctrl+Alt+L listen loop failed: {e!r}")
+        finally:
+            with self._listen_lock:
+                if self._listen_stop is stop_event:
+                    self._listening = False
+                    self._listen_stop = None
+
     def on_translate_pressed(self) -> None:
         """Triggered by Ctrl+Alt+T: translate the selection into the current keyboard language
         and read it. Text already in that language is read as-is. Like Ctrl+Alt+R it toggles:
@@ -984,7 +1236,8 @@ class ReadAloudService:
         self._active = True
         self._passthrough_active = False
         logging.info(
-            "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, and Ctrl+Alt+\\ (Passthrough Toggle)."
+            "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+D, Ctrl+Alt+L, "
+            "Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, and Ctrl+Alt+\\ (Passthrough Toggle)."
         )
 
     def stop(self) -> None:
@@ -993,10 +1246,16 @@ class ReadAloudService:
             return
         self._active = False
         self._passthrough_active = False
+        self._stop_listening()
         self._debouncer.cancel()
         self._disable_navigation_hotkeys()
         self.hotkey_mgr.stop()
         self.engine.stop()
+        if self._voice_listener is not None:
+            try:
+                self._voice_listener.transcriber.unload()
+            except Exception as e:
+                logging.error(f"Voice transcriber unload failed: {e!r}")
         if self._translator is not None:
             # Release translation models and stop the optional TranslateGemma helper process.
             try:

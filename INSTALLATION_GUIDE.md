@@ -59,6 +59,7 @@ cd TextToSpeech
    | `image-labels` | Offline Hebrew & English OCR for pictures (`tesserocr` + `tessdata_best`) and screen-image / unselectable-UI lookup via Windows UI Automation (`comtypes`, `pillow`). | ~45 MB (19 MB models + packages) | ~45 MB | **Yes** (`[Y/n]`) |
    | `diagram-reading` | Full local descriptions of diagrams, photos, and text-heavy images (Qwen3.5-4B + `llama.cpp` + Tesseract OCR) in English or Hebrew. Uses ~4 GB RAM while describing; ~8–20 s per diagram and ~50–80 s per text image on CPU. | 3.5 GB (3,460 MB) | ~3.5 GB (3,505 MB) | **No** (`[y/N]`) |
    | `diagram-reading-cuda` | NVIDIA CUDA 12.4 acceleration for diagram reading (~2–6 s per picture). Offered only after selecting `diagram-reading` on systems with an NVIDIA GPU (≥ 6 GB VRAM) and a CUDA 12.4+ driver. | 0.8 GB (787 MB) | ~1.4 GB (1,455 MB) | **Yes** (`[Y/n]`) |
+   | `voice-commands` | Offline speech-to-text for `Ctrl + Alt + L` voice requests about the focused window (Whisper `large-v3-turbo` int8 via `ctranslate2`, English & Hebrew). Uses ~1.2 GB RAM while listening (unloaded when idle). | 0.8 GB (815 MB) | ~0.8 GB (815 MB) | **No** (`[y/N]`) |
 
    Example diagram-reading prompt:
    ```text
@@ -99,7 +100,8 @@ cd TextToSpeech
 2. **Unselectable UI control:** With nothing selected, hover over a button or dropdown label (such as a toolbar button or file-changes pill) and press **`Ctrl + Alt + R`**.
 3. **Translation:** Highlight an English sentence, switch your keyboard layout to Hebrew, and press **`Ctrl + Alt + T`** (press again to stop).
 4. **Image / diagram reading:** Hover over a diagram in Chrome/Edge (or capture one with `Win + Shift + S`) with nothing selected and press **`Ctrl + Alt + R`**.
-5. **Logs:** Inspect `%LOCALAPPDATA%\ReadAloudTTS\read_aloud.log` to confirm which Hebrew voice (`Piper` or `Asaf`), translator, and diagram device (`cuda` or `cpu`) loaded.
+5. **Focused window overview & voice commands:** Focus Notepad or Outlook and press **`Ctrl + Alt + D`** for a high-level layout description; press **`Ctrl + Alt + L`** (if `voice-commands` is installed) and ask *"read the first paragraph"* or wait 30 seconds to verify the automatic *"Stop listening."* / *"מפסיק להקשיב."* timeout.
+6. **Logs:** Inspect `%LOCALAPPDATA%\ReadAloudTTS\read_aloud.log` to confirm which Hebrew voice (`Piper` or `Asaf`), translator, and diagram device (`cuda` or `cpu`) loaded.
 
 To verify auto-start, press `Win + R`, type `shell:startup`, and confirm **`ReadAloudTTS.lnk`** is present.
 

@@ -46,6 +46,8 @@ For the full component table, unattended flags (`-NonInteractive`, `-Components`
 | :--- | :--- |
 | **`Ctrl + Alt + R`** | **Read aloud** selected text (and inline images) / **Stop** ongoing speech. With nothing selected: describes the picture under the mouse pointer, reads an **unselectable UI element** under the pointer as selected text, reads a `Win + Shift + S` screenshot from the last minute, or re-reads the previous text. |
 | **`Ctrl + Alt + T`** | **Translate and read** selected text (or an unselectable UI element / picture under the pointer) into your **current keyboard language**. Pressing again while speaking or preparing **stops** it. |
+| **`Ctrl + Alt + D`** | **Describe focused window** at a high level in your **current keyboard language** (naming spatial regions, menus, lists, selected items, paragraph counts, and images as keywords for follow-up requests). Press again while speaking to stop. |
+| **`Ctrl + Alt + L`** | **Listen for verbal requests** about the focused window (read specific paragraphs/regions, describe images, or answer questions strictly from the focused window's content). Stays listening until you press `Ctrl + Alt + L` again or 30 seconds of silence elapse (*"Stop listening."* / *"מפסיק להקשיב."*). |
 | **`Ctrl + Alt + Space`** | **Pause / Resume** speech right where it left off. |
 | **`Ctrl + Alt + Up` / `Down`** | **Increase / Decrease** speech speed (`+1` / `-1`, range `-10` to `+10`). |
 | **`Ctrl + Alt + Right` / `Left`** | **Skip forward / Move back** one word (active while reading; rapid clicks accumulate, e.g., 3 clicks = 3 words; works in Hebrew, English, and translated speech). |
@@ -67,6 +69,15 @@ Many modern desktop and web apps display text inside controls that cannot be hig
 - Simply **hover the mouse pointer** over the unselectable control (with no text selected) and press **`Ctrl + Alt + R`** to read its text aloud, or **`Ctrl + Alt + T`** to translate and read it.
 - The text is treated identically to a normal text selection (enabling word navigation, Hebrew/English voice selection, and translation).
 - Selectable areas (normal paragraphs showing the I-beam cursor, text inputs, editors, and empty window space) are intentionally ignored so existing no-selection behavior is preserved.
+
+### Focused-Window Overview & Voice Requests (`Ctrl + Alt + D`, `Ctrl + Alt + L`)
+
+- **High-level window overview (`Ctrl + Alt + D`):** Inspects the currently focused window via Windows UI Automation (and the local `Qwen3.5-4B` vision model when `diagram-reading` is installed; falls back cleanly to UIA-only otherwise) and describes its layout in your **current keyboard language** — including clear spatial keywords (such as *left*, *top*, *center*, *right*, *text menu*, *icon toolbar*, *folder list*, *selected item*, *paragraphs of text*, *visible images*).
+- **Interactive verbal requests (`Ctrl + Alt + L`, requires optional `voice-commands` component):** Starts a continuous, 100% offline listening session (Whisper `large-v3-turbo` via `ctranslate2`, English and Hebrew) scoped **strictly to the focused window's text, UI controls, and visible images**:
+  - Ask to read a specific part verbatim (e.g., *"read the second paragraph"*, *"read the list of emails"*, *"תקריא את הפסקה השנייה"*).
+  - Ask to describe an image or diagram in the focused window (e.g., *"describe the image on the right"*, *"תתאר את התמונה"*).
+  - Ask follow-up questions strictly grounded in the focused window's content; anything outside the focused window is never guessed.
+  - Press **`Ctrl + Alt + L`** again to stop listening, or stay silent for **30 seconds** and the utility says **"Stop listening."** (Hebrew keyboard: **"מפסיק להקשיב."**) and stops automatically.
 
 <a id="translate-and-read-ctrl--alt--t"></a>
 ### 🌐 Translate and Read (`Ctrl + Alt + T`)
@@ -129,6 +140,7 @@ Create this JSON file to override any defaults (all keys optional; restart the a
 - `"diagram_device": "cpu"` forces CPU even when CUDA is installed (`"auto"` is the default).
 - `"translation_gemma_enabled": false` uses Opus-MT for both directions even if TranslateGemma is installed.
 - Thread & timeout overrides: `diagram_threads`, `translation_gemma_threads`, `translation_gemma_start_timeout_seconds`, `translation_gemma_sentence_timeout_seconds`.
+- Voice command overrides: `voice_silence_timeout_seconds` (`30`), `voice_device` (`"auto"` or `"cpu"`), `voice_idle_unload_minutes` (`5`).
 
 ---
 
@@ -187,6 +199,7 @@ Optional models are downloaded from their original publishers during installatio
 | TranslateGemma-4B (Google; GGUF by mradermacher) | Gemma Terms of Use |
 | `llama.cpp` runtime (TranslateGemma & diagram reading) | MIT |
 | Qwen3.5-4B (Alibaba Qwen; GGUF by Unsloth) | Apache-2.0 |
+| Whisper `large-v3-turbo` (`voice-commands`; OpenAI; CTranslate2 int8 by Zoont) | MIT |
 | Tesseract OCR engine & `tessdata_best` (`heb`, `eng`) via `tesserocr` | Apache-2.0 (`tesserocr` binding: MIT) |
 | NVIDIA CUDA runtime (`cudart`, `cuBLAS`) | NVIDIA CUDA Toolkit EULA (redistributable components) |
 | `comtypes` / Pillow / `hebrew-num2words` | MIT / MIT-CMU (HPND) / Apache-2.0 |

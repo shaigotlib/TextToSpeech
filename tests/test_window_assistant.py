@@ -23,7 +23,10 @@ from src.voice_listener import (
     log_mel_spectrogram,
     slaney_mel_filters,
 )
+from src.window_actions import WindowActionExecutor, is_risky_action
 from src.window_assistant import (
+    NOTICE_ACTION_CANCELLED,
+    NOTICE_CLARIFY_REQUEST,
     NOTICE_LISTENING,
     NOTICE_NO_IMAGES,
     NOTICE_NO_OPEN_SUBMENU,
@@ -33,6 +36,7 @@ from src.window_assistant import (
     WindowAssistant,
 )
 from src.window_inspector import (
+    WindowControl,
     WindowImage,
     WindowInspector,
     WindowRegion,
@@ -54,6 +58,11 @@ class FakeSelectionItemPattern:
 class FakeValuePattern:
     def __init__(self, value):
         self.CurrentValue = value
+
+
+class FakeTogglePattern:
+    def __init__(self, state):
+        self.CurrentToggleState = state
 
 
 class FakeDocRange:
@@ -709,6 +718,249 @@ class TestServiceWindowHotkeys(unittest.TestCase):
         self.assertIn("New, Open..., Save, Exit", spoken_text)
         svc.on_voice_listen_pressed()
         svc._listen_thread.join(timeout=3.0)
+
+
+class TestWindowActionsAndForms(unittest.TestCase):
+    def make_executor(self, focus_in_editor=False):
+        events = []
+        exec_ = WindowActionExecutor(
+            click_fn=lambda x, y: events.append(("click", x, y)),
+            type_fn=lambda t: events.append(("type", t)),
+            clear_fn=lambda: events.append(("clear",)),
+            focus_check_fn=lambda r: focus_in_editor,
+            foreground_fn=lambda h: events.append(("fg", h)),
+        )
+        return exec_, events
+
+    def sample_form_snapshot(self):
+        return WindowSnapshot(
+            hwnd=500,
+            process_name="chrome.exe",
+            app_name="Google Chrome",
+            title="Contact Form",
+            rect=(0, 0, 1200, 900),
+            regions=[
+                WindowRegion("menu", "top", "Main Menu", ["File", "Edit", "View"],
+                             item_rects=[(10, 10, 50, 30), (60, 10, 100, 30), (110, 10, 150, 30)]),
+                WindowRegion("popup_menu", "top-left", "Open Menu", ["New", "Save as (Ctrl+Shift+S)", "Exit"],
+                             item_rects=[(10, 40, 180, 64), (10, 66, 180, 90), (10, 92, 180, 116)]),
+                WindowRegion("tree", "left", "Navigation Pane", ["Home", "Documents", "Downloads"],
+                             item_rects=[(10, 120, 200, 150), (10, 152, 200, 182), (10, 184, 200, 214)]),
+            ],
+            controls=[
+                WindowControl("menu_item", "File", "top-left", (10, 10, 50, 30), container="Main Menu"),
+                WindowControl("menu_item", "Edit", "top-left", (60, 10, 100, 30), container="Main Menu"),
+                WindowControl("menu_item", "New", "top-left", (10, 40, 180, 64), container="Open Menu"),
+                WindowControl("menu_item", "Save as (Ctrl+Shift+S)", "top-left", (10, 66, 180, 90), container="Open Menu"),
+                WindowControl("menu_item", "Exit", "top-left", (10, 92, 180, 116), container="Open Menu"),
+                WindowControl("tree_item", "Home", "left", (10, 120, 200, 150), container="Navigation Pane"),
+                WindowControl("tree_item", "Documents", "left", (10, 152, 200, 182), container="Navigation Pane"),
+                WindowControl("tree_item", "Downloads", "left", (10, 184, 200, 214), container="Navigation Pane"),
+                WindowControl("input", "Full Name", "center", (300, 160, 700, 195), value="Shai"),
+                WindowControl("input", "Search", "top", (300, 60, 700, 95), value=""),
+                WindowControl("checkbox", "Subscribe", "center", (300, 220, 450, 245), checked=True),
+                WindowControl("editor", "Editor", "center", (300, 280, 900, 600)),
+                WindowControl("link", "Privacy Policy", "bottom", (300, 640, 440, 665)),
+                WindowControl("link", "Terms of Service", "bottom", (460, 640, 620, 665)),
+                WindowControl("button", "Help", "bottom-left", (300, 700, 380, 736)),
+                WindowControl("button", "Save", "bottom", (400, 700, 480, 736)),
+                WindowControl("button", "Submit", "bottom", (500, 700, 600, 736)),
+                WindowControl("button", "Delete", "bottom-right", (620, 700, 720, 736)),
+            ],
+        )
+
+    def test_form_extraction_and_description_includes_clickable_buttons_and_links(self):
+        win = El(50032, "Sign Up - Chrome", (0, 0, 1200, 800), hwnd=55)
+        doc = El(50030, "Sign Up Form", (0, 40, 1200, 760), parent=win)
+        name_box = El(50004, "Full Name", (100, 120, 400, 150), parent=doc, patterns={10002: FakeValuePattern("Alice")})
+        agree = El(50002, "Accept Terms", (100, 170, 260, 196), parent=doc, patterns={10015: FakeTogglePattern(1)})
+        privacy = El(50005, "Privacy Policy", (100, 210, 240, 234), parent=doc)
+        submit = El(50000, "Submit", (100, 260, 200, 296), parent=doc)
+        cancel = El(50000, "Cancel", (220, 260, 320, 296), parent=doc)
+        doc.children = [name_box, agree, privacy, submit, cancel]
+        win.children = [doc]
+
+        backend = UiaBackend(client=FakeUia(None, win), module=FakeUiaModule)
+        inspector = WindowInspector(
+            backend=backend,
+            foreground_info=lambda: (55, "Chrome_WidgetWin_1", "Sign Up - Chrome", "chrome.exe"),
+            capture=lambda hwnd, r: png_bytes(300, 200),
+            window_rect_of=lambda h: (0, 0, 1200, 800),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        snap = inspector.inspect_focused()
+        self.assertEqual([b.name for b in snap.clickable_buttons()], ["Submit", "Cancel"])
+        self.assertEqual([l.name for l in snap.clickable_links()], ["Privacy Policy"])
+        self.assertEqual([f.name for f in snap.form_fields()], ["Full Name", "Accept Terms"])
+
+        # Ctrl+Alt+D overview includes form fields, clickable buttons, and links
+        overview = snap.fallback_overview()
+        self.assertIn("Full Name", overview)
+        self.assertIn("Clickable buttons: Submit, Cancel", overview)
+        self.assertIn("Clickable links: Privacy Policy", overview)
+
+        # Ctrl+Alt+L reading the form describes fields AND clickable buttons
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        form_read = assistant.answer_request(snap, "read the form", "en")
+        self.assertIn("Full Name", form_read)
+        self.assertIn("Accept Terms", form_read)
+        self.assertIn("Clickable buttons: Submit, Cancel", form_read)
+        btns = assistant.answer_request(snap, "what buttons are here?", "en")
+        self.assertIn("Submit, Cancel", btns)
+        links = assistant.answer_request(snap, "list the links", "en")
+        self.assertIn("Privacy Policy", links)
+
+    def test_click_button_link_menu_item_and_select_nav_item(self):
+        exec_, events = self.make_executor()
+        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
+        snap = self.sample_form_snapshot()
+
+        # Open File menu (safe -> clicks immediately)
+        ans1 = assistant.answer_request(snap, "Please open the File menu", "en")
+        self.assertEqual(ans1, "Clicked File.")
+        self.assertIn(("click", 30, 20), events)
+
+        # Select Save As in the File menu (matches Open Menu item with shortcut stripped)
+        events.clear()
+        ans2 = assistant.answer_request(snap, "Select Save as in the File menu", "en")
+        self.assertIn("Selected Save as", ans2)
+        self.assertIn(("click", 95, 78), events)
+
+        # Click the second link
+        events.clear()
+        ans3 = assistant.answer_request(snap, "Click the second link", "en")
+        self.assertEqual(ans3, "Clicked Terms of Service.")
+        self.assertIn(("click", 540, 652), events)
+
+        # Select the third item in the navigation bar
+        events.clear()
+        ans4 = assistant.answer_request(snap, "Select the third item in the navigation bar", "en")
+        self.assertEqual(ans4, "Selected Downloads.")
+        self.assertIn(("click", 105, 199), events)
+
+        # Click Help button
+        events.clear()
+        ans5 = assistant.answer_request(snap, "Click the Help button", "en")
+        self.assertEqual(ans5, "Clicked Help.")
+        self.assertIn(("click", 340, 718), events)
+
+    def test_risky_action_requires_spoken_confirmation_and_supports_yes_and_no(self):
+        exec_, events = self.make_executor()
+        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
+        snap = self.sample_form_snapshot()
+
+        self.assertTrue(is_risky_action("click", WindowControl("button", "Submit")))
+        self.assertTrue(is_risky_action("click", WindowControl("button", "מחק")))
+        self.assertFalse(is_risky_action("click", WindowControl("button", "Help")))
+
+        # 1) Submit asks confirmation, then "yes" clicks it
+        prompt = assistant.answer_request(snap, "Click Submit", "en")
+        self.assertIn("Do you want me to click Submit?", prompt)
+        self.assertEqual(events, [])
+        done = assistant.answer_request(snap, "yes", "en")
+        self.assertEqual(done, "Clicked Submit.")
+        self.assertIn(("click", 550, 718), events)
+
+        # 2) Delete asks confirmation, then "no" cancels cleanly
+        events.clear()
+        prompt2 = assistant.answer_request(snap, "Click Delete", "en")
+        self.assertIn("Do you want me to click Delete?", prompt2)
+        cancelled = assistant.answer_request(snap, "no", "en")
+        self.assertEqual(cancelled, NOTICE_ACTION_CANCELLED["en"])
+        self.assertEqual(events, [])
+
+    def test_write_replace_and_clear_text_in_textbox_and_editor(self):
+        # 1) Write into named text box (clicks to focus, inserts without clearing)
+        exec_, events = self.make_executor(focus_in_editor=False)
+        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
+        snap = self.sample_form_snapshot()
+
+        ans = assistant.answer_request(snap, "Write quarterly budget in the Search box", "en")
+        self.assertEqual(ans, "Wrote quarterly budget in Search.")
+        self.assertIn(("click", 500, 77), events)
+        self.assertIn(("type", "quarterly budget"), events)
+        self.assertNotIn(("clear",), events)
+
+        # 2) Write in already-focused editor preserves cursor (no click!)
+        exec2, events2 = self.make_executor(focus_in_editor=True)
+        assistant2 = WindowAssistant(local_model_getter=lambda: None, action_executor=exec2)
+        ans2 = assistant2.answer_request(snap, "Write hello world in the editor", "en")
+        self.assertEqual(ans2, "Wrote hello world in Editor.")
+        self.assertNotIn("click", [e[0] for e in events2])
+        self.assertIn(("type", "hello world"), events2)
+
+        # 3) Hebrew write in editor
+        events2.clear()
+        ans_he = assistant2.answer_request(snap, "כתוב שלום עולם בעורך", "he")
+        self.assertIn("שלום עולם", ans_he)
+        self.assertIn(("type", "שלום עולם"), events2)
+
+        # 4) Replace non-empty text box asks confirmation, then clears + writes on "yes"
+        events.clear()
+        p_rep = assistant.answer_request(snap, "Replace text in Full Name with Jane Doe", "en")
+        self.assertIn("Do you want me to replace the text in Full Name?", p_rep)
+        self.assertEqual(events, [])
+        done_rep = assistant.answer_request(snap, "yes", "en")
+        self.assertEqual(done_rep, "Replaced the text in Full Name.")
+        self.assertIn(("clear",), events)
+        self.assertIn(("type", "Jane Doe"), events)
+
+        # 5) Clear editor asks confirmation, then clears on "yes"
+        events.clear()
+        p_clr = assistant.answer_request(snap, "Clear the editor", "en")
+        self.assertIn("Do you want me to clear Editor?", p_clr)
+        done_clr = assistant.answer_request(snap, "yes", "en")
+        self.assertEqual(done_clr, "Cleared Editor.")
+        self.assertIn(("clear",), events)
+
+    def test_clarification_on_missing_text_ambiguous_target_and_unclear_request(self):
+        exec_, events = self.make_executor()
+        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
+        snap = self.sample_form_snapshot()
+
+        # 1) Write command missing text -> asks what to write -> next utterance types it!
+        ask = assistant.answer_request(snap, "Write in the Search box", "en")
+        self.assertIn("What text would you like me to write in Search?", ask)
+        done = assistant.answer_request(snap, "annual report", "en")
+        self.assertEqual(done, "Wrote annual report in Search.")
+        self.assertIn(("type", "annual report"), events)
+
+        # 2) Ambiguous generic target ("Click the button") -> lists options -> follow-up picks one!
+        events.clear()
+        ask2 = assistant.answer_request(snap, "Click the button", "en")
+        self.assertIn("clarify", ask2.lower())
+        self.assertIn("Help", ask2)
+        done2 = assistant.answer_request(snap, "the first one", "en")
+        self.assertEqual(done2, "Clicked Help.")
+        self.assertIn(("click", 340, 718), events)
+
+        # 3) Unclear / unrecognized utterance asks for clarification instead of silent failure
+        unclear = assistant.answer_request(snap, "do that thing over there", "en")
+        self.assertEqual(unclear, NOTICE_CLARIFY_REQUEST["en"])
+        unclear_he = assistant.answer_request(snap, "תעשה את הדבר ההוא", "he")
+        self.assertEqual(unclear_he, NOTICE_CLARIFY_REQUEST["he"])
+
+    def test_ctrl_alt_l_multiple_toggles_1_3_5_work_and_reset_session(self):
+        svc_test = TestServiceWindowHotkeys()
+        listener = mock.MagicMock()
+        listener.is_available.return_value = True
+
+        def wait_until_stopped(stop_event, hint_language="en", silence_timeout_s=30.0):
+            stop_event.wait(timeout=3.0)
+            return ListenResult("stopped")
+
+        listener.listen_once.side_effect = wait_until_stopped
+        svc, engine = svc_test.make_service(kb="en", listener=listener)
+
+        # 1st (ON), 2nd (OFF), 3rd (ON), 4th (OFF), 5th (ON), 6th (OFF)
+        for cycle in range(3):
+            svc.on_voice_listen_pressed()  # odd press -> ON
+            self.assertTrue(svc.is_listening(), f"cycle {cycle} odd press should enable listening")
+            svc.window_assistant._pending_action = object()  # simulate stale confirmation
+            svc.on_voice_listen_pressed()  # even press -> OFF
+            svc._listen_thread.join(timeout=3.0)
+            self.assertFalse(svc.is_listening(), f"cycle {cycle} even press should stop listening")
+            self.assertIsNone(svc.window_assistant._pending_action)
 
 
 class TestVoiceComponentManifest(unittest.TestCase):

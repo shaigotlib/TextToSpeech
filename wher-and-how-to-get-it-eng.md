@@ -49,8 +49,8 @@ It then deploys to `%LOCALAPPDATA%\ReadAloudTTS`, configures auto-start on login
 | :--- | :--- |
 | **`Ctrl + Alt + R`** | **Read aloud** selected text (and inline images) / **Stop** ongoing speech. With nothing selected: reads a **picture** or **unselectable UI element** (button, dropdown, tab, label) under the mouse pointer, or a `Win + Shift + S` screenshot from the last minute. |
 | **`Ctrl + Alt + T`** | **Translate and read** selected text (or an unselectable UI element / picture under the pointer) into your **current keyboard language** / **Stop** ongoing speech. |
-| **`Ctrl + Alt + D`** | **Describe focused window** at a high level in your keyboard language (regions, counts, selected items, images). |
-| **`Ctrl + Alt + L`** | **Listen for verbal requests** about the focused window (says *"Listening."* / *"מקשיב."* on start; reads specific parts, describes images, or answers strictly from the window; pressing again or 30 s of silence says *"Stop listening."* / *"מפסיק להקשיב."* and stops). |
+| **`Ctrl + Alt + D`** | **Describe focused window** at a high level in your keyboard language (regions, counts, selected items, form fields, clickable buttons/links, images). |
+| **`Ctrl + Alt + L`** | **Listen for verbal requests** about the focused window (says *"Listening."* / *"מקשיב."* on start; reads text/forms/buttons/submenus, **clicks/selects** buttons/links/menu/list items, **writes/edits** text in text boxes or editors, describes images, asks confirmation for risky actions and clarifies when unclear; pressing again or 30 s silence says *"Stop listening."* / *"מפסיק להקשיב."*). |
 | **`Ctrl + Alt + Space`** | **Pause / Resume** speech. |
 | **`Ctrl + Alt + Up` / `Down`** | **Speed up / Slow down** speech rate (`+1` / `-1`). |
 | **`Ctrl + Alt + Right` / `Left`** | **Skip forward / Move back** one word (active while reading; rapid clicks accumulate). |
@@ -63,7 +63,7 @@ It then deploys to `%LOCALAPPDATA%\ReadAloudTTS`, configures auto-start on login
 - **Translate (`Ctrl + Alt + T`):** Switch your keyboard to the language you want to **hear** (Hebrew layout → Hebrew; any other layout → English). Text already in that language is read as-is; press `Ctrl + Alt + T` again to stop.
 - **Unselectable UI elements:** Hover over buttons, dropdowns, tabs, or `user-select: none` badges with nothing selected and press `Ctrl + Alt + R` (read) or `Ctrl + Alt + T` (translate).
 - **Images & diagrams:** Works inline in Word, Outlook, Chrome, Edge, Teams, and PDFs; point at any visible image (including tall diagrams or standalone `.png` tabs), or use `Win + Shift + S` and press `Ctrl + Alt + R` / `Ctrl + Alt + T` within 60 seconds.
-- **Focused window & voice requests (`Ctrl + Alt + D`, `Ctrl + Alt + L`):** Press `Ctrl + Alt + D` for a high-level layout summary in your keyboard language. Press `Ctrl + Alt + L` (*"Listening."* / *"מקשיב."*) to ask for specific paragraphs, File Explorer navigation/file items, open dropdown submenus (open the menu after starting `Ctrl + Alt + L`), or image descriptions strictly from the focused window; press again or stay silent 30 s to stop (*"Stop listening."* / *"מפסיק להקשיב."*).
+- **Focused window & voice actions (`Ctrl + Alt + D`, `Ctrl + Alt + L`):** Press `Ctrl + Alt + D` for a high-level layout summary (including form fields and clickable buttons/links). Press `Ctrl + Alt + L` (*"Listening."* / *"מקשיב."*) to read paragraphs/forms/submenus, click buttons/links/menu items, select navigation/list items, or write/edit text in text boxes or editors (risky/submit clicks and clear/replace ask *"yes/no"* confirmation); press again or stay silent 30 s to stop (*"Stop listening."* / *"מפסיק להקשיב."*).
 - **Start / Stop / Uninstall:** Use **`start.bat`**, **`stop.bat`**, or **`uninstall.bat`** in `%LOCALAPPDATA%\ReadAloudTTS`. Uninstall cleanly removes everything the installer added (models, settings, autostart shortcut, added pip packages) and never removes Python.
 
 ---

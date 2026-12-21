@@ -44,15 +44,21 @@ from src.screen_images import (
     window_rect,
 )
 
+UIA_CHECKBOX = 50002
+UIA_COMBO_BOX = 50003
+UIA_HYPERLINK = 50005
 UIA_LIST = 50008
 UIA_MENU = 50009
 UIA_MENU_BAR = 50010
+UIA_RADIO_BUTTON = 50013
 UIA_TAB = 50018
 UIA_TOOLBAR = 50021
 UIA_TREE = 50023
 UIA_DATA_GRID = 50028
 UIA_DATA_ITEM = 50029
+UIA_SPLIT_BUTTON = 50031
 UIA_TABLE = 50036
+UIA_TOGGLE_PATTERN = 10015
 UIA_CONTROL_TYPE_PROP = 30003
 UIA_TREE_SCOPE_SUBTREE = 4
 
@@ -62,6 +68,8 @@ MAX_REGION_ITEMS = 60
 MAX_DOC_CHARS = 40_000
 MAX_PARAGRAPHS = 150
 MAX_WINDOW_IMAGES = 12
+MAX_WINDOW_CONTROLS = 120
+_WINDOW_CHROME_BUTTONS = frozenset({"minimize", "maximize", "restore", "restore down"})
 
 FRIENDLY_APPS = {
     "notepad": "Notepad",
@@ -151,12 +159,13 @@ def split_paragraphs(text: str, max_paragraphs: int = MAX_PARAGRAPHS) -> List[st
 
 @dataclass
 class WindowRegion:
-    kind: str  # menu, toolbar, tabs, list, tree, editor, document, status
+    kind: str  # menu, popup_menu, toolbar, tabs, list, tree, editor, document, status
     position: str  # top, left, center, right, bottom, ...
     name: str = ""
     items: List[str] = field(default_factory=list)
     selected: str = ""
     rect: Rect = (0, 0, 0, 0)
+    item_rects: List[Rect] = field(default_factory=list)
 
     def label(self) -> str:
         if self.name:
@@ -172,6 +181,20 @@ class WindowRegion:
             "document": "document area",
             "status": "status bar",
         }.get(self.kind, self.kind)
+
+
+@dataclass
+class WindowControl:
+    """An interactive / clickable / editable UI control inside the focused window."""
+
+    kind: str  # button, link, menu_item, input, editor, checkbox, radio, combobox, tab, list_item, tree_item
+    name: str
+    position: str = "center"
+    rect: Rect = (0, 0, 0, 0)
+    value: str = ""
+    enabled: bool = True
+    checked: Optional[bool] = None
+    container: str = ""  # e.g. "Open Menu", "Main Menu", "Navigation Pane", "Form"
 
 
 @dataclass
@@ -196,13 +219,26 @@ class WindowSnapshot:
     paragraphs: List[str] = field(default_factory=list)
     images: List[WindowImage] = field(default_factory=list)
     screenshot: Optional[bytes] = None
+    controls: List[WindowControl] = field(default_factory=list)
 
     @property
     def full_text(self) -> str:
         return "\n\n".join(self.paragraphs)
 
     def has_content(self) -> bool:
-        return bool(self.title or self.regions or self.paragraphs or self.images or self.screenshot)
+        return bool(self.title or self.regions or self.paragraphs or self.images or self.controls or self.screenshot)
+
+    def clickable_buttons(self) -> List[WindowControl]:
+        return [
+            c for c in self.controls
+            if c.kind == "button" and c.name and c.name.strip().lower() not in _WINDOW_CHROME_BUTTONS
+        ]
+
+    def clickable_links(self) -> List[WindowControl]:
+        return [c for c in self.controls if c.kind == "link" and c.name]
+
+    def form_fields(self) -> List[WindowControl]:
+        return [c for c in self.controls if c.kind in ("input", "checkbox", "radio", "combobox")]
 
     def summary_context(self, max_chars: int = 6000) -> str:
         """Structured, strictly focused-window facts for LLM prompts (Ctrl+Alt+D and Ctrl+Alt+L)."""
@@ -221,6 +257,28 @@ class WindowSnapshot:
                     extra = f" (+{len(r.items) - 25} more)" if len(r.items) > 25 else ""
                     bits.append(f"items ({len(r.items)}): {shown}{extra}")
                 lines.append("  " + "; ".join(bits))
+        fields = self.form_fields()
+        if fields:
+            lines.append(f"Form fields ({len(fields)} total):")
+            for idx, f in enumerate(fields[:20], 1):
+                state = ""
+                if f.checked is not None:
+                    state = " [checked]" if f.checked else " [unchecked]"
+                elif f.value:
+                    val = f.value if len(f.value) <= 60 else f.value[:57] + "..."
+                    state = f" = '{val}'"
+                lines.append(f"  {idx}. [{f.position}] {f.name or f.kind} ({f.kind}){state}")
+        buttons = self.clickable_buttons()
+        if buttons:
+            shown_btns = ", ".join(
+                f"{b.name} [{b.position}]" + (" (disabled)" if not b.enabled else "")
+                for b in buttons[:20]
+            )
+            lines.append(f"Clickable buttons ({len(buttons)} total): {shown_btns}")
+        links = self.clickable_links()
+        if links:
+            shown_links = ", ".join(f"{i}. {l.name}" for i, l in enumerate(links[:20], 1))
+            lines.append(f"Clickable links ({len(links)} total): {shown_links}")
         if self.paragraphs:
             lines.append(f"Text paragraphs ({len(self.paragraphs)} total):")
             for idx, p in enumerate(self.paragraphs[:20], 1):
@@ -238,10 +296,11 @@ class WindowSnapshot:
 
     def fallback_overview(self) -> str:
         """High-level spoken description in English built purely from UIA (when Qwen3.5-4B is
-        not installed). Includes clear region keywords for follow-up Ctrl+Alt+L requests."""
+        not installed). Includes clear region keywords, form fields, links, and clickable buttons
+        usable for follow-up Ctrl+Alt+L requests."""
         parts: List[str] = []
         title_note = f", titled {self.title}" if self.title and self.app_name.lower() not in self.title.lower() else ""
-        if self.paragraphs and not [r for r in self.regions if r.kind in ("list", "tree", "menu", "toolbar")]:
+        if self.paragraphs and not [r for r in self.regions if r.kind in ("list", "tree", "menu", "popup_menu", "toolbar")]:
             n = len(self.paragraphs)
             noun = "paragraph" if n == 1 else "paragraphs"
             parts.append(f"The focused window is {self.app_name}{title_note}, containing {n} {noun} of text.")
@@ -260,6 +319,18 @@ class WindowSnapshot:
             if self.paragraphs:
                 n = len(self.paragraphs)
                 parts.append(f"The window contains {n} paragraph{'s' if n != 1 else ''} of text.")
+        fields = self.form_fields()
+        if fields:
+            field_names = ", ".join(f.name or f.kind for f in fields[:8])
+            parts.append(f"There {'is' if len(fields) == 1 else 'are'} {len(fields)} form field{'s' if len(fields) != 1 else ''}: {field_names}.")
+        buttons = [b for b in self.clickable_buttons() if b.enabled]
+        if buttons:
+            btn_names = ", ".join(b.name for b in buttons[:10])
+            parts.append(f"Clickable buttons: {btn_names}.")
+        links = self.clickable_links()
+        if links:
+            link_names = ", ".join(l.name for l in links[:6])
+            parts.append(f"Clickable links: {link_names}.")
         if self.images:
             n = len(self.images)
             locs = ", ".join(f"image {im.index} at the {im.position}" for im in self.images[:3])
@@ -324,12 +395,13 @@ class WindowInspector:
         regions: List[WindowRegion] = []
         paragraphs: List[str] = []
         images: List[WindowImage] = []
+        controls: List[WindowControl] = []
 
         try:
             with per_monitor_dpi():
                 win_r = self._window_rect(hwnd) or (0, 0, 0, 0)
                 if self.available():
-                    regions, paragraphs, images = self._inspect_uia(hwnd, win_r)
+                    regions, paragraphs, images, controls = self._inspect_uia(hwnd, win_r)
                 if include_screenshot and width(win_r) >= MIN_EDGE and height(win_r) >= MIN_EDGE:
                     vis = visible_rect(win_r, None, self._monitors(), min_fraction=0.1) or win_r
                     has_popup = any(r.kind == "popup_menu" for r in regions)
@@ -356,6 +428,7 @@ class WindowInspector:
             paragraphs=paragraphs,
             images=images,
             screenshot=screenshot,
+            controls=controls,
         )
 
     # ------------------------------------------------------------------ UIA walk
@@ -421,6 +494,27 @@ class WindowInspector:
                 break
         return ""
 
+    @staticmethod
+    def _is_enabled(el) -> bool:
+        try:
+            val = getattr(el, "CurrentIsEnabled", True)
+            return bool(val) if val is not None else True
+        except Exception:
+            return True
+
+    @staticmethod
+    def _toggle_state(el, UIA) -> Optional[bool]:
+        try:
+            p = el.GetCurrentPattern(UIA_TOGGLE_PATTERN)
+            if not p:
+                return None
+            iface = getattr(UIA, "IUIAutomationTogglePattern", None)
+            tp = p.QueryInterface(iface) if iface is not None and hasattr(p, "QueryInterface") else p
+            st = getattr(tp, "CurrentToggleState", None)
+            return None if st is None else bool(int(st) == 1)
+        except Exception:
+            return None
+
     def _collect_container_items(
         self,
         root,
@@ -429,10 +523,11 @@ class WindowInspector:
         item_types: Tuple[int, ...],
         recurse_items: bool = False,
         max_depth: Optional[int] = None,
-    ) -> Tuple[List[str], str]:
+    ) -> Tuple[List[str], str, List[Rect]]:
         if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
-            return [], ""
+            return [], "", []
         items: List[str] = []
+        rects: List[Rect] = []
         selected = ""
         visited = 0
         depth_limit = max_depth if max_depth is not None else (10 if recurse_items else 4)
@@ -458,7 +553,12 @@ class WindowInspector:
                     if not offscreen:
                         label = name or self._first_child_label(child, walker)
                         if label:
+                            try:
+                                r = self.backend._rect(child)
+                            except Exception:
+                                r = (0, 0, 0, 0)
                             items.append(label)
+                            rects.append(r)
                             if not selected and self._is_selected(child, UIA):
                                 selected = label
                     if recurse_items:
@@ -473,7 +573,7 @@ class WindowInspector:
                     break
 
         walk(root, 1)
-        return items, selected
+        return items, selected, rects
 
     @staticmethod
     def _clean_menu_label(raw: str) -> str:
@@ -531,10 +631,11 @@ class WindowInspector:
         except Exception:
             return []
 
-    def _collect_menu_items_deep(self, root, uia, walker, UIA) -> Tuple[List[str], str]:
-        """Collect all visible menu items inside a popup menu or WinUI3 PopupWindowSiteBridge
-        regardless of nesting depth (FindAll subtree first, deep walker fallback)."""
+    def _collect_menu_items_deep(self, root, uia, walker, UIA) -> Tuple[List[str], str, List[Rect]]:
+        """Collect all visible menu items (with bounding rects) inside a popup menu or WinUI3
+        PopupWindowSiteBridge regardless of nesting depth (FindAll subtree first, deep walker fallback)."""
         items: List[str] = []
+        rects: List[Rect] = []
         selected = ""
         if hasattr(uia, "CreatePropertyCondition") and hasattr(root, "FindAll"):
             try:
@@ -550,27 +651,33 @@ class WindowInspector:
                         lbl = self._clean_menu_label(raw_name) or self._clean_menu_label(
                             self._first_child_label(el, walker)
                         )
+                        r = self.backend._rect(el)
                     except Exception:
-                        lbl = ""
+                        lbl, r = "", (0, 0, 0, 0)
                     if lbl:
                         items.append(lbl)
+                        rects.append(r)
                         if not selected and self._is_selected(el, UIA):
                             selected = lbl
                         if len(items) >= MAX_REGION_ITEMS:
                             break
             except Exception:
-                items = []
+                items, rects = [], []
         if not items:
-            raw_items, raw_sel = self._collect_container_items(
+            raw_items, raw_sel, raw_rects = self._collect_container_items(
                 root,
                 walker,
                 UIA,
                 (UIA_MENU_ITEM, UIA_BUTTON, UIA_LIST_ITEM),
                 max_depth=12,
             )
-            items = [self._clean_menu_label(it) for it in raw_items if self._clean_menu_label(it)]
+            for it, rc in zip(raw_items, raw_rects):
+                cl = self._clean_menu_label(it)
+                if cl:
+                    items.append(cl)
+                    rects.append(rc)
             selected = self._clean_menu_label(raw_sel) if raw_sel else ""
-        return items, selected
+        return items, selected, rects
 
     def _collect_open_popup_menus(self, hwnd: int, top, win_r: Rect, uia, walker, UIA) -> List[WindowRegion]:
         """Detect currently open popup / dropdown / submenu overlays belonging to the focused
@@ -583,8 +690,14 @@ class WindowInspector:
         popups: List[WindowRegion] = []
         seen_keys = set()
 
-        def add_popup(items: List[str], name: str, sel: str, rect: Rect, source: str) -> None:
-            clean = [self._clean_menu_label(it) for it in items if self._clean_menu_label(it)]
+        def add_popup(items: List[str], item_rects: List[Rect], name: str, sel: str, rect: Rect, source: str) -> None:
+            clean: List[str] = []
+            clean_rects: List[Rect] = []
+            for idx_it, it in enumerate(items):
+                cl = self._clean_menu_label(it)
+                if cl:
+                    clean.append(cl)
+                    clean_rects.append(item_rects[idx_it] if idx_it < len(item_rects) else (0, 0, 0, 0))
             if not clean:
                 return
             key = tuple(clean)
@@ -600,6 +713,7 @@ class WindowInspector:
                     items=clean,
                     selected=self._clean_menu_label(sel) if sel else "",
                     rect=rect,
+                    item_rects=clean_rects,
                 )
             )
             logging.info(f"Detected open popup menu ({len(clean)} items via {source}): {clean[:6]}")
@@ -644,6 +758,7 @@ class WindowInspector:
             # 1) Visible floating popup windows of the focused process (Z-order: topmost first)
             for ph, cls in candidates[:6]:
                 items: List[str] = []
+                item_rects: List[Rect] = []
                 sel = ""
                 name = ""
                 r: Rect = (0, 0, 0, 0)
@@ -652,18 +767,19 @@ class WindowInspector:
                     if pel:
                         name = self._clean(getattr(pel, "CurrentName", ""))
                         r = self.backend._rect(pel)
-                        items, sel = self._collect_menu_items_deep(pel, uia, walker, UIA)
+                        items, sel, item_rects = self._collect_menu_items_deep(pel, uia, walker, UIA)
                 except Exception:
                     pass
                 if not items and cls == "#32768":
                     items = self._read_win32_popup_menu_items(ph)
+                    item_rects = [(0, 0, 0, 0)] * len(items)
                 if items:
                     if width(r) == 0 or height(r) == 0:
                         try:
                             r = self._window_rect(ph) or (0, 0, 0, 0)
                         except Exception:
                             pass
-                    add_popup(items, name if name and name != "Pop-upHost" else "Open Menu", sel, r, f"window:{cls}")
+                    add_popup(items, item_rects, name if name and name != "Pop-upHost" else "Open Menu", sel, r, f"window:{cls}")
         except Exception:
             pass
 
@@ -683,9 +799,9 @@ class WindowInspector:
                         mr = self.backend._rect(mel)
                     except Exception:
                         mname, mr = "", (0, 0, 0, 0)
-                    mitems, msel = self._collect_menu_items_deep(mel, uia, walker, UIA)
+                    mitems, msel, mrects = self._collect_menu_items_deep(mel, uia, walker, UIA)
                     if mitems:
-                        add_popup(mitems, mname or "Open Menu", msel, mr, "subtree:UIA_MENU")
+                        add_popup(mitems, mrects, mname or "Open Menu", msel, mr, "subtree:UIA_MENU")
             except Exception:
                 pass
 
@@ -713,30 +829,30 @@ class WindowInspector:
                     if ctype == UIA_MENU and not off and (not target_pid or cpid == target_pid):
                         mname = self._clean(getattr(cur, "CurrentName", ""))
                         mr = self.backend._rect(cur)
-                        mitems, msel = self._collect_menu_items_deep(cur, uia, walker, UIA)
+                        mitems, msel, mrects = self._collect_menu_items_deep(cur, uia, walker, UIA)
                         if mitems:
-                            add_popup(mitems, mname or "Open Menu", msel, mr, "focused:UIA_MENU")
+                            add_popup(mitems, mrects, mname or "Open Menu", msel, mr, "focused:UIA_MENU")
                         menu_item_parent = None
                         break
                     if started_on_menu_item and hop == 1 and not off and (not target_pid or cpid == target_pid):
                         menu_item_parent = cur
                     cur = walker.GetParentElement(cur)
                 if menu_item_parent is not None and not popups:
-                    mitems, msel = self._collect_menu_items_deep(menu_item_parent, uia, walker, UIA)
+                    mitems, msel, mrects = self._collect_menu_items_deep(menu_item_parent, uia, walker, UIA)
                     if len(mitems) >= 2:
                         mname = self._clean(getattr(menu_item_parent, "CurrentName", ""))
                         mr = self.backend._rect(menu_item_parent)
-                        add_popup(mitems, mname or "Open Menu", msel, mr, "focused:menu_parent")
+                        add_popup(mitems, mrects, mname or "Open Menu", msel, mr, "focused:menu_parent")
             except Exception:
                 pass
 
         return popups
 
-    def _extract_win32_editor_text(self, hwnd: int) -> str:
+    def _extract_win32_editor_text(self, hwnd: int) -> Tuple[str, Rect]:
         """Fallback for Win32 custom editors (e.g. Notepad++ Scintilla) that do not expose
         UIA TextPattern/ValuePattern, using cross-process SendMessageTimeoutW(WM_GETTEXT)."""
         if self._foreground_info is not None:
-            return ""
+            return "", (0, 0, 0, 0)
         try:
             import ctypes
             import ctypes.wintypes as wt
@@ -765,7 +881,14 @@ class WindowInspector:
             send_timeout.restype = wt.LPARAM
             SMTO_ABORTIFHUNG = 0x0002
             best = ""
+            best_rect: Rect = (0, 0, 0, 0)
             for eh in editors[:6]:
+                try:
+                    er = tuple(win32gui.GetWindowRect(eh))
+                except Exception:
+                    er = (0, 0, 0, 0)
+                if width(best_rect) == 0 and width(er) > 0:
+                    best_rect = er
                 length = ctypes.c_size_t(0)
                 ok = send_timeout(
                     wt.HWND(eh),
@@ -793,15 +916,19 @@ class WindowInspector:
                 )
                 if ok2 and len(buf.value.strip()) > len(best):
                     best = buf.value
-            return best
+                    if width(er) > 0:
+                        best_rect = er
+            return best, best_rect
         except Exception:
-            return ""
+            return "", (0, 0, 0, 0)
 
-    def _inspect_uia(self, hwnd: int, win_r: Rect) -> Tuple[List[WindowRegion], List[str], List[WindowImage]]:
+    def _inspect_uia(
+        self, hwnd: int, win_r: Rect
+    ) -> Tuple[List[WindowRegion], List[str], List[WindowImage], List[WindowControl]]:
         uia, UIA = self.backend._client()
         top = uia.ElementFromHandle(hwnd)
         if not top:
-            return [], [], []
+            return [], [], [], []
         if width(win_r) == 0 or height(win_r) == 0:
             try:
                 win_r = self.backend._rect(top)
@@ -809,14 +936,39 @@ class WindowInspector:
                 pass
         walker = uia.RawViewWalker
         if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
-            return [], [], []
+            return [], [], [], []
 
         regions: List[WindowRegion] = self._collect_open_popup_menus(hwnd, top, win_r, uia, walker, UIA)
         seen_popup_keys = {tuple(r.items) for r in regions if r.kind == "popup_menu" and r.items}
         doc_texts: List[str] = []
         loose_texts: List[str] = []
         images: List[WindowImage] = []
+        controls: List[WindowControl] = []
         visited = 0
+
+        def add_control(ctrl: WindowControl) -> None:
+            if len(controls) < MAX_WINDOW_CONTROLS:
+                controls.append(ctrl)
+
+        def add_region_controls(reg: WindowRegion) -> None:
+            item_kind = {
+                "popup_menu": "menu_item",
+                "menu": "menu_item",
+                "toolbar": "button",
+                "tabs": "tab",
+                "list": "list_item",
+                "tree": "tree_item",
+            }.get(reg.kind)
+            if not item_kind:
+                return
+            container = "Open Menu" if reg.kind == "popup_menu" else (reg.name or reg.label())
+            for idx_it, label in enumerate(reg.items):
+                ir = reg.item_rects[idx_it] if idx_it < len(reg.item_rects) else reg.rect
+                pos_it = spatial_position(ir, win_r) if width(ir) > 0 and height(ir) > 0 else reg.position
+                add_control(WindowControl(kind=item_kind, name=label, position=pos_it, rect=ir, container=container))
+
+        for pr in regions:
+            add_region_controls(pr)
 
         CONTAINER_KINDS = {
             UIA_MENU_BAR: ("menu", (UIA_MENU_ITEM, UIA_BUTTON), False),
@@ -852,28 +1004,36 @@ class WindowInspector:
                     pos = spatial_position(r, win_r)
                     if ctype in CONTAINER_KINDS:
                         kind, item_types, recurse_items = CONTAINER_KINDS[ctype]
-                        items, sel = self._collect_container_items(
+                        items, sel, item_rects = self._collect_container_items(
                             child, walker, UIA, item_types, recurse_items=recurse_items
                         )
                         if kind == "menu" and name.lower() == "system" and items == ["System"]:
                             pass  # ignore the trivial Win32 top-left window icon menu
                         elif items or name:
                             if kind == "popup_menu":
-                                items = [self._clean_menu_label(it) for it in items if self._clean_menu_label(it)]
+                                clean_items: List[str] = []
+                                clean_rects: List[Rect] = []
+                                for it, rc in zip(items, item_rects):
+                                    cl = self._clean_menu_label(it)
+                                    if cl:
+                                        clean_items.append(cl)
+                                        clean_rects.append(rc)
                                 sel = self._clean_menu_label(sel) if sel else ""
-                                if not items or tuple(items) in seen_popup_keys:
-                                    items = []
-                                else:
-                                    seen_popup_keys.add(tuple(items))
-                                    regions.insert(
-                                        0,
-                                        WindowRegion(
-                                            kind=kind, position=pos, name=name or "Open Menu",
-                                            items=items, selected=sel, rect=r,
-                                        ),
+                                if clean_items and tuple(clean_items) not in seen_popup_keys:
+                                    seen_popup_keys.add(tuple(clean_items))
+                                    reg = WindowRegion(
+                                        kind=kind, position=pos, name=name or "Open Menu",
+                                        items=clean_items, selected=sel, rect=r, item_rects=clean_rects,
                                     )
+                                    regions.insert(0, reg)
+                                    add_region_controls(reg)
                             else:
-                                regions.append(WindowRegion(kind=kind, position=pos, name=name, items=items, selected=sel, rect=r))
+                                reg = WindowRegion(
+                                    kind=kind, position=pos, name=name, items=items,
+                                    selected=sel, rect=r, item_rects=item_rects,
+                                )
+                                regions.append(reg)
+                                add_region_controls(reg)
                     elif ctype in (UIA_DOCUMENT, UIA_EDIT):
                         txt = self._extract_text_of(child, UIA)
                         if txt:
@@ -882,8 +1042,73 @@ class WindowInspector:
                             kind="editor" if ctype == UIA_EDIT else "document",
                             position=pos, name=name, rect=r,
                         ))
+                        # Classify small/single-line Edit controls as form inputs and large editors as editors
+                        is_multiline_editor = ctype == UIA_DOCUMENT or (height(r) >= 140 and width(r) >= 260)
+                        add_control(
+                            WindowControl(
+                                kind="editor" if is_multiline_editor else "input",
+                                name=name or ("Editor" if is_multiline_editor else "Text box"),
+                                position=pos,
+                                rect=r,
+                                value=(txt[:120] if (txt and not is_multiline_editor) else ""),
+                                enabled=self._is_enabled(child),
+                            )
+                        )
                         if ctype == UIA_DOCUMENT:
-                            walk(child, depth + 1)  # inspect images and sub-regions inside web/doc views
+                            walk(child, depth + 1)  # inspect images, buttons, links, and form fields inside web/doc views
+                    elif ctype in (UIA_BUTTON, UIA_SPLIT_BUTTON):
+                        lbl = name or self._first_child_label(child, walker)
+                        if lbl:
+                            add_control(
+                                WindowControl(
+                                    kind="button", name=lbl, position=pos, rect=r, enabled=self._is_enabled(child)
+                                )
+                            )
+                    elif ctype == UIA_HYPERLINK:
+                        lbl = name or self._first_child_label(child, walker)
+                        if lbl:
+                            add_control(
+                                WindowControl(
+                                    kind="link", name=lbl, position=pos, rect=r, enabled=self._is_enabled(child)
+                                )
+                            )
+                    elif ctype == UIA_CHECKBOX:
+                        lbl = name or self._first_child_label(child, walker)
+                        add_control(
+                            WindowControl(
+                                kind="checkbox",
+                                name=lbl or "Checkbox",
+                                position=pos,
+                                rect=r,
+                                enabled=self._is_enabled(child),
+                                checked=self._toggle_state(child, UIA),
+                            )
+                        )
+                    elif ctype == UIA_RADIO_BUTTON:
+                        lbl = name or self._first_child_label(child, walker)
+                        add_control(
+                            WindowControl(
+                                kind="radio",
+                                name=lbl or "Option",
+                                position=pos,
+                                rect=r,
+                                enabled=self._is_enabled(child),
+                                checked=self._is_selected(child, UIA),
+                            )
+                        )
+                    elif ctype == UIA_COMBO_BOX:
+                        lbl = name or self._first_child_label(child, walker)
+                        val = self._clean(self._extract_text_of(child, UIA))
+                        add_control(
+                            WindowControl(
+                                kind="combobox",
+                                name=lbl or "Dropdown",
+                                position=pos,
+                                rect=r,
+                                value=val[:120],
+                                enabled=self._is_enabled(child),
+                            )
+                        )
                     elif ctype == UIA_IMAGE and len(images) < MAX_WINDOW_IMAGES:
                         if width(r) >= MIN_EDGE and height(r) >= MIN_EDGE:
                             simg = ScreenImage(name=name, rect=r, offscreen=False, hwnd=hwnd,
@@ -902,9 +1127,18 @@ class WindowInspector:
         walk(top, 1)
 
         if not doc_texts:
-            win32_txt = self._extract_win32_editor_text(hwnd)
+            win32_txt, win32_rect = self._extract_win32_editor_text(hwnd)
             if win32_txt:
                 doc_texts.append(win32_txt)
+            if width(win32_rect) > 0 and not any(c.kind == "editor" for c in controls):
+                add_control(
+                    WindowControl(
+                        kind="editor",
+                        name="Editor",
+                        position=spatial_position(win32_rect, win_r),
+                        rect=win32_rect,
+                    )
+                )
 
         paragraphs: List[str] = []
         if doc_texts:
@@ -924,4 +1158,4 @@ class WindowInspector:
                     if len(paragraphs) >= MAX_PARAGRAPHS:
                         break
 
-        return regions, paragraphs, images
+        return regions, paragraphs, images, controls

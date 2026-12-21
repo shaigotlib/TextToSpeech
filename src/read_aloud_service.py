@@ -872,6 +872,8 @@ class ReadAloudService:
             self.engine.say_notice(NOTICE_NO_FOCUSED_WINDOW[kb_lang])
             return
         self._last_window_snapshot = snapshot
+        if self._window_assistant is not None and hasattr(self._window_assistant, "reset_session"):
+            self._window_assistant.reset_session()
         stream = self.engine.start_stream()
         self._current_doc = None
         self._enable_navigation_hotkeys()
@@ -903,6 +905,8 @@ class ReadAloudService:
             ev.set()
         if was_listening:
             self.engine.stop()
+            if self._window_assistant is not None and hasattr(self._window_assistant, "reset_session"):
+                self._window_assistant.reset_session()
             logging.info("Ctrl+Alt+L: voice listening stopped.")
 
     def on_voice_listen_pressed(self) -> None:
@@ -938,6 +942,8 @@ class ReadAloudService:
             self.engine.say_notice(NOTICE_NO_FOCUSED_WINDOW[notice_lang])
             return
         self._last_window_snapshot = snapshot
+        if self._window_assistant is not None and hasattr(self._window_assistant, "reset_session"):
+            self._window_assistant.reset_session()
 
         stop_event = threading.Event()
         with self._listen_lock:
@@ -1078,6 +1084,8 @@ class ReadAloudService:
             logging.error(f"Ctrl+Alt+L listen loop failed: {e!r}")
         finally:
             cue_stop()
+            if self._window_assistant is not None and hasattr(self._window_assistant, "reset_session"):
+                self._window_assistant.reset_session()
             with self._listen_lock:
                 if self._listen_stop is stop_event:
                     self._listening = False

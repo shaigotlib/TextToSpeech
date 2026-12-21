@@ -187,6 +187,27 @@ _HE_WRITE_HERE_RE = re.compile(
     r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?כתוב|הקלד|ת?קליד)\s+(.+?)\s*\.?$",
     re.I,
 )
+_EN_OPEN_WITH_FILE_RE = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?open\s+(.+?)\s+(?:with|using)\s+(.+?)\s*\.?$",
+    re.I,
+)
+_EN_OPEN_WITH_SELECTED_RE = re.compile(
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?open\s+(?:with|using)\s+(.+?)\s*\.?$",
+    re.I,
+)
+_HE_OPEN_WITH_FILE_RE = re.compile(
+    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?פתח|פתח)\s+(?:את\s+)?(.+?)\s+(?:עם|באמצעות)\s+(.+?)\s*\.?$",
+    re.I,
+)
+_HE_OPEN_WITH_SELECTED_RE = re.compile(
+    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?פתח|פתח)\s+(?:עם|באמצעות)\s+(.+?)\s*\.?$",
+    re.I,
+)
+_SELECTED_FILE_REF_RE = re.compile(
+    r"^\s*(?:this(?:\s+file|\s+item)?|it|the\s+file|the\s+selected(?:\s+file|\s+item)?|selected\s+file|file|"
+    r"הקובץ(?:\s+הזה|\s+הנבחר)?|אותו|הפריט(?:\s+הנבחר)?)\s*$",
+    re.I,
+)
 _EN_CLICK_SELECT_RE = re.compile(
     r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?"
     r"(click(?:\s+on)?|press|tap|push|activate|follow|open|select|choose|pick|check|uncheck|toggle)\s+(.+?)\s*\.?$",
@@ -356,12 +377,14 @@ class WindowAssistant:
         image_describer=None,
         screen_capture: Optional[Callable[[object], Optional[bytes]]] = None,
         action_executor: Optional[WindowActionExecutor] = None,
+        popup_inspector: Optional[Callable[[int], List[WindowRegion]]] = None,
     ):
         self._local_model_getter = local_model_getter
         self.translate = translate
         self._image_describer = image_describer
         self._screen_capture = screen_capture
         self._action_executor = action_executor
+        self._popup_inspector = popup_inspector
         self._pending_action: Optional[ActionPlan] = None
         self._pending_clarification: Optional[ClarificationState] = None
 
@@ -793,7 +816,13 @@ class WindowAssistant:
             label,
             flags=re.I,
         )
-        ordinal_stripped = re.sub(r"\b(?:navigation|nav|left|right|top|bottom|center|middle|open|main)\b|ניווט|שמאל|ימין", " ", ordinal_stripped, flags=re.I)
+        ordinal_stripped = re.sub(
+            r"\b(?:navigation|nav|left|right|top|bottom|center|middle|open|main|files?|emails?|messages?|rows?|entries)\b|"
+            r"ניווט|שמאל|ימין|ה?קובץ|ה?קבצים|מייל|הודעה",
+            " ",
+            ordinal_stripped,
+            flags=re.I,
+        )
         ordinal_stripped = " ".join(ordinal_stripped.split()).strip()
 
         if idx is not None and not ordinal_stripped:
@@ -991,6 +1020,8 @@ class WindowAssistant:
                         break
             if chosen is not None:
                 self._pending_clarification = None
+                if clar.action_kind == "open_with":
+                    return self._execute_open_with(snapshot, chosen, clar.text, language)
                 plan = ActionPlan(
                     kind=clar.action_kind,
                     control=chosen,
@@ -1051,10 +1082,76 @@ class WindowAssistant:
             return None, []
         return self._resolve_control(snapshot, raw_target, preferred_kinds=editable_kinds)
 
+    def _resolve_file_target(
+        self, snapshot: WindowSnapshot, raw_file: str
+    ) -> Tuple[Optional[WindowControl], List[WindowControl]]:
+        """Resolve a spoken file target (named, ordinal, or currently selected) in the focused window."""
+        controls = self._all_controls(snapshot)
+        list_items = [c for c in controls if c.kind == "list_item"]
+
+        if not raw_file or _SELECTED_FILE_REF_RE.match(raw_file):
+            # Look for the currently selected item in any list region (e.g. File Explorer Items View)
+            for reg in snapshot.regions:
+                if reg.kind == "list" and reg.selected:
+                    for c in list_items:
+                        if c.name == reg.selected:
+                            return c, []
+                    for i, lbl in enumerate(reg.items):
+                        if lbl == reg.selected:
+                            ir = reg.item_rects[i] if i < len(reg.item_rects) else reg.rect
+                            return WindowControl("list_item", lbl, reg.position, ir, container=reg.name or "list"), []
+            if len(list_items) == 1:
+                return list_items[0], []
+            return None, list_items[:5]
+
+        return self._resolve_control(snapshot, raw_file, preferred_kinds=("list_item",), kind_hint="list_item")
+
+    def _get_popup_inspector(self) -> Callable[[int], List[WindowRegion]]:
+        if self._popup_inspector is not None:
+            return self._popup_inspector
+        from src.window_inspector import WindowInspector
+
+        return WindowInspector().inspect_open_popups
+
+    def _execute_open_with(
+        self, snapshot: WindowSnapshot, file_ctrl: WindowControl, requested_app: str, language: str
+    ) -> str:
+        app_clean = re.sub(r"^(?:the\s+)?(?:app\s+|application\s+|program\s+)?", "", (requested_app or "").strip(), flags=re.I)
+        app_clean = re.sub(r"\s+(?:app|application|program)$", "", app_clean, flags=re.I).strip() or requested_app.strip()
+        res = self.action_executor.open_with(
+            snapshot, file_ctrl, app_clean, inspect_popups_fn=self._get_popup_inspector()
+        )
+        if res.ok:
+            if language == LANG_HE:
+                return f"פותח את {file_ctrl.name} עם {res.matched_app}."
+            return f"Opening {file_ctrl.name} with {res.matched_app}."
+        if res.error == "app_not_found":
+            if language == LANG_HE:
+                return f"אני לא יודע לפתוח עם {app_clean}."
+            return f"I do not know to open with {app_clean}."
+        if res.error == "no_open_with_menu":
+            if language == LANG_HE:
+                return f"אפשרות פתח באמצעות אינה זמינה עבור {file_ctrl.name}."
+            return f"Open with is not available for {file_ctrl.name}."
+        if language == LANG_HE:
+            return f"לא הצלחתי לפתוח עם {app_clean}: {res.error}"
+        return f"Could not open with {app_clean}: {res.error}"
+
     def _handle_action_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
         # Never hijack explicit read/describe/list questions (e.g. "What is in the menu that I open?")
         if re.match(r"^\s*(?:what|which|how|read|list|describe|tell|show|is\s+there|are\s+there)\b|^\s*(?:מה|איזה|אילו|כמה|תקריא?|הקרא|קרא|תתאר|תאר|האם)", q, re.I):
             return None
+
+        # 0. Open file with <app> (mimics right-click -> Open with -> <app>)
+        m_ow_sel = _EN_OPEN_WITH_SELECTED_RE.match(q) or _HE_OPEN_WITH_SELECTED_RE.match(q)
+        m_ow_file = None if m_ow_sel else (_EN_OPEN_WITH_FILE_RE.match(q) or _HE_OPEN_WITH_FILE_RE.match(q))
+        if m_ow_sel or m_ow_file:
+            raw_file = "" if m_ow_sel else (m_ow_file.group(1) or "").strip()
+            raw_app = (m_ow_sel.group(1) if m_ow_sel else m_ow_file.group(2) or "").strip()
+            file_ctrl, cands = self._resolve_file_target(snapshot, raw_file)
+            if file_ctrl is None:
+                return self._ask_disambiguation("open_with", raw_file or "the file", cands, language, text=raw_app)
+            return self._execute_open_with(snapshot, file_ctrl, raw_app, language)
 
         # 1. Replace text
         m = _EN_REPLACE_RE.match(q) or _HE_REPLACE_RE.match(q)

@@ -387,6 +387,24 @@ class WindowInspector:
             return None
         return self.inspect_window(hwnd, title=title, process_name=proc, include_screenshot=include_screenshot)
 
+    def inspect_open_popups(self, hwnd: int) -> List[WindowRegion]:
+        """Lightweight lookup of currently open popup/context menus for ``hwnd`` (topmost first).
+        Used by multi-step voice actions such as right-click -> Open with -> <app>."""
+        if not hwnd or not self.available():
+            return []
+        try:
+            with per_monitor_dpi():
+                win_r = self._window_rect(hwnd) or (0, 0, 0, 0)
+                uia, UIA = self.backend._client()
+                top = uia.ElementFromHandle(hwnd)
+                walker = uia.RawViewWalker
+                if not hasattr(walker, "GetFirstChildElement") or not hasattr(walker, "GetNextSiblingElement"):
+                    return []
+                return self._collect_open_popup_menus(hwnd, top, win_r, uia, walker, UIA)
+        except Exception as e:
+            logging.debug(f"Open popup menu inspection failed: {e!r}")
+            return []
+
     def inspect_window(self, hwnd: int, title: str = "", process_name: str = "",
                        include_screenshot: bool = True) -> WindowSnapshot:
         app_name = friendly_app_name(process_name, title)

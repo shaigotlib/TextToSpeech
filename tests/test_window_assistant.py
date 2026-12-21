@@ -23,7 +23,7 @@ from src.voice_listener import (
     log_mel_spectrogram,
     slaney_mel_filters,
 )
-from src.window_actions import WindowActionExecutor, is_risky_action
+from src.window_actions import WindowActionExecutor, is_risky_action, match_open_with_app
 from src.window_assistant import (
     NOTICE_ACTION_CANCELLED,
     NOTICE_CLARIFY_REQUEST,
@@ -725,10 +725,15 @@ class TestWindowActionsAndForms(unittest.TestCase):
         events = []
         exec_ = WindowActionExecutor(
             click_fn=lambda x, y: events.append(("click", x, y)),
+            right_click_fn=lambda x, y: events.append(("rclick", x, y)),
+            hover_fn=lambda x, y: events.append(("hover", x, y)),
+            escape_fn=lambda: events.append(("esc",)),
             type_fn=lambda t: events.append(("type", t)),
             clear_fn=lambda: events.append(("clear",)),
             focus_check_fn=lambda r: focus_in_editor,
             foreground_fn=lambda h: events.append(("fg", h)),
+            sleep_fn=lambda s: None,
+            menu_wait_s=0.0,
         )
         return exec_, events
 
@@ -961,6 +966,134 @@ class TestWindowActionsAndForms(unittest.TestCase):
             svc._listen_thread.join(timeout=3.0)
             self.assertFalse(svc.is_listening(), f"cycle {cycle} even press should stop listening")
             self.assertIsNone(svc.window_assistant._pending_action)
+
+    def test_open_file_with_app_mimics_right_click_open_with_submenu(self):
+        self.assertEqual(match_open_with_app("Notepad", ["Notepad++", "Notepad", "Choose another app"]), 1)
+        self.assertEqual(match_open_with_app("Notepad plus plus", ["Notepad", "Notepad++", "Choose another app"]), 1)
+        self.assertIsNone(match_open_with_app("Choose another app", ["Notepad", "Choose another app"]))
+
+        file_snap = WindowSnapshot(
+            hwnd=600,
+            process_name="explorer.exe",
+            app_name="File Explorer",
+            title="Documents - File Explorer",
+            regions=[
+                WindowRegion(
+                    "list", "center", "Items View",
+                    ["notes.txt", "readme.md"],
+                    selected="notes.txt",
+                    item_rects=[(300, 150, 700, 180), (300, 185, 700, 215)],
+                )
+            ],
+            controls=[
+                WindowControl("list_item", "notes.txt", "center", (300, 150, 700, 180), container="Items View"),
+                WindowControl("list_item", "readme.md", "center", (300, 185, 700, 215), container="Items View"),
+            ],
+        )
+
+        ctx_menu = WindowRegion(
+            "popup_menu", "center", "Open Menu",
+            ["Open", "Open with", "Copy", "Delete"],
+            item_rects=[(500, 180, 680, 206), (500, 208, 680, 234), (500, 236, 680, 262), (500, 264, 680, 290)],
+        )
+        open_with_sub = WindowRegion(
+            "popup_menu", "center", "Open Menu",
+            ["Notepad", "Notepad++", "Visual Studio Code", "Choose another app"],
+            item_rects=[(682, 208, 860, 234), (682, 236, 860, 262), (682, 264, 860, 290), (682, 292, 860, 318)],
+        )
+
+        # 1) "Open notes.txt with Notepad" -> right-click notes.txt, hover Open with, click Notepad
+        exec_, events = self.make_executor()
+        popup_seq = [[ctx_menu], [open_with_sub, ctx_menu]]
+        assistant = WindowAssistant(
+            local_model_getter=lambda: None,
+            action_executor=exec_,
+            popup_inspector=lambda h: popup_seq.pop(0),
+        )
+        ans = assistant.answer_request(file_snap, "Open notes.txt with Notepad", "en")
+        self.assertEqual(ans, "Opening notes.txt with Notepad.")
+        self.assertEqual(
+            events,
+            [("fg", 600), ("rclick", 500, 165), ("hover", 590, 221), ("click", 771, 221)],
+        )
+
+        # 2) "Open this file with Notepad plus plus" uses currently selected file -> clicks Notepad++
+        exec2, events2 = self.make_executor()
+        popup_seq2 = [[ctx_menu], [open_with_sub, ctx_menu]]
+        assistant2 = WindowAssistant(
+            local_model_getter=lambda: None,
+            action_executor=exec2,
+            popup_inspector=lambda h: popup_seq2.pop(0),
+        )
+        ans2 = assistant2.answer_request(file_snap, "Open this file with Notepad plus plus", "en")
+        self.assertEqual(ans2, "Opening notes.txt with Notepad++.")
+        self.assertIn(("click", 771, 249), events2)
+
+        # 3) "Show more options" fallback + ordinal file ("second file" -> readme.md) + VS Code
+        modern_menu = WindowRegion(
+            "popup_menu", "center", "Open Menu",
+            ["Open", "Show more options"],
+            item_rects=[(500, 180, 680, 206), (500, 208, 680, 234)],
+        )
+        exec3, events3 = self.make_executor()
+        popup_seq3 = [[modern_menu], [ctx_menu], [open_with_sub, ctx_menu]]
+        assistant3 = WindowAssistant(
+            local_model_getter=lambda: None,
+            action_executor=exec3,
+            popup_inspector=lambda h: popup_seq3.pop(0),
+        )
+        ans3 = assistant3.answer_request(file_snap, "Open the second file with VS Code", "en")
+        self.assertEqual(ans3, "Opening readme.md with Visual Studio Code.")
+        self.assertIn(("rclick", 500, 200), events3)
+        self.assertIn(("click", 771, 277), events3)
+
+    def test_open_file_with_unknown_app_dismisses_menu_and_speaks_exact_notice(self):
+        file_snap = WindowSnapshot(
+            hwnd=601,
+            process_name="explorer.exe",
+            app_name="File Explorer",
+            title="Documents - File Explorer",
+            regions=[
+                WindowRegion("list", "center", "Items View", ["notes.txt"], selected="notes.txt",
+                             item_rects=[(300, 150, 700, 180)])
+            ],
+            controls=[WindowControl("list_item", "notes.txt", "center", (300, 150, 700, 180), container="Items View")],
+        )
+        ctx_menu = WindowRegion(
+            "popup_menu", "center", "Open Menu",
+            ["Open", "Open with"],
+            item_rects=[(500, 180, 680, 206), (500, 208, 680, 234)],
+        )
+        open_with_sub = WindowRegion(
+            "popup_menu", "center", "Open Menu",
+            ["Notepad", "Notepad++", "Choose another app"],
+            item_rects=[(682, 208, 860, 234), (682, 236, 860, 262), (682, 264, 860, 290)],
+        )
+
+        # English: unrecognized app -> dismiss menu via Escape and say exact required phrase
+        exec_, events = self.make_executor()
+        popup_seq = [[ctx_menu], [open_with_sub, ctx_menu]]
+        assistant = WindowAssistant(
+            local_model_getter=lambda: None,
+            action_executor=exec_,
+            popup_inspector=lambda h: popup_seq.pop(0),
+        )
+        ans = assistant.answer_request(file_snap, "Open notes.txt with BananaApp", "en")
+        self.assertEqual(ans, "I do not know to open with BananaApp.")
+        self.assertIn(("esc",), events)
+        self.assertNotIn("click", [e[0] for e in events])
+
+        # Hebrew: unrecognized app
+        exec_he, events_he = self.make_executor()
+        popup_seq_he = [[ctx_menu], [open_with_sub, ctx_menu]]
+        assistant_he = WindowAssistant(
+            local_model_getter=lambda: None,
+            action_executor=exec_he,
+            popup_inspector=lambda h: popup_seq_he.pop(0),
+        )
+        ans_he = assistant_he.answer_request(file_snap, "פתח את notes.txt עם BananaApp", "he")
+        self.assertEqual(ans_he, "אני לא יודע לפתוח עם BananaApp.")
+        self.assertIn(("esc",), events_he)
 
 
 class TestVoiceComponentManifest(unittest.TestCase):

@@ -830,6 +830,7 @@ class ReadAloudService:
                 translate=self._translate_for_images,
                 image_describer=self.image_describer,
                 screen_capture=self.screen_finder.capture,
+                popup_inspector=self.window_inspector.inspect_open_popups,
             )
         return self._window_assistant
 

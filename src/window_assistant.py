@@ -1,25 +1,25 @@
-"""High-level focused-window description (Ctrl+Alt+D) and strictly grounded verbal Q&A / reading
-(Ctrl+Alt+L). Everything runs 100% locally on this computer.
+"""High-level focused-window description (Ctrl+Alt+D) and strictly grounded, read-only verbal
+reading & exploration (Ctrl+Alt+L). Everything runs 100% locally on this computer.
 
-- ``Ctrl+Alt+D`` (``describe_window``): Hybrid description combining UI Automation layout facts
-  with the optional local vision model (Qwen3.5-4B from ``diagram-reading``) when installed,
-  falling back to a pure UIA overview otherwise. Outputs in the keyboard language with clear
-  spatial keywords (left, top, center, right, menu, toolbar, list, paragraphs, images) that the
-  user can reference in follow-up ``Ctrl+Alt+L`` requests.
-- ``Ctrl+Alt+L`` (``answer_request``): Handles spoken requests strictly against the focused
-  window's captured text, UI regions, and visible images — reading specific paragraphs or regions
-  verbatim, describing visible images via ``ImageDescriber``, or answering questions grounded
-  strictly in the focused window.
+- ``Ctrl+Alt+D`` (``describe_window``): Hybrid description combining UI Automation named areas
+  (menus, toolbars, tabs, folder trees, email/file lists, forms & clickable buttons/links,
+  paragraphs, images) with the optional local vision model (Qwen3.5-4B from ``diagram-reading``)
+  when installed, falling back cleanly to a pure UIA overview otherwise. Speaks in the keyboard
+  language with clear, repeatable area names and saves the overview for follow-up ``Ctrl+Alt+L``
+  drill-down requests.
+- ``Ctrl+Alt+L`` (``answer_request``): Strictly read-only verbal requests scoped to the focused
+  window's text, named areas, forms & clickable buttons, open submenus, and visible images —
+  reading specific items (e.g. "read the second email"), sentences, paragraphs, forms, regions,
+  describing images via ``ImageDescriber``, or answering grounded questions (asking for
+  clarification when a request is unclear).
 """
 
 import logging
 import re
-from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
 
 from src.image_language import LANG_EN, LANG_HE, Translate, norm_lang, translate_sentences
 from src.image_utils import make_image, prepare_for_upload
-from src.window_actions import ActionPlan, WindowActionExecutor, is_risky_action
 from src.window_inspector import WindowControl, WindowImage, WindowRegion, WindowSnapshot
 
 NOTICE_LISTENING = {
@@ -51,48 +51,53 @@ NOTICE_NO_OPEN_SUBMENU = {
     LANG_HE: "אין תפריט משנה פתוח כרגע בחלון הפעיל.",
 }
 NOTICE_CLARIFY_REQUEST = {
-    LANG_EN: "I did not understand your request. Please clarify what you would like me to read, click, select, or write in this window.",
-    LANG_HE: "לא הבנתי את הבקשה. אפשר להבהיר מה תרצה שאקרא, אלחץ, אבחר או אכתוב בחלון הזה?",
-}
-NOTICE_ACTION_CANCELLED = {
-    LANG_EN: "Cancelled.",
-    LANG_HE: "בוטל.",
+    LANG_EN: "I did not understand your request. Please clarify which area or part of this window you would like me to read or describe.",
+    LANG_HE: "לא הבנתי את הבקשה. אפשר להבהיר איזה אזור או חלק מהחלון תרצה שאקריא או אתאר?",
 }
 
 WINDOW_OVERVIEW_PROMPT = (
     "Describe this focused application window at a high level for a blind listener in 2 to 6 concise "
-    "English sentences. Start by naming the application (for example: 'The focused window is Outlook...'). "
-    "Describe its main spatial areas using clear, repeatable keywords that the user can ask about later "
-    "(such as: on the left, at the top, below it, in the center, on the right, at the bottom, text menu, "
-    "icon toolbar, folder list, email list, tabs, paragraphs of text, reading pane, form, image). "
+    "English sentences. Start by naming the application (for example: 'The focused window is Microsoft Outlook...'). "
+    "Describe its main spatial areas using the exact repeatable area names from the verified UI Automation "
+    "facts below (such as: on the left, at the top, below it, in the center, on the right, at the bottom, "
+    "main menu, open submenu, icon toolbar, browser tabs, navigation pane, list of folders, list of emails, "
+    "list of files, reading pane, text editor, paragraphs of text, form, clickable buttons, clickable links, "
+    "visible images) so the listener can immediately ask for details about any area by name in a follow-up request. "
     "If the window contains a form, dialog, or interactive controls, explicitly describe the form fields "
-    "and list the clickable buttons and clickable links that exist so the user knows what they can fill in or click. "
+    "and list the clickable buttons and clickable links that exist. "
     "Use the verified UI Automation facts below for exact counts, selected items, buttons, and titles; never invent "
     "elements that are not shown.\n\n"
     "Verified UI Automation facts for this focused window:\n{context}"
 )
 
 WINDOW_QA_PROMPT = (
-    "You are answering a user's spoken request about ONLY the currently focused window shown in the image "
-    "and described in the verified UI Automation data below.\n"
+    "You are a strictly read-only assistant answering a user's spoken request about ONLY the currently "
+    "focused window shown in the image and described in the verified UI Automation data below.\n"
     "STRICT RULES:\n"
     "1. Answer ONLY using text, UI controls, images, and visual content present inside this focused window.\n"
     "2. Never use outside knowledge, never guess, and never refer to anything outside this window.\n"
-    "3. If the user asks to perform an action (click, press, open, select, write/type, replace, or clear) "
-    "on one of the numbered Actionable controls listed below, reply ONLY with one command line and nothing else:\n"
-    "   ACTION: CLICK #<id>\n"
-    "   ACTION: SELECT #<id>\n"
-    "   ACTION: WRITE #<id> | <exact text to type>\n"
-    "   ACTION: REPLACE #<id> | <exact text to type>\n"
-    "   ACTION: CLEAR #<id>\n"
-    "   Never claim you cannot click or type when a matching #<id> control is listed.\n"
+    "3. If a previous high-level overview is included below, map the user's request directly to the areas "
+    "mentioned in that overview and read the exact requested details (such as the specific email, file, "
+    "paragraph, sentence, section, or area).\n"
     "4. If the requested information is not present in this focused window, reply ONLY with: "
     "'That information is not in the focused window.'\n"
     "5. When reading or describing a form or dialog, always mention its fields and the clickable buttons that exist.\n"
     "6. If the user's request is unclear or ambiguous, briefly ask for clarification.\n"
-    "7. Keep spoken answers clear and concise (no markdown bullets, asterisks, or headings).\n\n"
+    "7. Keep the answer clear and concise for speech (no markdown bullets, asterisks, or headings).\n\n"
     "Focused window content:\n{context}\n\n"
     "User request: {question}"
+)
+
+# Conversational reading lead-ins stripped for cleaner verbatim matching (English & Hebrew)
+_READ_LEADIN_RE = re.compile(
+    r"^(?:"
+    r"(?:so|now|then|please|ok|okay|hey|just)\s+|"
+    r"(?:i\s+(?:want|would\s+like)\s+you\s+to|can\s+you|could\s+you|would\s+you)\s+|"
+    r"(?:אז|עכשיו|בבקשה|שמע|תראה)\s+|"
+    r"(?:אני\s+(?:רוצה|רוצים)\s+ש(?:אתה\s+)?)|"
+    r"(?:האם\s+)?(?:אתה\s+יכול|את\s+יכולה|תוכל|תוכלי|אפשר)\s+"
+    r")+",
+    re.I,
 )
 
 # Ordinal matching (English & Hebrew)
@@ -121,9 +126,15 @@ _ORDINALS: List[Tuple[str, int]] = [
 _LAST_RE = re.compile(r"\b(?:last|final)\b|אחרונה|אחרון", re.I)
 _ALL_RE = re.compile(r"\b(?:all|everything|entire|whole)\b|כל\s+הטקסט|הכל|את\s+כול", re.I)
 _PARAGRAPH_RE = re.compile(r"\bparagraphs?\b|פסק(?:ה|אות|ת)", re.I)
+_SENTENCE_RE = re.compile(r"\bsentences?\b|משפט(?:ים)?", re.I)
 _READ_RE = re.compile(
-    r"\b(?:read|say|tell\s+me|list|what(?:'s|\s+is)(?:\s+in)?|what\s+are|which(?:\s+is)?|name|give\s+me|show)\b|"
-    r"תקריא?|הקרא|קרא|מה\s+יש|מה\s+כתוב|מהו|מהי|מה\s+הוא|מה\s+היא|מהם|מהן|איזה|איזו|אילו|תן\s+לי|תגיד",
+    r"\b(?:read|say|tell\s+me|list|what(?:'s|\s+is)(?:\s+in)?|what\s+are|which(?:\s+is)?|name|give\s+me|show|details?\s+(?:of|about|on))\b|"
+    r"להקריא|תקריא?|הקרא|קרא|מה\s+יש|מה\s+כתוב|מהו|מהי|מה\s+הוא|מה\s+היא|מהם|מהן|איזה|איזו|אילו|תן\s+לי|תגיד|פרטים\s+על",
+    re.I,
+)
+_SELECTED_Q_RE = re.compile(
+    r"\b(?:which|what)\b.{0,28}\bselected\b|\bselected\s+(?:item|folder|email|file|tab)\b|"
+    r"(?:מה|איזה|איזו)\s+.{0,18}נבחר(?:ה|ים|ות)?|הפריט\s+הנבחר",
     re.I,
 )
 _MAIN_MENU_RE = re.compile(
@@ -142,183 +153,16 @@ _IMAGE_RE = re.compile(r"\b(?:image|images|picture|pictures|photo|photos|diagram
 _COUNT_RE = re.compile(r"\bhow\s+many\b|כמה", re.I)
 _FORM_RE = re.compile(r"\b(?:form|dialog|fields?|inputs?|text\s*box(?:es)?)\b|טופס|שדות|תיבות\s+טקסט", re.I)
 _BUTTONS_Q_RE = re.compile(r"\bbuttons?\b|כפתור(?:ים)?", re.I)
-_LINKS_Q_RE = re.compile(r"\blinks?\b|קישור(?:ים)?", re.I)
-_DESCRIBE_RE = re.compile(r"\b(?:describe|explain|summarize|what\s+is\s+in\s+this)\b|תתאר|תאר|הסבר", re.I)
-
-# Confirmation & clarification patterns (English & Hebrew)
-_YES_RE = re.compile(r"^\s*(?:yes|yeah|yep|yup|confirm|confirmed|go\s+ahead|do\s+it|ok|okay|sure|proceed|please\s+do)\b|^\s*(?:כן|תאשר|אשר|בצע|תבצע|בסדר|קדימה)\b", re.I)
-_NO_RE = re.compile(r"^\s*(?:no|nope|nah|cancel|never\s*mind|abort|don'?t(?:\s+do\s+it)?)\b|^\s*(?:לא|בטל|ביטול|עזוב|אל\s+תבצע)\b", re.I)
+_LINKS_Q_RE = re.compile(r"\blinks?\b|קישור(?:ים)?|לינק(?:ים)?", re.I)
+_DESCRIBE_RE = re.compile(r"\b(?:describe|explain|summarize|overview|what\s+is\s+in\s+this)\b|תתאר|תאר|הסבר|סכם", re.I)
+_SUMMARIZE_RE = re.compile(r"\b(?:summarize|explain|analyze|compare)\b|סכם|הסבר|נתח", re.I)
+_WINDOW_OVERVIEW_Q_RE = re.compile(
+    r"\b(?:describe|summarize|overview\s+of)\s+(?:this|the)\s+window\b|\bwhat(?:'s|\s+is)\s+in\s+(?:this|the)\s+window\b|"
+    r"(?:תאר|תתאר|סכם)\s+את\s+החלון|מה\s+יש\s+בחלון",
+    re.I,
+)
+_TEXT_BODY_RE = re.compile(r"\b(?:the\s+)?(?:text|content|body|article)\b|את\s+הטקסט|את\s+התוכן", re.I)
 _FACTUAL_Q_RE = re.compile(r"\b(?:what|who|where|when|why|how|which|is\s+there|are\s+there|does|do\s+you)\b|מה|מי|איפה|מתי|למה|איך|האם|כמה", re.I)
-
-# Action command patterns (leading verb required so read/describe queries are never hijacked)
-_EN_REPLACE_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?replace\s+(?:all\s+)?(?:the\s+)?(?:text\s+)?(?:in\s+(?:the\s+)?(.+?)\s+)?with\s+(.+?)\s*\.?$",
-    re.I,
-)
-_HE_REPLACE_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?חליף|החלף|להחליף)\s+(?:בבקשה\s+)?(?:את\s+)?(?:הטקסט\s+)?(?:ב(.+?)\s+)?(?:ב|ל)(.+?)\s*[.?]?$",
-    re.I,
-)
-_EN_CLEAR_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:clear|empty|erase|delete\s+(?:all\s+)?(?:the\s+)?text\s+(?:in|from))\s+(?:the\s+)?(.+?)\s*[.?]?$",
-    re.I,
-)
-_HE_CLEAR_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?נקה|נקה|לנקות|ת?מחק\s+את\s+(?:כל\s+)?הטקסט\s+ב)\s*(?:בבקשה\s+)?(?:את\s+)?(.+?)\s*[.?]?$",
-    re.I,
-)
-_EN_WRITE_INTO_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert|put)\s+(.+?)\s+(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?)\s*[.?]?$",
-    re.I,
-)
-_EN_INTO_WRITE_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?),?\s+(?:please\s+)?(?:write|type|enter|insert)\s+(.+?)\s*[.?]?$",
-    re.I,
-)
-_EN_WRITE_MISSING_TEXT_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert)\s+(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?)\s*[.?]?$",
-    re.I,
-)
-_EN_WRITE_HERE_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert)\s+(.+?)\s*[.?]?$",
-    re.I,
-)
-# Hebrew target-first write: "תכתוב בשורה של החיפוש את המילה לומדים ונהנים"
-_HE_WRITE_TARGET_FIRST_RE = re.compile(
-    r"^\s*(?:בבקשה\s+)?(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד|הכנס|תכניס|להכניס)\s+(?:בבקשה\s+)?"
-    r"(?:בתוך\s+|ב)(.+?)\s+(?:את\s+(?:המילה|המילים|הטקסט|המשפט)\s+|את\s+)(.+?)\s*[.?]?$",
-    re.I,
-)
-_HE_WRITE_INTO_RE = re.compile(
-    r"^\s*(?:בבקשה\s+)?(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד|הכנס|תכניס|להכניס)\s+(?:בבקשה\s+)?"
-    r"(?:את\s+(?:המילה|המילים|הטקסט)\s+)?(.+?)\s+(?:בתוך\s+|ב)(.+?)\s*[.?]?$",
-    re.I,
-)
-_HE_WRITE_MISSING_TEXT_RE = re.compile(
-    r"^\s*(?:בבקשה\s+)?(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד)\s+(?:בבקשה\s+)?(?:בתוך\s+|ב)(.+?)\s*[.?]?$",
-    re.I,
-)
-_HE_WRITE_HERE_RE = re.compile(
-    r"^\s*(?:בבקשה\s+)?(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד)\s+(?:בבקשה\s+)?(?:את\s+(?:המילה|המילים|הטקסט)\s+)?(.+?)\s*[.?]?$",
-    re.I,
-)
-_EN_OPEN_WITH_FILE_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?open\s+(.+?)\s+(?:with|using)\s+(.+?)\s*[.?]?$",
-    re.I,
-)
-_EN_OPEN_WITH_SELECTED_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?open\s+(?:with|using)\s+(.+?)\s*[.?]?$",
-    re.I,
-)
-_HE_OPEN_WITH_FILE_RE = re.compile(
-    r"^\s*(?:בבקשה\s+)?(?:ת?פתח|פתח|לפתוח)\s+(?:בבקשה\s+)?(?:את\s+)?(.+?)\s+(?:עם|באמצעות)\s+(.+?)\s*[.?]?$",
-    re.I,
-)
-_HE_OPEN_WITH_SELECTED_RE = re.compile(
-    r"^\s*(?:בבקשה\s+)?(?:ת?פתח|פתח|לפתוח)\s+(?:בבקשה\s+)?(?:עם|באמצעות)\s+(.+?)\s*[.?]?$",
-    re.I,
-)
-_SELECTED_FILE_REF_RE = re.compile(
-    r"^\s*(?:this(?:\s+file|\s+item)?|it|the\s+file|the\s+selected(?:\s+file|\s+item)?|selected\s+file|file|"
-    r"הקובץ(?:\s+הזה|\s+הנבחר)?|אותו|הפריט(?:\s+הנבחר)?)\s*$",
-    re.I,
-)
-_EN_CLICK_SELECT_RE = re.compile(
-    r"^\s*(?:please\s+)?"
-    r"(click(?:\s+please)?(?:\s+on)?|press|tap|push|activate|follow|open|select|choose|pick|check|uncheck|toggle)\s+(.+?)\s*[.?]?$",
-    re.I,
-)
-_HE_CLICK_SELECT_RE = re.compile(
-    r"^\s*(?:בבקשה\s+)?"
-    r"((?:ת?לחץ|לחץ|ללחוץ)(?:\s+בבקשה)?\s+על|(?:ת?פתח|פתח|לפתוח)(?:\s+בבקשה)?|"
-    r"(?:ת?בחר|בחר|לבחור)(?:\s+בבקשה)?\s+(?:ב|את\s+)?|(?:ת?סמן|סמן|לסמן)(?:\s+בבקשה)?\s+(?:את\s+)?)\s*(.+?)\s*[.?]?$",
-    re.I,
-)
-
-# Conversational lead-ins stripped before checking action patterns (English & Hebrew)
-_CONVERSATIONAL_LEADIN_RE = re.compile(
-    r"^(?:"
-    r"(?:so|now|then|please|ok|okay|hey|just|go\s+ahead\s+and)\s+|"
-    r"(?:i\s+(?:want|would\s+like)\s+you\s+to|can\s+you|could\s+you|would\s+you|will\s+you)\s+|"
-    r"(?:אז|עכשיו|בבקשה|שמע|תראה)\s+|"
-    r"(?:אני\s+(?:רוצה|רוצים)\s+ש(?:אתה\s+)?)|"
-    r"(?:האם\s+)?(?:אתה\s+יכול|את\s+יכולה|תוכל|תוכלי|אפשר)\s+|"
-    r"(?:תיקח|קח)\s+את\s+(?:הפוינטר|העכבר)\s+ו"
-    r")+",
-    re.I,
-)
-_MID_ACTION_CLAUSE_RE = re.compile(
-    r"(?:^|[\s,])("
-    r"(?:ת?לחץ|ללחוץ)(?:\s+בבקשה)?\s+על\s+.+|"
-    r"(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד)(?:\s+בבקשה)?\s+(?:ב|בתוך\s+|את\s+).+|"
-    r"(?:ת?בחר|לבחור)(?:\s+בבקשה)?\s+(?:ב|את\s+).+|"
-    r"(?:ת?פתח|לפתוח)(?:\s+בבקשה)?\s+(?:את\s+).+|"
-    r"(?:click(?:\s+please)?(?:\s+on)?|select|type|write)\s+.+"
-    r")$",
-    re.I,
-)
-_LLM_ACTION_RE = re.compile(
-    r"^\s*ACTION\s*:\s*(CLICK|SELECT|WRITE|REPLACE|CLEAR)\s+#?(\d{1,3})(?:\s*\|\s*(.+))?$",
-    re.I,
-)
-_HEBREW_UI_SYNONYMS = {
-    "חיפוש": ("search", "address and search bar", "find"),
-    "החיפוש": ("search", "address and search bar", "find"),
-    "תרגום": ("translate", "google translate"),
-    "התרגום": ("translate", "google translate"),
-    "קובץ": ("file",),
-    "עריכה": ("edit",),
-    "תצוגה": ("view",),
-    "עזרה": ("help",),
-    "הגדרות": ("settings",),
-    "שמירה": ("save",),
-    "שמור": ("save",),
-    "שמירה בשם": ("save as",),
-    "שלח": ("send", "submit"),
-    "ביטול": ("cancel",),
-    "בטל": ("cancel",),
-    "סגור": ("close",),
-    "מחק": ("delete",),
-    "הורדות": ("downloads",),
-    "מסמכים": ("documents",),
-    "שולחן עבודה": ("desktop",),
-    "בית": ("home",),
-    "רענן": ("reload", "refresh"),
-    "חזור": ("back",),
-    "קדימה": ("forward",),
-    "קורסים": ("courses",),
-}
-
-_CONTROL_KIND_HINTS: List[Tuple[str, str]] = [
-    ("button", r"\bbuttons?\b|כפתור(?:ים)?"),
-    ("link", r"\blinks?\b|קישור(?:ים)?|לינק(?:ים)?"),
-    ("menu_item", r"\b(?:sub\s*-?\s*menus?|menus?|menu\s+items?|drop\s*-?\s*downs?)\b|תפריט|תת\s*-?\s*תפריט"),
-    ("tree_item", r"\b(?:nav(?:igation)?(?:\s+(?:bar|pane|panel|tree))?|left\s+(?:bar|pane)|folders?|tree)\b|סרגל\s+ניווט|חלונית\s+ניווט|ניווט|תיקיי?ה"),
-    ("list_item", r"\b(?:list|files?|emails?|messages?)\b|רשימ(?:ה|ת)|קובץ|מייל|הודעה"),
-    ("tab", r"\btabs?\b|לשונית|ה?טאב|כרטיסיי?ה"),
-    ("checkbox", r"\bcheck\s*box(?:es)?\b|תיבת\s+סימון"),
-    ("radio", r"\bradio(?:\s+button)?s?\b|אפשרות"),
-    ("combobox", r"\b(?:combo\s*box|drop\s*-?\s*down\s+box|select\s+box)\b|תיבה\s+נפתחת"),
-    ("input", r"\b(?:text\s*box|input(?:\s+box|\s+field)?|field|box|search\s+bar|address\s+bar)\b|תיבת\s+טקסט|שורה\s+של\s+החיפוש|תיבת\s+ה?חיפוש|שדה|תיבה"),
-    ("editor", r"\b(?:editor|document|notepad|text\s+area|body)\b|עורך|מסמך"),
-]
-_STRIP_TARGET_NOISE_RE = re.compile(
-    r"\b(?:the|a|an|on|in|into|from|to|item|option|control|button|link|tab|menu|submenu|dropdown|box|field|input|bar|pane|panel|editor|document|please|for\s+me)\b|"
-    r"שכתוב\s+שם|שנקרא|שורה\s+של|"
-    r"(?:^|\s)(?:את|ה|של|בבקשה|ה?כפתור|ה?קישור|ה?לינק|ה?תפריט|ה?טאב|ה?לשונית|ה?כרטיסיי?ה|ה?שדה|תיבת|תיבה|פריט|ה?עורך|ה?מסמך)(?=\s|$)",
-    re.I,
-)
-
-
-@dataclass
-class ClarificationState:
-    """Tracks a follow-up clarification question inside an active Ctrl+Alt+L session."""
-
-    kind: str  # "disambiguate" or "need_text"
-    action_kind: str  # "click", "select", "write", "replace", "clear"
-    candidates: List[WindowControl] = field(default_factory=list)
-    target_control: Optional[WindowControl] = None
-    text: str = ""
 
 _NUMBER_WORDS = {
     "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
@@ -348,16 +192,18 @@ _REGION_KEYWORDS = {
         r"תפריט", r"תת\s*-?\s*תפריט",
     ),
     "menu": (r"\bmenus?\b", r"תפריט"),
-    "toolbar": (r"\b(?:toolbar|icon\s+menu|icons|buttons)\b", r"סרגל\s+כלים", r"סרגל\s+אייקונים", r"אייקונים"),
-    "tabs": (r"\btabs?\b", r"לשוני(?:ת|ות)", r"טאבים"),
+    "toolbar": (r"\b(?:toolbar|ribbon|icon\s+menu|icons)\b", r"סרגל\s+כלים", r"סרגל\s+אייקונים", r"אייקונים"),
+    "tabs": (r"\btabs?\b", r"לשוני(?:ת|ות)", r"טאב(?:ים)?", r"כרטיסיי?(?:ה|ות)"),
     "list": (
-        r"\b(?:list|files?|file\s+names?|emails?|messages?|inbox|rows?|entries)\b",
-        r"רשימ(?:ה|ת)", r"קבצים", r"קובץ", r"מיילים", r"אימיילים", r"הודעות",
+        r"\b(?:list|files?|file\s+names?|e-?mails?|messages?|inbox|rows?|entries)\b",
+        r"רשימ(?:ה|ת)", r"קבצים", r"קובץ", r"מייל(?:ים)?", r"אימייל(?:ים)?", r"הודע(?:ה|ות)",
     ),
     "tree": (
         r"\b(?:tree|folders?|groups?|side\s*bar|nav(?:igation)?(?:\s+(?:bar|pane|panel|tree))?|left\s+(?:bar|pane|panel))\b",
-        r"תיקיות", r"קבוצות", r"סרגל\s+ניווט", r"חלונית\s+ניווט", r"סרגל\s+שמאלי", r"ניווט",
+        r"תיקיי?(?:ה|ות)", r"קבוצות", r"סרגל\s+ניווט", r"חלונית\s+ניווט", r"סרגל\s+שמאלי", r"ניווט",
     ),
+    "document": (r"\b(?:reading\s+pane|document|article|page\s+text|body)\b", r"חלונית\s+קריאה", r"מסמך", r"תוכן\s+ההודעה"),
+    "editor": (r"\b(?:editor|text\s+area|notes?)\b", r"עורך"),
     "status": (r"\bstatus(?:\s+bar)?\b", r"שורת\s+מצב", r"סטטוס"),
 }
 _POSITION_KEYWORDS = {
@@ -387,8 +233,8 @@ def _parse_count_token(token: str) -> Optional[int]:
 
 
 def _parse_slice(text: str) -> Optional[Tuple[str, int]]:
-    """Extract ``('first', N)`` or ``('last', N)`` from requests like 'first 5 file names',
-    'top three items', or 'חמשת הקבצים הראשונים'."""
+    """Extract ``('first', N)`` or ``('last', N)`` from requests like 'first 5 emails',
+    'top three files', or 'חמשת הקבצים הראשונים'."""
     m = _EN_SLICE_RE.search(text)
     if m:
         n = _parse_count_token(m.group(2))
@@ -423,6 +269,18 @@ def _parse_index(text: str) -> Optional[int]:
     return None
 
 
+def _split_sentences(paragraphs: List[str]) -> List[str]:
+    """Split extracted paragraphs into clean speakable sentences for verbatim sentence lookup."""
+    out: List[str] = []
+    for p in paragraphs:
+        pieces = re.split(r"(?<=[.!?])\s+", p.strip())
+        for piece in pieces:
+            s = piece.strip()
+            if s and any(ch.isalnum() for ch in s):
+                out.append(s)
+    return out
+
+
 def _matched_positions(text: str) -> List[str]:
     return [pos for pos, pats in _POSITION_KEYWORDS.items() if any(re.search(p, text, re.I) for p in pats)]
 
@@ -439,7 +297,7 @@ def _localize_english(text: str, language: str, translate: Optional[Translate]) 
 
 
 class WindowAssistant:
-    """High-level window describer (Ctrl+Alt+D) and strictly grounded reading/action/Q&A handler (Ctrl+Alt+L)."""
+    """High-level window describer (Ctrl+Alt+D) and strictly read-only verbal detail reader (Ctrl+Alt+L)."""
 
     def __init__(
         self,
@@ -447,28 +305,19 @@ class WindowAssistant:
         translate: Optional[Translate] = None,
         image_describer=None,
         screen_capture: Optional[Callable[[object], Optional[bytes]]] = None,
-        action_executor: Optional[WindowActionExecutor] = None,
-        popup_inspector: Optional[Callable[[int], List[WindowRegion]]] = None,
     ):
         self._local_model_getter = local_model_getter
         self.translate = translate
         self._image_describer = image_describer
         self._screen_capture = screen_capture
-        self._action_executor = action_executor
-        self._popup_inspector = popup_inspector
-        self._pending_action: Optional[ActionPlan] = None
-        self._pending_clarification: Optional[ClarificationState] = None
-
-    @property
-    def action_executor(self) -> WindowActionExecutor:
-        if self._action_executor is None:
-            self._action_executor = WindowActionExecutor()
-        return self._action_executor
+        # Remembers the last Ctrl+Alt+D overview for (hwnd, english_overview) so Ctrl+Alt+L
+        # follow-ups map cleanly to the exact areas Ctrl+Alt+D described.
+        self._last_overview: Optional[Tuple[int, str]] = None
 
     def reset_session(self) -> None:
-        """Clear any pending confirmation or clarification state when listening stops."""
-        self._pending_action = None
-        self._pending_clarification = None
+        """Hook called when Ctrl+Alt+L starts/stops. Preserves ``_last_overview`` so follow-up
+        Ctrl+Alt+L sessions still know the areas just described by Ctrl+Alt+D."""
+        return None
 
     def _vision_model(self):
         if self._local_model_getter is not None:
@@ -486,8 +335,8 @@ class WindowAssistant:
         language: str = LANG_EN,
         cancelled: Callable[[], bool] = lambda: False,
     ) -> str:
-        """High-level description of ``snapshot`` in ``language`` ('en' or 'he') with clear
-        region keywords usable for follow-up Ctrl+Alt+L requests."""
+        """High-level description of ``snapshot`` in ``language`` ('en' or 'he') using clear,
+        repeatable area names so follow-up Ctrl+Alt+L requests can ask for details about any area."""
         language = norm_lang(language)
         if not snapshot or not snapshot.has_content():
             return NOTICE_NO_FOCUSED_WINDOW[language]
@@ -503,16 +352,17 @@ class WindowAssistant:
                     prep = prepare_for_upload(img, max_edge=edge, upscale_below=0)
                     if prep is not None:
                         prompt = WINDOW_OVERVIEW_PROMPT.format(context=snapshot.summary_context(4500))
-                        raw = model.describe_raw(prep[0], prep[1], cancelled=cancelled, prompt=prompt, max_tokens=420)
+                        raw = model.describe_raw(prep[0], prep[1], cancelled=cancelled, prompt=prompt, max_tokens=450)
                         english = _clean_model_text(raw)
             except Exception as e:
                 logging.warning(f"Vision window overview failed; falling back to UIA summary: {e!r}")
 
         if not english:
             english = snapshot.fallback_overview()
+        self._last_overview = (snapshot.hwnd, english)
         return _localize_english(english, language, self.translate)
 
-    # ------------------------------------------------------------------ Ctrl+Alt+L
+    # ------------------------------------------------------------------ Ctrl+Alt+L (read-only)
     def answer_request(
         self,
         snapshot: WindowSnapshot,
@@ -520,30 +370,18 @@ class WindowAssistant:
         language: str = LANG_EN,
         cancelled: Callable[[], bool] = lambda: False,
     ) -> str:
-        """Fulfill a spoken request strictly against ``snapshot`` (focused window only)."""
+        """Fulfill a read-only spoken request strictly against ``snapshot`` (focused window only)."""
         language = norm_lang(language)
         if not snapshot or not snapshot.has_content():
             return NOTICE_NO_FOCUSED_WINDOW[language]
-        q = (instruction or "").strip()
-        if not q:
+        raw_q = (instruction or "").strip()
+        if not raw_q:
             return ""
+        q = _READ_LEADIN_RE.sub("", raw_q).strip() or raw_q
 
-        # 0a. Handle spoken confirmation for a pending risky action (Delete, Send, Submit, Clear, ...)
-        if self._pending_action is not None:
-            conf_ans = self._handle_pending_confirmation(snapshot, q, language)
-            if conf_ans is not None:
-                return conf_ans
-
-        # 0b. Handle reply to a previous clarification question (disambiguate candidate or supply text)
-        if self._pending_clarification is not None:
-            clar_ans = self._handle_pending_clarification(snapshot, q, language)
-            if clar_ans is not None:
-                return clar_ans
-
-        # 0c. Spoken UI action request (click/select menu item, link, button; write/replace/clear text)
-        act_ans = self._handle_action_request(snapshot, q, language)
-        if act_ans is not None:
-            return act_ans
+        # 0. Explicit request to re-describe the whole window -> reuse describe_window
+        if _WINDOW_OVERVIEW_Q_RE.search(q):
+            return self.describe_window(snapshot, language=language, cancelled=cancelled)
 
         # 1. Image / picture / diagram description request inside the focused window
         if _IMAGE_RE.search(q) and not _COUNT_RE.search(q):
@@ -551,38 +389,63 @@ class WindowAssistant:
             if img_ans:
                 return img_ans
 
-        # 1b. Form, clickable button, and clickable link reading requests
-        if (_READ_RE.search(q) or _DESCRIBE_RE.search(q) or _FACTUAL_Q_RE.search(q)) and not _COUNT_RE.search(q):
+        # 2. Form, clickable buttons, and clickable links reading requests
+        if (_READ_RE.search(q) or _DESCRIBE_RE.search(q) or _FACTUAL_Q_RE.search(q) or _parse_index(q) is not None or _parse_slice(q) is not None) and not _COUNT_RE.search(q):
             if _FORM_RE.search(q) or _BUTTONS_Q_RE.search(q) or _LINKS_Q_RE.search(q):
                 form_ans = self._handle_form_or_controls_request(snapshot, q, language)
                 if form_ans is not None:
                     return form_ans
 
-        # 2. Direct verbatim paragraph reading (e.g. "read the second paragraph", "תקריא את הפסקה הראשונה")
+        # 3. Direct verbatim sentence reading (e.g. "read the second sentence", "תקריא את המשפט השני")
+        if _SENTENCE_RE.search(q) and not _COUNT_RE.search(q):
+            sent_ans = self._handle_sentence_request(snapshot, q, language)
+            if sent_ans is not None:
+                return sent_ans
+
+        # 4. Direct verbatim paragraph reading (e.g. "read the second paragraph", "תקריא את הפסקה הראשונה")
         if _PARAGRAPH_RE.search(q) and not _COUNT_RE.search(q):
             para_ans = self._handle_paragraph_request(snapshot, q, language)
             if para_ans is not None:
                 return para_ans
 
-        # 3. Direct "read all text" request (only when not asking for a specific region like "all the menu items")
+        # 5. Direct "read all text" / "read the text" request (only when not targeting a specific area)
         if (
             _READ_RE.search(q)
-            and _ALL_RE.search(q)
+            and (_ALL_RE.search(q) or _TEXT_BODY_RE.search(q))
             and snapshot.paragraphs
             and not _matched_kinds(q)
             and not _OPEN_MENU_RE.search(q)
+            and not _FORM_RE.search(q)
+            and not _BUTTONS_Q_RE.search(q)
+            and not _LINKS_Q_RE.search(q)
         ):
             return snapshot.full_text
 
-        # 4. Direct region reading (open popup menu, main menu, toolbar, navigation bar, file/email list, tabs, status bar)
-        if snapshot.regions and (
-            _READ_RE.search(q) or _parse_slice(q) is not None or _parse_index(q) is not None or _OPEN_MENU_RE.search(q)
+        # 6. Direct selected-item query (e.g. "which folder is selected?", "איזו תיקייה נבחרה?")
+        if _SELECTED_Q_RE.search(q) and snapshot.regions:
+            sel_ans = self._handle_selected_request(snapshot, q, language)
+            if sel_ans is not None:
+                return sel_ans
+
+        # 7. Direct named-area drill-down reading (list of emails, list of files, navigation pane,
+        #    folders, open submenu, main menu, tabs, reading pane, status bar).
+        #    Semantic summarize/explain/compare questions defer to local Qwen3.5-4B when available.
+        if (
+            snapshot.regions
+            and not (_SUMMARIZE_RE.search(q) and snapshot.screenshot and self._vision_model() is not None)
+            and (
+                _READ_RE.search(q)
+                or _DESCRIBE_RE.search(q)
+                or _parse_slice(q) is not None
+                or _parse_index(q) is not None
+                or _OPEN_MENU_RE.search(q)
+            )
         ):
             reg_ans = self._handle_region_request(snapshot, q, language)
             if reg_ans is not None:
                 return reg_ans
 
-        # 5. Grounded Q&A (and conversational ACTION fallback) via local Qwen3.5-4B
+        # 8. Grounded Q&A via local Qwen3.5-4B (strictly scoped to focused window + previous Ctrl+Alt+D overview)
         model = self._vision_model()
         if model is not None and snapshot.screenshot:
             try:
@@ -592,31 +455,23 @@ class WindowAssistant:
                     edge = 1024 if gpu else 768
                     prep = prepare_for_upload(img, max_edge=edge, upscale_below=0)
                     if prep is not None:
-                        action_controls = self._all_controls(snapshot)[:60]
-                        ctx = self._qa_context(snapshot, action_controls)
-                        prompt = WINDOW_QA_PROMPT.format(context=ctx, question=q)
+                        ctx = self._qa_context(snapshot)
+                        prompt = WINDOW_QA_PROMPT.format(context=ctx, question=raw_q)
                         raw = model.describe_raw(prep[0], prep[1], cancelled=cancelled, prompt=prompt, max_tokens=500)
                         ans = _clean_model_text(raw)
                         if ans:
-                            llm_act = self._try_execute_llm_action(snapshot, ans, action_controls, language)
-                            if llm_act is not None:
-                                return llm_act
                             return _localize_english(ans, language, self.translate)
             except Exception as e:
                 logging.warning(f"Vision window Q&A failed; falling back to UIA lookup: {e!r}")
 
-        # 6. Pure UIA grounded fallback (counts, region lookup, or request clarification)
+        # 9. Pure UIA grounded fallback (counts, region lookup, or request clarification)
         return self._uia_fallback_answer(snapshot, q, language)
 
-    def _qa_context(self, snapshot: WindowSnapshot, action_controls: Optional[List[WindowControl]] = None) -> str:
-        base = snapshot.summary_context(4000)
-        parts = [base]
-        if action_controls:
-            ctrl_lines = ["Actionable controls (use ID in ACTION commands):"]
-            for i, c in enumerate(action_controls, 1):
-                cont = f" in {c.container}" if c.container else ""
-                ctrl_lines.append(f"  #{i} [{c.kind}{cont}] {c.name}")
-            parts.append("\n".join(ctrl_lines))
+    def _qa_context(self, snapshot: WindowSnapshot) -> str:
+        parts: List[str] = []
+        if self._last_overview is not None and self._last_overview[0] == snapshot.hwnd and self._last_overview[1]:
+            parts.append(f"Previous high-level overview given to the user (Ctrl+Alt+D):\n{self._last_overview[1]}")
+        parts.append(snapshot.summary_context(4500))
         joined = "\n\n".join(parts)
         if snapshot.paragraphs and len(joined) < 7000:
             full = "\n".join(f"[{i}] {p}" for i, p in enumerate(snapshot.paragraphs, 1))
@@ -624,25 +479,28 @@ class WindowAssistant:
             joined = f"{joined}\n\nFull text in focused window:\n{extra}"
         return joined
 
-    def _try_execute_llm_action(
-        self,
-        snapshot: WindowSnapshot,
-        ans: str,
-        action_controls: List[WindowControl],
-        language: str,
-    ) -> Optional[str]:
-        m = _LLM_ACTION_RE.match(ans.strip())
-        if not m:
-            return None
-        verb = m.group(1).lower()
-        idx = int(m.group(2))
-        text = (m.group(3) or "").strip()
-        if idx < 1 or idx > len(action_controls):
-            return None
-        ctrl = action_controls[idx - 1]
-        plan = ActionPlan(kind=verb, control=ctrl, target_label=ctrl.name, text=text)
-        logging.info(f"LLM structured action resolved: {verb} #{idx} ({ctrl.kind} {ctrl.name!r})")
-        return self._execute_or_confirm(snapshot, plan, language)
+    def _handle_sentence_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
+        sentences = _split_sentences(snapshot.paragraphs)
+        if not sentences:
+            if snapshot.screenshot and self._vision_model() is not None:
+                return None
+            return _localize_english("There are no text sentences in the focused window.", language, self.translate)
+        if _ALL_RE.search(q):
+            return " ".join(sentences)
+        sl = _parse_slice(q)
+        if sl is not None:
+            direction, count = sl
+            chosen = sentences[:count] if direction == "first" else sentences[-count:]
+            return " ".join(chosen)
+        idx = _parse_index(q)
+        if idx is None:
+            return sentences[0]
+        if idx == -1:
+            return sentences[-1]
+        if 1 <= idx <= len(sentences):
+            return sentences[idx - 1]
+        msg = f"There are only {len(sentences)} sentences in the focused window."
+        return _localize_english(msg, language, self.translate)
 
     def _handle_paragraph_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
         if not snapshot.paragraphs:
@@ -666,6 +524,83 @@ class WindowAssistant:
         msg = f"There are only {len(snapshot.paragraphs)} paragraphs in the focused window."
         return _localize_english(msg, language, self.translate)
 
+    def _handle_selected_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
+        reg = self._pick_region(snapshot, q)
+        if reg is not None and reg.selected:
+            return _localize_english(
+                f"{reg.selected} is selected in the {reg.spoken_label(snapshot.app_name)}.",
+                language,
+                self.translate,
+            )
+        selected_notes = [
+            f"{r.selected} in the {r.spoken_label(snapshot.app_name)}"
+            for r in snapshot.regions
+            if r.selected
+        ]
+        if selected_notes:
+            return _localize_english("Selected: " + "; ".join(selected_notes) + ".", language, self.translate)
+        return None
+
+    def _handle_form_or_controls_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
+        """Read form fields AND clickable buttons (or list/index buttons and links specifically)."""
+        wants_form = bool(_FORM_RE.search(q))
+        wants_buttons = bool(_BUTTONS_Q_RE.search(q))
+        wants_links = bool(_LINKS_Q_RE.search(q))
+
+        fields = snapshot.form_fields()
+        buttons = snapshot.clickable_buttons()
+        links = snapshot.clickable_links()
+
+        if wants_form:
+            parts: List[str] = []
+            if fields:
+                field_descs = []
+                for f in fields[:20]:
+                    desc = f"{f.name or f.kind} ({f.kind})"
+                    if f.checked is not None:
+                        desc += " checked" if f.checked else " unchecked"
+                    elif f.value:
+                        desc += f", value {f.value}"
+                    field_descs.append(desc)
+                parts.append(f"Form fields: {', '.join(field_descs)}.")
+            if buttons:
+                btn_descs = [f"{b.name}" + (" (disabled)" if not b.enabled else "") for b in buttons[:15]]
+                parts.append(f"Clickable buttons: {', '.join(btn_descs)}.")
+            if links:
+                link_descs = [l.name for l in links[:10]]
+                parts.append(f"Clickable links: {', '.join(link_descs)}.")
+            if parts:
+                return _localize_english(" ".join(parts), language, self.translate)
+            return None  # let vision model describe visually if UIA exposed no form controls
+
+        if wants_buttons and not wants_links and buttons:
+            names = [f"{b.name}" + (" (disabled)" if not b.enabled else "") for b in buttons]
+            return self._slice_or_list("Clickable buttons", names, q, language)
+
+        if wants_links and not wants_buttons and links:
+            names = [l.name for l in links]
+            return self._slice_or_list("Clickable links", names, q, language)
+
+        return None
+
+    def _slice_or_list(self, heading: str, items: List[str], q: str, language: str) -> str:
+        sl = _parse_slice(q)
+        if sl is not None:
+            direction, count = sl
+            chosen = items[:count] if direction == "first" else items[-count:]
+            return ", ".join(chosen)
+        idx = _parse_index(q)
+        if idx is not None and not _ALL_RE.search(q):
+            if idx == -1:
+                return items[-1]
+            if 1 <= idx <= len(items):
+                return items[idx - 1]
+            return _localize_english(f"There are only {len(items)} {heading.lower()} in the focused window.", language, self.translate)
+        body = ", ".join(items[:20])
+        if language == LANG_HE:
+            return _localize_english(f"{heading}:", language, self.translate) + " " + body
+        return f"{heading}: {body}."
+
     def _pick_region(self, snapshot: WindowSnapshot, q: str) -> Optional[WindowRegion]:
         kinds = _matched_kinds(q)
         positions = _matched_positions(q)
@@ -680,7 +615,21 @@ class WindowAssistant:
                 score += 3
             if any(p in r.position for p in positions):
                 score += 2
+            spoken = r.spoken_label(snapshot.app_name).lower()
             if r.name and r.name.lower() in q_low:
+                score += 4
+            elif spoken and spoken in q_low:
+                score += 4
+            # Domain noun affinity between spoken area label (Ctrl+Alt+D) and follow-up request (Ctrl+Alt+L)
+            if "email" in spoken and re.search(r"\be-?mails?\b|\bmessages?\b|מייל|אימייל|הודע", q, re.I):
+                score += 4
+            elif "file" in spoken and re.search(r"\bfiles?\b|קובץ|קבצים", q, re.I):
+                score += 4
+            elif "folder" in spoken and re.search(r"\bfolders?\b|\bgroups?\b|תיקיי|קבוצ", q, re.I):
+                score += 4
+            elif "navigation" in spoken and re.search(r"\bnav(?:igation)?\b|\bside\s*bar\b|ניווט", q, re.I):
+                score += 4
+            elif "reading" in spoken and re.search(r"\breading\b|חלונית\s+קריאה", q, re.I):
                 score += 4
             if r.kind == "popup_menu" and ("popup_menu" in kinds or "menu" in kinds or wants_open_menu) and not wants_main_menu:
                 # When a dropdown/context/submenu is open (e.g. Notepad File/Edit menu), prefer it
@@ -703,6 +652,7 @@ class WindowAssistant:
         reg = self._pick_region(snapshot, q)
         if reg is None:
             return None
+        area_name = reg.spoken_label(snapshot.app_name)
         if reg.items:
             sl = _parse_slice(q)
             if sl is not None:
@@ -715,9 +665,9 @@ class WindowAssistant:
                     return reg.items[-1]
                 if 1 <= idx <= len(reg.items):
                     return reg.items[idx - 1]
-                msg = f"There are only {len(reg.items)} visible items in the {reg.label()}."
+                msg = f"There are only {len(reg.items)} visible items in the {area_name}."
                 return _localize_english(msg, language, self.translate)
-            header = f"{reg.label()}: "
+            header = f"{area_name}: "
             if reg.selected:
                 header += f"{reg.selected} is selected. "
             body = ", ".join(reg.items[:25])
@@ -758,7 +708,7 @@ class WindowAssistant:
                         return res.text
         # Fallback if UIA didn't expose the picture (e.g. empty alt) but we have the window screenshot + vision model
         if snapshot.screenshot and self._vision_model() is not None:
-            return None  # let step 5 ask Qwen3.5-4B on the focused window screenshot
+            return None  # let step 8 ask Qwen3.5-4B on the focused window screenshot
         return NOTICE_NO_IMAGES[language]
 
     def _uia_fallback_answer(self, snapshot: WindowSnapshot, q: str, language: str) -> str:
@@ -767,14 +717,34 @@ class WindowAssistant:
                 return _localize_english(
                     f"There are {len(snapshot.paragraphs)} paragraphs in the focused window.", language, self.translate
                 )
+            if _SENTENCE_RE.search(q):
+                return _localize_english(
+                    f"There are {len(_split_sentences(snapshot.paragraphs))} sentences in the focused window.",
+                    language,
+                    self.translate,
+                )
             if _IMAGE_RE.search(q):
                 return _localize_english(
                     f"There are {len(snapshot.images)} visible images in the focused window.", language, self.translate
                 )
+            if _BUTTONS_Q_RE.search(q):
+                return _localize_english(
+                    f"There are {len(snapshot.clickable_buttons())} clickable buttons in the focused window.",
+                    language,
+                    self.translate,
+                )
+            if _LINKS_Q_RE.search(q):
+                return _localize_english(
+                    f"There are {len(snapshot.clickable_links())} clickable links in the focused window.",
+                    language,
+                    self.translate,
+                )
             reg = self._pick_region(snapshot, q)
             if reg is not None and reg.items:
                 return _localize_english(
-                    f"There are {len(reg.items)} items in the {reg.label()}.", language, self.translate
+                    f"There are {len(reg.items)} items in the {reg.spoken_label(snapshot.app_name)}.",
+                    language,
+                    self.translate,
                 )
         reg_ans = self._handle_region_request(snapshot, q, language)
         if reg_ans is not None:
@@ -784,616 +754,3 @@ class WindowAssistant:
         if _FACTUAL_Q_RE.search(q):
             return NOTICE_NOT_IN_WINDOW[language]
         return NOTICE_CLARIFY_REQUEST[language]
-
-    # ------------------------------------------------------------------ form & clickable controls reading
-    def _handle_form_or_controls_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
-        """Read form fields AND clickable buttons (or list buttons/links specifically)."""
-        wants_form = bool(_FORM_RE.search(q))
-        wants_buttons = bool(_BUTTONS_Q_RE.search(q))
-        wants_links = bool(_LINKS_Q_RE.search(q))
-
-        fields = snapshot.form_fields()
-        buttons = snapshot.clickable_buttons()
-        links = snapshot.clickable_links()
-
-        if wants_form:
-            parts: List[str] = []
-            if fields:
-                field_descs = []
-                for f in fields[:20]:
-                    desc = f"{f.name or f.kind} ({f.kind})"
-                    if f.checked is not None:
-                        desc += " checked" if f.checked else " unchecked"
-                    elif f.value:
-                        desc += f", value {f.value}"
-                    field_descs.append(desc)
-                parts.append(f"Form fields: {', '.join(field_descs)}.")
-            if buttons:
-                btn_descs = [f"{b.name}" + (" (disabled)" if not b.enabled else "") for b in buttons[:15]]
-                parts.append(f"Clickable buttons: {', '.join(btn_descs)}.")
-            if links:
-                link_descs = [l.name for l in links[:10]]
-                parts.append(f"Clickable links: {', '.join(link_descs)}.")
-            if parts:
-                return _localize_english(" ".join(parts), language, self.translate)
-            return None  # let vision model describe visually if UIA exposed no form controls
-
-        if wants_buttons and not wants_links:
-            if buttons:
-                btn_descs = [f"{b.name}" + (" (disabled)" if not b.enabled else "") for b in buttons[:20]]
-                return _localize_english(f"Clickable buttons: {', '.join(btn_descs)}.", language, self.translate)
-            return None
-
-        if wants_links and not wants_buttons:
-            if links:
-                link_descs = [l.name for l in links[:20]]
-                return _localize_english(f"Clickable links: {', '.join(link_descs)}.", language, self.translate)
-            return None
-
-        return None
-
-    # ------------------------------------------------------------------ interactive actions (click / select / write / edit)
-    @staticmethod
-    def _all_controls(snapshot: WindowSnapshot) -> List[WindowControl]:
-        """Return ``snapshot.controls``, synthesizing entries from ``snapshot.regions`` if needed."""
-        controls = list(snapshot.controls)
-        if controls:
-            return controls
-        synthesized: List[WindowControl] = []
-        kind_map = {
-            "popup_menu": "menu_item",
-            "menu": "menu_item",
-            "toolbar": "button",
-            "tabs": "tab",
-            "list": "list_item",
-            "tree": "tree_item",
-        }
-        for r in snapshot.regions:
-            ck = kind_map.get(r.kind)
-            if ck and r.items:
-                cont = "Open Menu" if r.kind == "popup_menu" else (r.name or r.label())
-                for i, lbl in enumerate(r.items):
-                    ir = r.item_rects[i] if i < len(r.item_rects) else r.rect
-                    synthesized.append(WindowControl(kind=ck, name=lbl, position=r.position, rect=ir, container=cont))
-            elif r.kind in ("editor", "document"):
-                synthesized.append(WindowControl(kind="editor", name=r.name or "Editor", position=r.position, rect=r.rect))
-        return synthesized
-
-    @staticmethod
-    def _detect_kind_hint(text: str) -> str:
-        for kind, pat in _CONTROL_KIND_HINTS:
-            if re.search(pat, text, re.I):
-                return kind
-        return ""
-
-    @staticmethod
-    def _clean_target_label(raw: str) -> str:
-        s = re.sub(
-            r"\b(?:in|from|of)\s+(?:the\s+)?(?:file|edit|view|search|format|tools|help|window|insert|open|main)\s+menu\b",
-            " ",
-            raw or "",
-            flags=re.I,
-        )
-        cleaned = _STRIP_TARGET_NOISE_RE.sub(" ", s)
-        cleaned = re.sub(r"[?!.,'\"]+", " ", cleaned)
-        return " ".join(cleaned.split()).strip()
-
-    @staticmethod
-    def _base_control_name(name: str) -> str:
-        """Strip trailing shortcut hints like '(Ctrl+S)' or 'Ctrl+S' for fairer exact matching."""
-        s = re.sub(r"\s*\((?:Ctrl|Alt|Shift|F\d+)[^)]*\)\s*$", "", name or "", flags=re.I)
-        s = re.sub(r"\s+(?:Ctrl|Alt|Shift)\+\S+\s*$", "", s, flags=re.I)
-        return s.strip().lower()
-
-    def _resolve_control(
-        self,
-        snapshot: WindowSnapshot,
-        raw_target: str,
-        preferred_kinds: Tuple[str, ...] = (),
-        kind_hint: str = "",
-    ) -> Tuple[Optional[WindowControl], List[WindowControl]]:
-        """Resolve ``raw_target`` to ``(control, ambiguous_candidates)`` within ``snapshot``."""
-        controls = self._all_controls(snapshot)
-        if not controls:
-            return None, []
-        hint = kind_hint or self._detect_kind_hint(raw_target)
-        positions = _matched_positions(raw_target)
-        wants_open_menu = bool(_OPEN_MENU_RE.search(raw_target))
-        wants_main_menu = bool(_MAIN_MENU_RE.search(raw_target))
-
-        pool = controls
-        if preferred_kinds:
-            narrowed = [c for c in controls if c.kind in preferred_kinds]
-            if narrowed:
-                pool = narrowed
-
-        # Ordinal-only target (e.g. "the third item in the navigation bar", "the second link", "first button")
-        idx = _parse_index(raw_target)
-        label = self._clean_target_label(raw_target)
-        # Strip ordinal words from label to check if the request is purely positional/ordinal
-        ordinal_stripped = re.sub(
-            r"\b(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|"
-            r"last|final|\d+(?:st|nd|rd|th)?|one|two|three|four|five|six|seven|eight|nine|ten)\b|"
-            r"ראשון|ראשונה|שני|שנייה|שניה|שלישי|שלישית|רביעי|רביעית|חמישי|חמישית|אחרון|אחרונה",
-            " ",
-            label,
-            flags=re.I,
-        )
-        ordinal_stripped = re.sub(
-            r"\b(?:navigation|nav|left|right|top|bottom|center|middle|open|main|files?|emails?|messages?|rows?|entries)\b|"
-            r"ניווט|שמאל|ימין|ה?קובץ|ה?קבצים|מייל|הודעה",
-            " ",
-            ordinal_stripped,
-            flags=re.I,
-        )
-        ordinal_stripped = " ".join(ordinal_stripped.split()).strip()
-
-        if idx is not None and not ordinal_stripped:
-            filtered = pool
-            if hint:
-                by_kind = [c for c in filtered if c.kind == hint]
-                if by_kind:
-                    filtered = by_kind
-            if wants_open_menu:
-                by_open = [c for c in filtered if c.container == "Open Menu"]
-                if by_open:
-                    filtered = by_open
-            elif wants_main_menu:
-                by_main = [c for c in filtered if c.kind == "menu_item" and c.container != "Open Menu"]
-                if by_main:
-                    filtered = by_main
-            if positions:
-                by_pos = [c for c in filtered if any(p in c.position for p in positions)]
-                if by_pos:
-                    filtered = by_pos
-            if filtered:
-                if idx == -1:
-                    return filtered[-1], []
-                if 1 <= idx <= len(filtered):
-                    return filtered[idx - 1], []
-            return None, filtered[:5]
-
-        # Editor shortcut ("in the editor", "in the document")
-        if hint == "editor" and not ordinal_stripped:
-            editors = [c for c in pool if c.kind == "editor"]
-            if editors:
-                return editors[0], []
-
-        # Generic kind with no specific name (e.g. "click the button" when multiple buttons exist)
-        if not label and hint:
-            by_kind = [c for c in pool if c.kind == hint]
-            if len(by_kind) == 1:
-                return by_kind[0], []
-            if len(by_kind) > 1:
-                return None, by_kind[:5]
-
-        if not label:
-            return None, []
-
-        target_low = label.lower()
-        target_tokens = set(re.findall(r"[\w\u0590-\u05ff]+", target_low))
-        target_variants: List[str] = [target_low]
-        for he_key, en_syns in _HEBREW_UI_SYNONYMS.items():
-            if target_low == he_key or he_key in target_tokens:
-                for syn in en_syns:
-                    if syn not in target_variants:
-                        target_variants.append(syn)
-
-        def _score_variant(variant: str, cname: str, base_name: str, ctoks: set) -> int:
-            if variant == cname or variant == base_name:
-                return 100
-            if cname.startswith(variant) or base_name.startswith(variant):
-                return 72
-            if re.search(rf"(?:^|\W){re.escape(variant)}(?:$|\W)", cname):
-                return 64
-            if variant in cname or (len(base_name) >= 3 and base_name in variant):
-                return 50
-            vtoks = [t for t in re.findall(r"[\w\u0590-\u05ff]+", variant) if len(t) >= 2]
-            if vtoks and ctoks:
-                matched = 0
-                for vt in vtoks:
-                    if vt in ctoks or (len(vt) >= 4 and any(ct.startswith(vt[:5]) or vt.startswith(ct[:5]) for ct in ctoks if len(ct) >= 4)):
-                        matched += 1
-                coverage = matched / len(vtoks)
-                if coverage >= 0.75:
-                    return int(45 + 25 * coverage)
-                jaccard = matched / max(len(vtoks), len(ctoks))
-                if jaccard >= 0.5:
-                    return int(35 + 30 * jaccard)
-            return 0
-
-        scored: List[Tuple[int, WindowControl]] = []
-        for c in pool:
-            cname = (c.name or "").strip().lower()
-            base_name = self._base_control_name(c.name)
-            if not cname:
-                continue
-            ctoks = set(re.findall(r"[\w\u0590-\u05ff]+", base_name or cname))
-            score = max(_score_variant(v, cname, base_name, ctoks) for v in target_variants)
-            if score == 0:
-                continue
-            if hint and c.kind == hint:
-                score += 25
-            if positions and any(p in c.position for p in positions):
-                score += 15
-            if c.container == "Open Menu" and not wants_main_menu:
-                score += 12 if (wants_open_menu or hint == "menu_item") else 5
-            elif wants_main_menu and c.kind == "menu_item" and c.container != "Open Menu":
-                score += 15
-            if c.enabled:
-                score += 2
-            scored.append((score, c))
-
-        if not scored:
-            # Return up to 5 available controls of the hinted kind to help clarify
-            fallback_cands = [c for c in pool if (not hint or c.kind == hint) and c.name]
-            return None, fallback_cands[:5]
-
-        scored.sort(key=lambda pair: pair[0], reverse=True)
-        best_score, best_ctrl = scored[0]
-        if best_score < 45:
-            return None, [c for _, c in scored[:4]]
-
-        # Check for genuine ambiguity between different-named top matches
-        close = [c for sc, c in scored[1:5] if sc >= best_score - 12 and c.name.lower() != best_ctrl.name.lower()]
-        if close and best_score < 110:
-            return None, [best_ctrl] + close[:3]
-        return best_ctrl, []
-
-    def _format_confirmation_prompt(self, plan: ActionPlan, language: str) -> str:
-        name = (plan.control.name if plan.control else plan.target_label) or "this control"
-        if language == LANG_HE:
-            verb = {"click": "ללחוץ על", "select": "לבחור ב", "clear": "לנקות את", "replace": "להחליף את הטקסט ב"}.get(
-                plan.kind, "לבצע פעולה על"
-            )
-            return f"האם {verb} {name}? אמור כן לאישור או לא לביטול."
-        verb = {"click": "click", "select": "select", "clear": "clear", "replace": "replace the text in"}.get(
-            plan.kind, "activate"
-        )
-        return f"Do you want me to {verb} {name}? Say yes to confirm or no to cancel."
-
-    def _format_action_done(self, plan: ActionPlan, language: str) -> str:
-        name = (plan.control.name if plan.control else plan.target_label) or "the editor"
-        if language == LANG_HE:
-            if plan.kind == "click":
-                return f"לחצתי על {name}."
-            if plan.kind == "select":
-                return f"בחרתי ב{name}."
-            if plan.kind == "write":
-                return f"כתבתי {plan.text} ב{name}."
-            if plan.kind == "replace":
-                return f"החלפתי את הטקסט ב{name}."
-            if plan.kind == "clear":
-                return f"ניקיתי את {name}."
-        if plan.kind == "click":
-            return f"Clicked {name}."
-        if plan.kind == "select":
-            return f"Selected {name}."
-        if plan.kind == "write":
-            return f"Wrote {plan.text} in {name}."
-        if plan.kind == "replace":
-            return f"Replaced the text in {name}."
-        if plan.kind == "clear":
-            return f"Cleared {name}."
-        return "Done."
-
-    def _execute_or_confirm(self, snapshot: WindowSnapshot, plan: ActionPlan, language: str) -> str:
-        plan.risky = is_risky_action(plan.kind, plan.control, plan.target_label)
-        if plan.risky:
-            self._pending_action = plan
-            return self._format_confirmation_prompt(plan, language)
-        res = self.action_executor.execute(snapshot, plan)
-        if not res.ok:
-            if language == LANG_HE:
-                return f"לא הצלחתי לבצע את הפעולה: {res.error}"
-            return f"Could not perform the action: {res.error}"
-        return self._format_action_done(plan, language)
-
-    def _handle_pending_confirmation(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
-        plan = self._pending_action
-        if plan is None:
-            return None
-        if _YES_RE.search(q):
-            self._pending_action = None
-            res = self.action_executor.execute(snapshot, plan)
-            if not res.ok:
-                return f"לא הצלחתי לבצע את הפעולה: {res.error}" if language == LANG_HE else f"Could not perform the action: {res.error}"
-            return self._format_action_done(plan, language)
-        if _NO_RE.search(q):
-            self._pending_action = None
-            return NOTICE_ACTION_CANCELLED[language]
-        # User moved on to a brand new request: drop the pending confirmation and process q normally
-        self._pending_action = None
-        return None
-
-    def _handle_pending_clarification(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
-        clar = self._pending_clarification
-        if clar is None:
-            return None
-        if _NO_RE.search(q):
-            self._pending_clarification = None
-            return NOTICE_ACTION_CANCELLED[language]
-
-        if clar.kind == "need_text":
-            self._pending_clarification = None
-            plan = ActionPlan(
-                kind=clar.action_kind,
-                control=clar.target_control,
-                target_label=(clar.target_control.name if clar.target_control else "editor"),
-                text=q,
-            )
-            return self._execute_or_confirm(snapshot, plan, language)
-
-        if clar.kind == "disambiguate" and clar.candidates:
-            # Check ordinal ("the first one", "2") or candidate name match
-            idx = _parse_index(q)
-            chosen: Optional[WindowControl] = None
-            if idx == -1:
-                chosen = clar.candidates[-1]
-            elif idx is not None and 1 <= idx <= len(clar.candidates):
-                chosen = clar.candidates[idx - 1]
-            else:
-                q_low = self._clean_target_label(q).lower() or q.lower()
-                for c in clar.candidates:
-                    if q_low and (q_low in c.name.lower() or self._base_control_name(c.name) in q_low):
-                        chosen = c
-                        break
-            if chosen is not None:
-                self._pending_clarification = None
-                if clar.action_kind == "open_with":
-                    return self._execute_open_with(snapshot, chosen, clar.text, language)
-                plan = ActionPlan(
-                    kind=clar.action_kind,
-                    control=chosen,
-                    target_label=chosen.name,
-                    text=clar.text,
-                )
-                return self._execute_or_confirm(snapshot, plan, language)
-            # Not a match to the candidates: clear clarification and let normal routing handle a new request
-            self._pending_clarification = None
-            return None
-
-        self._pending_clarification = None
-        return None
-
-    def _ask_disambiguation(
-        self,
-        action_kind: str,
-        raw_target: str,
-        candidates: List[WindowControl],
-        language: str,
-        text: str = "",
-    ) -> str:
-        # Deduplicate candidate names while preserving order
-        uniq: List[WindowControl] = []
-        seen = set()
-        for c in candidates:
-            key = (c.name.lower(), c.container.lower())
-            if c.name and key not in seen:
-                seen.add(key)
-                uniq.append(c)
-        if uniq:
-            self._pending_clarification = ClarificationState(
-                kind="disambiguate", action_kind=action_kind, candidates=uniq[:5], text=text
-            )
-            names = ", ".join(c.name for c in uniq[:4])
-            if language == LANG_HE:
-                return f"לא בטוח למה התכוונת ב-{raw_target}. האפשרויות הן: {names}. איזו מהן לבחור?"
-            return f"Could you clarify which one you meant for {raw_target}: {names}?"
-        if language == LANG_HE:
-            return f"לא מצאתי את {raw_target} בחלון הפעיל. אפשר להבהיר על מה ללחוץ או באיזה שדה?"
-        return f"I could not find {raw_target} in the focused window. Could you clarify which button, link, menu item, or field you meant?"
-
-    def _resolve_editable_target(
-        self, snapshot: WindowSnapshot, raw_target: str
-    ) -> Tuple[Optional[WindowControl], List[WindowControl]]:
-        editable_kinds = ("input", "editor", "combobox")
-        if not raw_target:
-            controls = self._all_controls(snapshot)
-            editors = [c for c in controls if c.kind == "editor"]
-            if editors:
-                return editors[0], []
-            inputs = [c for c in controls if c.kind == "input"]
-            if len(inputs) == 1:
-                return inputs[0], []
-            if len(inputs) > 1:
-                return None, inputs[:5]
-            # Even if UIA exposed no explicit edit control, we can type into the currently focused cursor
-            return None, []
-        return self._resolve_control(snapshot, raw_target, preferred_kinds=editable_kinds)
-
-    def _resolve_file_target(
-        self, snapshot: WindowSnapshot, raw_file: str
-    ) -> Tuple[Optional[WindowControl], List[WindowControl]]:
-        """Resolve a spoken file target (named, ordinal, or currently selected) in the focused window."""
-        controls = self._all_controls(snapshot)
-        list_items = [c for c in controls if c.kind == "list_item"]
-
-        if not raw_file or _SELECTED_FILE_REF_RE.match(raw_file):
-            # Look for the currently selected item in any list region (e.g. File Explorer Items View)
-            for reg in snapshot.regions:
-                if reg.kind == "list" and reg.selected:
-                    for c in list_items:
-                        if c.name == reg.selected:
-                            return c, []
-                    for i, lbl in enumerate(reg.items):
-                        if lbl == reg.selected:
-                            ir = reg.item_rects[i] if i < len(reg.item_rects) else reg.rect
-                            return WindowControl("list_item", lbl, reg.position, ir, container=reg.name or "list"), []
-            if len(list_items) == 1:
-                return list_items[0], []
-            return None, list_items[:5]
-
-        return self._resolve_control(snapshot, raw_file, preferred_kinds=("list_item",), kind_hint="list_item")
-
-    def _get_popup_inspector(self) -> Callable[[int], List[WindowRegion]]:
-        if self._popup_inspector is not None:
-            return self._popup_inspector
-        from src.window_inspector import WindowInspector
-
-        return WindowInspector().inspect_open_popups
-
-    def _execute_open_with(
-        self, snapshot: WindowSnapshot, file_ctrl: WindowControl, requested_app: str, language: str
-    ) -> str:
-        app_clean = re.sub(r"^(?:the\s+)?(?:app\s+|application\s+|program\s+)?", "", (requested_app or "").strip(), flags=re.I)
-        app_clean = re.sub(r"\s+(?:app|application|program)$", "", app_clean, flags=re.I).strip() or requested_app.strip()
-        res = self.action_executor.open_with(
-            snapshot, file_ctrl, app_clean, inspect_popups_fn=self._get_popup_inspector()
-        )
-        if res.ok:
-            if language == LANG_HE:
-                return f"פותח את {file_ctrl.name} עם {res.matched_app}."
-            return f"Opening {file_ctrl.name} with {res.matched_app}."
-        if res.error == "app_not_found":
-            if language == LANG_HE:
-                return f"אני לא יודע לפתוח עם {app_clean}."
-            return f"I do not know to open with {app_clean}."
-        if res.error == "no_open_with_menu":
-            if language == LANG_HE:
-                return f"אפשרות פתח באמצעות אינה זמינה עבור {file_ctrl.name}."
-            return f"Open with is not available for {file_ctrl.name}."
-        if language == LANG_HE:
-            return f"לא הצלחתי לפתוח עם {app_clean}: {res.error}"
-        return f"Could not open with {app_clean}: {res.error}"
-
-    def _handle_action_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
-        # Never hijack explicit read/describe/list questions (e.g. "What is in the menu that I open?")
-        if re.match(r"^\s*(?:what|which|how|read|list|describe|tell|show|is\s+there|are\s+there)\b|^\s*(?:מה|איזה|אילו|כמה|תקריא?|הקרא|קרא|תתאר|תאר)", q, re.I):
-            return None
-
-        # Strip conversational lead-ins ("I want you to...", "אני רוצה ש...", "תוכל...", "אז...")
-        q_act = _CONVERSATIONAL_LEADIN_RE.sub("", q).strip() or q
-        if not (
-            _EN_OPEN_WITH_SELECTED_RE.match(q_act)
-            or _HE_OPEN_WITH_SELECTED_RE.match(q_act)
-            or _EN_OPEN_WITH_FILE_RE.match(q_act)
-            or _HE_OPEN_WITH_FILE_RE.match(q_act)
-            or _EN_REPLACE_RE.match(q_act)
-            or _HE_REPLACE_RE.match(q_act)
-            or _EN_CLEAR_RE.match(q_act)
-            or _HE_CLEAR_RE.match(q_act)
-            or _HE_WRITE_TARGET_FIRST_RE.match(q_act)
-            or _EN_WRITE_MISSING_TEXT_RE.match(q_act)
-            or _HE_WRITE_MISSING_TEXT_RE.match(q_act)
-            or _EN_WRITE_INTO_RE.match(q_act)
-            or _HE_WRITE_INTO_RE.match(q_act)
-            or _EN_INTO_WRITE_RE.match(q_act)
-            or _EN_WRITE_HERE_RE.match(q_act)
-            or _HE_WRITE_HERE_RE.match(q_act)
-            or _EN_CLICK_SELECT_RE.match(q_act)
-            or _HE_CLICK_SELECT_RE.match(q_act)
-        ):
-            m_mid = _MID_ACTION_CLAUSE_RE.search(q_act)
-            if m_mid:
-                q_act = m_mid.group(1).strip()
-
-        # 0. Open file with <app> (mimics right-click -> Open with -> <app>)
-        m_ow_sel = _EN_OPEN_WITH_SELECTED_RE.match(q_act) or _HE_OPEN_WITH_SELECTED_RE.match(q_act)
-        m_ow_file = None if m_ow_sel else (_EN_OPEN_WITH_FILE_RE.match(q_act) or _HE_OPEN_WITH_FILE_RE.match(q_act))
-        if m_ow_sel or m_ow_file:
-            raw_file = "" if m_ow_sel else (m_ow_file.group(1) or "").strip()
-            raw_app = (m_ow_sel.group(1) if m_ow_sel else m_ow_file.group(2) or "").strip()
-            file_ctrl, cands = self._resolve_file_target(snapshot, raw_file)
-            if file_ctrl is None:
-                return self._ask_disambiguation("open_with", raw_file or "the file", cands, language, text=raw_app)
-            return self._execute_open_with(snapshot, file_ctrl, raw_app, language)
-
-        # 1. Replace text
-        m = _EN_REPLACE_RE.match(q_act) or _HE_REPLACE_RE.match(q_act)
-        if m:
-            raw_target = (m.group(1) or "").strip()
-            new_text = (m.group(2) or "").strip()
-            ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
-            if raw_target and ctrl is None:
-                return self._ask_disambiguation("replace", raw_target, cands, language, text=new_text)
-            if not raw_target and ctrl is None and cands:
-                return self._ask_disambiguation("replace", "the text box", cands, language, text=new_text)
-            plan = ActionPlan(kind="replace", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"), text=new_text)
-            return self._execute_or_confirm(snapshot, plan, language)
-
-        # 2. Clear text
-        m = _EN_CLEAR_RE.match(q_act) or _HE_CLEAR_RE.match(q_act)
-        if m:
-            raw_target = (m.group(1) or "").strip()
-            ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
-            if ctrl is None and cands:
-                return self._ask_disambiguation("clear", raw_target, cands, language)
-            if raw_target and ctrl is None and not re.search(r"\b(?:editor|document|text)\b|עורך|מסמך|טקסט", raw_target, re.I):
-                return self._ask_disambiguation("clear", raw_target, cands, language)
-            plan = ActionPlan(kind="clear", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"))
-            return self._execute_or_confirm(snapshot, plan, language)
-
-        # 3. Write / Type text into a specific box or editor
-        m_he_tf = _HE_WRITE_TARGET_FIRST_RE.match(q_act)
-        if m_he_tf:
-            raw_target = (m_he_tf.group(1) or "").strip()
-            text_to_write = (m_he_tf.group(2) or "").strip().strip("'\"")
-            ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
-            if ctrl is None and cands:
-                return self._ask_disambiguation("write", raw_target, cands, language, text=text_to_write)
-            if ctrl is None and not re.search(r"עורך|מסמך|כאן", raw_target, re.I):
-                return self._ask_disambiguation("write", raw_target, cands, language, text=text_to_write)
-            plan = ActionPlan(kind="write", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"), text=text_to_write)
-            return self._execute_or_confirm(snapshot, plan, language)
-
-        m_missing = _EN_WRITE_MISSING_TEXT_RE.match(q_act) or _HE_WRITE_MISSING_TEXT_RE.match(q_act)
-        if m_missing:
-            raw_target = (m_missing.group(1) or "").strip()
-            ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
-            if ctrl is None and cands:
-                return self._ask_disambiguation("write", raw_target, cands, language)
-            target_name = ctrl.name if ctrl else raw_target
-            self._pending_clarification = ClarificationState(
-                kind="need_text", action_kind="write", target_control=ctrl
-            )
-            if language == LANG_HE:
-                return f"איזה טקסט תרצה שאכתוב ב{target_name}?"
-            return f"What text would you like me to write in {target_name}?"
-
-        m_into = _EN_WRITE_INTO_RE.match(q_act) or _HE_WRITE_INTO_RE.match(q_act)
-        if m_into:
-            text_to_write = (m_into.group(1) or "").strip().strip("'\"")
-            raw_target = (m_into.group(2) or "").strip()
-            ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
-            if ctrl is None and cands:
-                return self._ask_disambiguation("write", raw_target, cands, language, text=text_to_write)
-            if ctrl is None and not re.search(r"\b(?:editor|document|here|cursor)\b|עורך|מסמך|כאן", raw_target, re.I):
-                return self._ask_disambiguation("write", raw_target, cands, language, text=text_to_write)
-            plan = ActionPlan(kind="write", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"), text=text_to_write)
-            return self._execute_or_confirm(snapshot, plan, language)
-
-        m_rev = _EN_INTO_WRITE_RE.match(q_act)
-        if m_rev:
-            raw_target = (m_rev.group(1) or "").strip()
-            text_to_write = (m_rev.group(2) or "").strip().strip("'\"")
-            ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
-            if ctrl is None and cands:
-                return self._ask_disambiguation("write", raw_target, cands, language, text=text_to_write)
-            if ctrl is None and not re.search(r"\b(?:editor|document)\b", raw_target, re.I):
-                return self._ask_disambiguation("write", raw_target, cands, language, text=text_to_write)
-            plan = ActionPlan(kind="write", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"), text=text_to_write)
-            return self._execute_or_confirm(snapshot, plan, language)
-
-        m_here = _EN_WRITE_HERE_RE.match(q_act) or _HE_WRITE_HERE_RE.match(q_act)
-        if m_here:
-            text_to_write = (m_here.group(1) or "").strip().strip("'\"")
-            ctrl, cands = self._resolve_editable_target(snapshot, "")
-            if ctrl is None and cands:
-                return self._ask_disambiguation("write", "which text box", cands, language, text=text_to_write)
-            plan = ActionPlan(kind="write", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"), text=text_to_write)
-            return self._execute_or_confirm(snapshot, plan, language)
-
-        # 4. Click / Open / Select menu item, button, link, tab, checkbox, radio, list/tree item
-        m_act = _EN_CLICK_SELECT_RE.match(q_act) or _HE_CLICK_SELECT_RE.match(q_act)
-        if m_act:
-            verb = (m_act.group(1) or "").strip().lower()
-            raw_target = (m_act.group(2) or "").strip()
-            action_kind = "select" if any(v in verb for v in ("select", "choose", "pick", "בחר")) else "click"
-            ctrl, cands = self._resolve_control(snapshot, raw_target)
-            if ctrl is None:
-                return self._ask_disambiguation(action_kind, raw_target, cands, language)
-            plan = ActionPlan(kind=action_kind, control=ctrl, target_label=ctrl.name)
-            return self._execute_or_confirm(snapshot, plan, language)
-
-        return None

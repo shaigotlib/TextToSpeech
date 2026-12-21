@@ -182,6 +182,44 @@ class WindowRegion:
             "status": "status bar",
         }.get(self.kind, self.kind)
 
+    def spoken_label(self, app_name: str = "") -> str:
+        """Clean, natural spoken area name shared between Ctrl+Alt+D overview and Ctrl+Alt+L drill-down."""
+        app = (app_name or "").lower()
+        name_low = (self.name or "").lower()
+        if self.kind == "popup_menu":
+            return "open submenu"
+        if self.kind == "menu":
+            return "main menu"
+        if self.kind == "toolbar":
+            return f"{self.name} toolbar" if self.name and "toolbar" not in name_low and "ribbon" not in name_low else (self.name or "icon toolbar")
+        if self.kind == "tabs":
+            return "browser tabs" if any(b in app for b in ("chrome", "edge", "firefox")) else "tab bar"
+        if self.kind == "list":
+            if "breadcrumb" in name_low or "address" in name_low:
+                return self.name or "breadcrumbs"
+            if "email" in name_low or "message" in name_low or (
+                ("outlook" in app or "mail" in app) and "folder" not in name_low
+            ):
+                return "list of emails"
+            if "items view" in name_low or "file" in name_low or ("explorer" in app and self.position != "top"):
+                return "list of files"
+            return f"{self.name} list" if self.name and "list" not in name_low else (self.name or "list")
+        if self.kind == "tree":
+            if "outlook" in app or "mail" in app or "folder" in name_low:
+                return "list of folders"
+            if "explorer" in app or "navigation" in name_low:
+                return "navigation pane"
+            return f"{self.name} tree" if self.name and "tree" not in name_low else (self.name or "navigation tree")
+        if self.kind == "document":
+            if "outlook" in app or "reading" in name_low:
+                return "reading pane"
+            return self.name or "document area"
+        if self.kind == "editor":
+            return self.name or "text editor"
+        if self.kind == "status":
+            return "status bar"
+        return self.label()
+
 
 @dataclass
 class WindowControl:
@@ -247,9 +285,11 @@ class WindowSnapshot:
             f"Window title: {self.title or '(untitled)'}",
         ]
         if self.regions:
-            lines.append("Layout regions:")
+            lines.append("Named areas in this focused window:")
             for r in self.regions[:16]:
-                bits = [f"- [{r.position}] {r.label()}"]
+                spoken = r.spoken_label(self.app_name)
+                raw = f" [{r.name}]" if r.name and r.name.lower() not in spoken.lower() else ""
+                bits = [f"- [{r.position}] {spoken}{raw}"]
                 if r.selected:
                     bits.append(f"selected='{r.selected}'")
                 if r.items:
@@ -310,7 +350,7 @@ class WindowSnapshot:
                 desc = f"On the {r.position}" if r.position in ("left", "right") else f"At the {r.position}"
                 if r.position == "center":
                     desc = "In the center"
-                phrase = f"{desc} there is a {r.label()}"
+                phrase = f"{desc} there is a {r.spoken_label(self.app_name)}"
                 if r.items:
                     phrase += f" with {len(r.items)} item{'s' if len(r.items) != 1 else ''}"
                 if r.selected:

@@ -23,9 +23,7 @@ from src.voice_listener import (
     log_mel_spectrogram,
     slaney_mel_filters,
 )
-from src.window_actions import WindowActionExecutor, is_risky_action, match_open_with_app
 from src.window_assistant import (
-    NOTICE_ACTION_CANCELLED,
     NOTICE_CLARIFY_REQUEST,
     NOTICE_LISTENING,
     NOTICE_NO_IMAGES,
@@ -720,69 +718,17 @@ class TestServiceWindowHotkeys(unittest.TestCase):
         svc._listen_thread.join(timeout=3.0)
 
 
-class TestWindowActionsAndForms(unittest.TestCase):
-    def make_executor(self, focus_in_editor=False):
-        events = []
-        exec_ = WindowActionExecutor(
-            click_fn=lambda x, y: events.append(("click", x, y)),
-            right_click_fn=lambda x, y: events.append(("rclick", x, y)),
-            hover_fn=lambda x, y: events.append(("hover", x, y)),
-            escape_fn=lambda: events.append(("esc",)),
-            type_fn=lambda t: events.append(("type", t)),
-            clear_fn=lambda: events.append(("clear",)),
-            focus_check_fn=lambda r: focus_in_editor,
-            foreground_fn=lambda h: events.append(("fg", h)),
-            sleep_fn=lambda s: None,
-            menu_wait_s=0.0,
-        )
-        return exec_, events
-
-    def sample_form_snapshot(self):
-        return WindowSnapshot(
-            hwnd=500,
-            process_name="chrome.exe",
-            app_name="Google Chrome",
-            title="Contact Form",
-            rect=(0, 0, 1200, 900),
-            regions=[
-                WindowRegion("menu", "top", "Main Menu", ["File", "Edit", "View"],
-                             item_rects=[(10, 10, 50, 30), (60, 10, 100, 30), (110, 10, 150, 30)]),
-                WindowRegion("popup_menu", "top-left", "Open Menu", ["New", "Save as (Ctrl+Shift+S)", "Exit"],
-                             item_rects=[(10, 40, 180, 64), (10, 66, 180, 90), (10, 92, 180, 116)]),
-                WindowRegion("tree", "left", "Navigation Pane", ["Home", "Documents", "Downloads"],
-                             item_rects=[(10, 120, 200, 150), (10, 152, 200, 182), (10, 184, 200, 214)]),
-            ],
-            controls=[
-                WindowControl("menu_item", "File", "top-left", (10, 10, 50, 30), container="Main Menu"),
-                WindowControl("menu_item", "Edit", "top-left", (60, 10, 100, 30), container="Main Menu"),
-                WindowControl("menu_item", "New", "top-left", (10, 40, 180, 64), container="Open Menu"),
-                WindowControl("menu_item", "Save as (Ctrl+Shift+S)", "top-left", (10, 66, 180, 90), container="Open Menu"),
-                WindowControl("menu_item", "Exit", "top-left", (10, 92, 180, 116), container="Open Menu"),
-                WindowControl("tree_item", "Home", "left", (10, 120, 200, 150), container="Navigation Pane"),
-                WindowControl("tree_item", "Documents", "left", (10, 152, 200, 182), container="Navigation Pane"),
-                WindowControl("tree_item", "Downloads", "left", (10, 184, 200, 214), container="Navigation Pane"),
-                WindowControl("input", "Full Name", "center", (300, 160, 700, 195), value="Shai"),
-                WindowControl("input", "Search", "top", (300, 60, 700, 95), value=""),
-                WindowControl("checkbox", "Subscribe", "center", (300, 220, 450, 245), checked=True),
-                WindowControl("editor", "Editor", "center", (300, 280, 900, 600)),
-                WindowControl("link", "Privacy Policy", "bottom", (300, 640, 440, 665)),
-                WindowControl("link", "Terms of Service", "bottom", (460, 640, 620, 665)),
-                WindowControl("button", "Help", "bottom-left", (300, 700, 380, 736)),
-                WindowControl("button", "Save", "bottom", (400, 700, 480, 736)),
-                WindowControl("button", "Submit", "bottom", (500, 700, 600, 736)),
-                WindowControl("button", "Delete", "bottom-right", (620, 700, 720, 736)),
-            ],
-        )
-
+class TestWindowOverviewDrillDownAndForms(unittest.TestCase):
     def test_form_extraction_and_description_includes_clickable_buttons_and_links(self):
         win = El(50032, "Sign Up - Chrome", (0, 0, 1200, 800), hwnd=55)
         doc = El(50030, "Sign Up Form", (0, 40, 1200, 760), parent=win)
         name_box = El(50004, "Full Name", (100, 120, 400, 150), parent=doc, patterns={10002: FakeValuePattern("Alice")})
         agree = El(50002, "Accept Terms", (100, 170, 260, 196), parent=doc, patterns={10015: FakeTogglePattern(1)})
         privacy = El(50005, "Privacy Policy", (100, 210, 240, 234), parent=doc)
+        terms = El(50005, "Terms of Service", (260, 210, 420, 234), parent=doc)
         submit = El(50000, "Submit", (100, 260, 200, 296), parent=doc)
         cancel = El(50000, "Cancel", (220, 260, 320, 296), parent=doc)
-        doc.children = [name_box, agree, privacy, submit, cancel]
+        doc.children = [name_box, agree, privacy, terms, submit, cancel]
         win.children = [doc]
 
         backend = UiaBackend(client=FakeUia(None, win), module=FakeUiaModule)
@@ -795,157 +741,173 @@ class TestWindowActionsAndForms(unittest.TestCase):
         )
         snap = inspector.inspect_focused()
         self.assertEqual([b.name for b in snap.clickable_buttons()], ["Submit", "Cancel"])
-        self.assertEqual([l.name for l in snap.clickable_links()], ["Privacy Policy"])
+        self.assertEqual([l.name for l in snap.clickable_links()], ["Privacy Policy", "Terms of Service"])
         self.assertEqual([f.name for f in snap.form_fields()], ["Full Name", "Accept Terms"])
 
         # Ctrl+Alt+D overview includes form fields, clickable buttons, and links
         overview = snap.fallback_overview()
         self.assertIn("Full Name", overview)
         self.assertIn("Clickable buttons: Submit, Cancel", overview)
-        self.assertIn("Clickable links: Privacy Policy", overview)
+        self.assertIn("Clickable links: Privacy Policy, Terms of Service", overview)
 
-        # Ctrl+Alt+L reading the form describes fields AND clickable buttons
+        # Ctrl+Alt+L reading the form describes fields AND clickable buttons, plus ordinal button/link lookup
         assistant = WindowAssistant(local_model_getter=lambda: None)
         form_read = assistant.answer_request(snap, "read the form", "en")
         self.assertIn("Full Name", form_read)
         self.assertIn("Accept Terms", form_read)
         self.assertIn("Clickable buttons: Submit, Cancel", form_read)
-        btns = assistant.answer_request(snap, "what buttons are here?", "en")
-        self.assertIn("Submit, Cancel", btns)
-        links = assistant.answer_request(snap, "list the links", "en")
-        self.assertIn("Privacy Policy", links)
+        self.assertIn("Submit, Cancel", assistant.answer_request(snap, "what buttons are here?", "en"))
+        self.assertEqual(assistant.answer_request(snap, "what is the second button?", "en"), "Cancel")
+        self.assertIn("Privacy Policy, Terms of Service", assistant.answer_request(snap, "list the links", "en"))
+        self.assertEqual(assistant.answer_request(snap, "read the second link", "en"), "Terms of Service")
 
-    def test_click_button_link_menu_item_and_select_nav_item(self):
-        exec_, events = self.make_executor()
-        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
-        snap = self.sample_form_snapshot()
+    def test_ctrl_alt_d_overview_to_ctrl_alt_l_email_and_folder_drilldown(self):
+        snap = WindowSnapshot(
+            hwnd=501,
+            process_name="OUTLOOK.EXE",
+            app_name="Microsoft Outlook",
+            title="Inbox - Outlook",
+            rect=(0, 0, 1600, 900),
+            regions=[
+                WindowRegion("menu", "top", "Main Menu", ["Home", "View", "Help"]),
+                WindowRegion("tree", "left", "Folders", ["Inbox", "Sent", "Drafts"], selected="Inbox"),
+                WindowRegion(
+                    "list", "center", "Email List",
+                    ["Alice: Kickoff", "Bob: Quarterly budget", "Carol: Release notes"],
+                ),
+                WindowRegion("document", "right", "Reading Pane", []),
+            ],
+            paragraphs=[
+                "Hello team. Please review the budget numbers before Friday.",
+                "Let me know if anything is missing.",
+            ],
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        # 1) Ctrl+Alt+D names the repeatable areas clearly
+        overview = assistant.describe_window(snap, language="en")
+        self.assertIn("list of emails", overview)
+        self.assertIn("list of folders", overview)
+        self.assertIn("Inbox is selected", overview)
+        self.assertIn("reading pane", overview)
 
-        # Open File menu (safe -> clicks immediately)
-        ans1 = assistant.answer_request(snap, "Please open the File menu", "en")
-        self.assertEqual(ans1, "Clicked File.")
-        self.assertIn(("click", 30, 20), events)
+        # 2) Ctrl+Alt+L drills directly into any area described by Ctrl+Alt+D (English & Hebrew + conversational lead-ins)
+        self.assertEqual(assistant.answer_request(snap, "read the second email", "en"), "Bob: Quarterly budget")
+        self.assertEqual(
+            assistant.answer_request(snap, "I want you to read the second email", "en"),
+            "Bob: Quarterly budget",
+        )
+        self.assertEqual(assistant.answer_request(snap, "תקריא את המייל השני", "he"), "Bob: Quarterly budget")
+        self.assertEqual(
+            assistant.answer_request(snap, "אני רוצה שתקריא לי את המייל השני", "he"),
+            "Bob: Quarterly budget",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "read the first 2 emails", "en"),
+            "Alice: Kickoff, Bob: Quarterly budget",
+        )
+        self.assertEqual(assistant.answer_request(snap, "read the last email", "en"), "Carol: Release notes")
+        self.assertIn("Inbox is selected", assistant.answer_request(snap, "which folder is selected?", "en"))
+        self.assertIn("Inbox", assistant.answer_request(snap, "איזו תיקייה נבחרה?", "he"))
+        reading_pane = assistant.answer_request(snap, "read the reading pane", "en")
+        self.assertIn("Please review the budget numbers before Friday.", reading_pane)
+        self.assertIn("Let me know if anything is missing.", reading_pane)
 
-        # Select Save As in the File menu (matches Open Menu item with shortcut stripped)
-        events.clear()
-        ans2 = assistant.answer_request(snap, "Select Save as in the File menu", "en")
-        self.assertIn("Selected Save as", ans2)
-        self.assertIn(("click", 95, 78), events)
+    def test_file_explorer_breadcrumbs_do_not_override_file_list(self):
+        snap = WindowSnapshot(
+            hwnd=502,
+            process_name="explorer.exe",
+            app_name="File Explorer",
+            title="Specs - File Explorer",
+            regions=[
+                WindowRegion("list", "top", "Breadcrumbs", ["This PC", "Users", "Shai", "Documents", "Specs"]),
+                WindowRegion("list", "center", "Items View", ["design.docx", "notes.txt"]),
+            ],
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        overview = assistant.describe_window(snap, language="en")
+        self.assertIn("Breadcrumbs", overview)
+        self.assertIn("list of files", overview)
+        # Even though Breadcrumbs has 5 items and Items View has only 2, "second file" picks Items View!
+        self.assertEqual(assistant.answer_request(snap, "read the second file", "en"), "notes.txt")
+        self.assertEqual(assistant.answer_request(snap, "תקריא את הקובץ הראשון", "he"), "design.docx")
 
-        # Click the second link
-        events.clear()
-        ans3 = assistant.answer_request(snap, "Click the second link", "en")
-        self.assertEqual(ans3, "Clicked Terms of Service.")
-        self.assertIn(("click", 540, 652), events)
+    def test_verbatim_sentence_reading_english_and_hebrew(self):
+        snap = WindowSnapshot(
+            hwnd=503,
+            process_name="Notepad.exe",
+            app_name="Notepad",
+            title="draft.txt - Notepad",
+            paragraphs=[
+                "First sentence here. Second sentence has details! Third sentence asks a question?",
+                "Fourth sentence closes the document.",
+            ],
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        self.assertEqual(
+            assistant.answer_request(snap, "read the second sentence", "en"),
+            "Second sentence has details!",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "read the first two sentences", "en"),
+            "First sentence here. Second sentence has details!",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "תוכל להקריא את המשפט האחרון?", "he"),
+            "Fourth sentence closes the document.",
+        )
+        self.assertEqual(
+            assistant.answer_request(snap, "תקריא את המשפט השלישי", "he"),
+            "Third sentence asks a question?",
+        )
+        self.assertIn("4 sentences", assistant.answer_request(snap, "how many sentences are there?", "en"))
 
-        # Select the third item in the navigation bar
-        events.clear()
-        ans4 = assistant.answer_request(snap, "Select the third item in the navigation bar", "en")
-        self.assertEqual(ans4, "Selected Downloads.")
-        self.assertIn(("click", 105, 199), events)
+    def test_last_overview_passed_to_grounded_qa_and_preserved_across_toggles(self):
+        prompts = []
+        model = mock.MagicMock()
+        model.device = "cuda"
 
-        # Click Help button
-        events.clear()
-        ans5 = assistant.answer_request(snap, "Click the Help button", "en")
-        self.assertEqual(ans5, "Clicked Help.")
-        self.assertIn(("click", 340, 718), events)
+        def fake_raw(media, data, cancelled=None, prompt="", max_tokens=0):
+            prompts.append(prompt)
+            if "Describe this focused application window" in prompt:
+                return "The focused window is Microsoft Outlook. In the center is a list of emails."
+            return "The second email is from Bob about the quarterly budget."
 
-    def test_risky_action_requires_spoken_confirmation_and_supports_yes_and_no(self):
-        exec_, events = self.make_executor()
-        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
-        snap = self.sample_form_snapshot()
+        model.describe_raw.side_effect = fake_raw
+        snap = WindowSnapshot(
+            hwnd=504,
+            process_name="OUTLOOK.EXE",
+            app_name="Microsoft Outlook",
+            title="Inbox - Outlook",
+            regions=[WindowRegion("list", "center", "Email List", ["Alice: Kickoff", "Bob: Quarterly budget"])],
+            screenshot=png_bytes(400, 250),
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: model)
+        overview = assistant.describe_window(snap, language="en")
+        self.assertIn("list of emails", overview)
 
-        self.assertTrue(is_risky_action("click", WindowControl("button", "Submit")))
-        self.assertTrue(is_risky_action("click", WindowControl("button", "מחק")))
-        self.assertFalse(is_risky_action("click", WindowControl("button", "Help")))
+        # Session resets (Ctrl+Alt+L toggle ON/OFF) preserve the saved Ctrl+Alt+D overview
+        assistant.reset_session()
+        ans = assistant.answer_request(snap, "summarize the budget discussion mentioned in the emails", "en")
+        self.assertIn("quarterly budget", ans)
+        self.assertIn("Previous high-level overview given to the user (Ctrl+Alt+D):", prompts[1])
+        self.assertIn("In the center is a list of emails.", prompts[1])
 
-        # 1) Submit asks confirmation, then "yes" clicks it
-        prompt = assistant.answer_request(snap, "Click Submit", "en")
-        self.assertIn("Do you want me to click Submit?", prompt)
-        self.assertEqual(events, [])
-        done = assistant.answer_request(snap, "yes", "en")
-        self.assertEqual(done, "Clicked Submit.")
-        self.assertIn(("click", 550, 718), events)
+    def test_read_only_and_clarification_on_unclear_requests(self):
+        snap = WindowSnapshot(
+            hwnd=505,
+            process_name="Notepad.exe",
+            app_name="Notepad",
+            title="notes.txt - Notepad",
+            paragraphs=["Alpha line."],
+        )
+        assistant = WindowAssistant(local_model_getter=lambda: None)
+        # Unclear requests ask for clarification in the active language
+        self.assertEqual(assistant.answer_request(snap, "do that thing over there", "en"), NOTICE_CLARIFY_REQUEST["en"])
+        self.assertEqual(assistant.answer_request(snap, "תעשה את הדבר ההוא", "he"), NOTICE_CLARIFY_REQUEST["he"])
+        # Asking to describe this window inside Ctrl+Alt+L returns the overview
+        self.assertIn("Notepad", assistant.answer_request(snap, "describe this window", "en"))
 
-        # 2) Delete asks confirmation, then "no" cancels cleanly
-        events.clear()
-        prompt2 = assistant.answer_request(snap, "Click Delete", "en")
-        self.assertIn("Do you want me to click Delete?", prompt2)
-        cancelled = assistant.answer_request(snap, "no", "en")
-        self.assertEqual(cancelled, NOTICE_ACTION_CANCELLED["en"])
-        self.assertEqual(events, [])
-
-    def test_write_replace_and_clear_text_in_textbox_and_editor(self):
-        # 1) Write into named text box (clicks to focus, inserts without clearing)
-        exec_, events = self.make_executor(focus_in_editor=False)
-        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
-        snap = self.sample_form_snapshot()
-
-        ans = assistant.answer_request(snap, "Write quarterly budget in the Search box", "en")
-        self.assertEqual(ans, "Wrote quarterly budget in Search.")
-        self.assertIn(("click", 500, 77), events)
-        self.assertIn(("type", "quarterly budget"), events)
-        self.assertNotIn(("clear",), events)
-
-        # 2) Write in already-focused editor preserves cursor (no click!)
-        exec2, events2 = self.make_executor(focus_in_editor=True)
-        assistant2 = WindowAssistant(local_model_getter=lambda: None, action_executor=exec2)
-        ans2 = assistant2.answer_request(snap, "Write hello world in the editor", "en")
-        self.assertEqual(ans2, "Wrote hello world in Editor.")
-        self.assertNotIn("click", [e[0] for e in events2])
-        self.assertIn(("type", "hello world"), events2)
-
-        # 3) Hebrew write in editor
-        events2.clear()
-        ans_he = assistant2.answer_request(snap, "כתוב שלום עולם בעורך", "he")
-        self.assertIn("שלום עולם", ans_he)
-        self.assertIn(("type", "שלום עולם"), events2)
-
-        # 4) Replace non-empty text box asks confirmation, then clears + writes on "yes"
-        events.clear()
-        p_rep = assistant.answer_request(snap, "Replace text in Full Name with Jane Doe", "en")
-        self.assertIn("Do you want me to replace the text in Full Name?", p_rep)
-        self.assertEqual(events, [])
-        done_rep = assistant.answer_request(snap, "yes", "en")
-        self.assertEqual(done_rep, "Replaced the text in Full Name.")
-        self.assertIn(("clear",), events)
-        self.assertIn(("type", "Jane Doe"), events)
-
-        # 5) Clear editor asks confirmation, then clears on "yes"
-        events.clear()
-        p_clr = assistant.answer_request(snap, "Clear the editor", "en")
-        self.assertIn("Do you want me to clear Editor?", p_clr)
-        done_clr = assistant.answer_request(snap, "yes", "en")
-        self.assertEqual(done_clr, "Cleared Editor.")
-        self.assertIn(("clear",), events)
-
-    def test_clarification_on_missing_text_ambiguous_target_and_unclear_request(self):
-        exec_, events = self.make_executor()
-        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
-        snap = self.sample_form_snapshot()
-
-        # 1) Write command missing text -> asks what to write -> next utterance types it!
-        ask = assistant.answer_request(snap, "Write in the Search box", "en")
-        self.assertIn("What text would you like me to write in Search?", ask)
-        done = assistant.answer_request(snap, "annual report", "en")
-        self.assertEqual(done, "Wrote annual report in Search.")
-        self.assertIn(("type", "annual report"), events)
-
-        # 2) Ambiguous generic target ("Click the button") -> lists options -> follow-up picks one!
-        events.clear()
-        ask2 = assistant.answer_request(snap, "Click the button", "en")
-        self.assertIn("clarify", ask2.lower())
-        self.assertIn("Help", ask2)
-        done2 = assistant.answer_request(snap, "the first one", "en")
-        self.assertEqual(done2, "Clicked Help.")
-        self.assertIn(("click", 340, 718), events)
-
-        # 3) Unclear / unrecognized utterance asks for clarification instead of silent failure
-        unclear = assistant.answer_request(snap, "do that thing over there", "en")
-        self.assertEqual(unclear, NOTICE_CLARIFY_REQUEST["en"])
-        unclear_he = assistant.answer_request(snap, "תעשה את הדבר ההוא", "he")
-        self.assertEqual(unclear_he, NOTICE_CLARIFY_REQUEST["he"])
-
-    def test_ctrl_alt_l_multiple_toggles_1_3_5_work_and_reset_session(self):
+    def test_ctrl_alt_l_multiple_toggles_1_3_5_work_and_preserve_overview(self):
         svc_test = TestServiceWindowHotkeys()
         listener = mock.MagicMock()
         listener.is_available.return_value = True
@@ -957,206 +919,17 @@ class TestWindowActionsAndForms(unittest.TestCase):
         listener.listen_once.side_effect = wait_until_stopped
         svc, engine = svc_test.make_service(kb="en", listener=listener)
 
-        # 1st (ON), 2nd (OFF), 3rd (ON), 4th (OFF), 5th (ON), 6th (OFF)
+        # Describe window first (Ctrl+Alt+D), then toggle Ctrl+Alt+L ON/OFF 3 times (1st..6th)
+        svc.on_describe_window_pressed()
+        saved = svc.window_assistant._last_overview
+        self.assertIsNotNone(saved)
         for cycle in range(3):
             svc.on_voice_listen_pressed()  # odd press -> ON
             self.assertTrue(svc.is_listening(), f"cycle {cycle} odd press should enable listening")
-            svc.window_assistant._pending_action = object()  # simulate stale confirmation
             svc.on_voice_listen_pressed()  # even press -> OFF
             svc._listen_thread.join(timeout=3.0)
             self.assertFalse(svc.is_listening(), f"cycle {cycle} even press should stop listening")
-            self.assertIsNone(svc.window_assistant._pending_action)
-
-    def test_open_file_with_app_mimics_right_click_open_with_submenu(self):
-        self.assertEqual(match_open_with_app("Notepad", ["Notepad++", "Notepad", "Choose another app"]), 1)
-        self.assertEqual(match_open_with_app("Notepad plus plus", ["Notepad", "Notepad++", "Choose another app"]), 1)
-        self.assertIsNone(match_open_with_app("Choose another app", ["Notepad", "Choose another app"]))
-
-        file_snap = WindowSnapshot(
-            hwnd=600,
-            process_name="explorer.exe",
-            app_name="File Explorer",
-            title="Documents - File Explorer",
-            regions=[
-                WindowRegion(
-                    "list", "center", "Items View",
-                    ["notes.txt", "readme.md"],
-                    selected="notes.txt",
-                    item_rects=[(300, 150, 700, 180), (300, 185, 700, 215)],
-                )
-            ],
-            controls=[
-                WindowControl("list_item", "notes.txt", "center", (300, 150, 700, 180), container="Items View"),
-                WindowControl("list_item", "readme.md", "center", (300, 185, 700, 215), container="Items View"),
-            ],
-        )
-
-        ctx_menu = WindowRegion(
-            "popup_menu", "center", "Open Menu",
-            ["Open", "Open with", "Copy", "Delete"],
-            item_rects=[(500, 180, 680, 206), (500, 208, 680, 234), (500, 236, 680, 262), (500, 264, 680, 290)],
-        )
-        open_with_sub = WindowRegion(
-            "popup_menu", "center", "Open Menu",
-            ["Notepad", "Notepad++", "Visual Studio Code", "Choose another app"],
-            item_rects=[(682, 208, 860, 234), (682, 236, 860, 262), (682, 264, 860, 290), (682, 292, 860, 318)],
-        )
-
-        # 1) "Open notes.txt with Notepad" -> right-click notes.txt, hover Open with, click Notepad
-        exec_, events = self.make_executor()
-        popup_seq = [[ctx_menu], [open_with_sub, ctx_menu]]
-        assistant = WindowAssistant(
-            local_model_getter=lambda: None,
-            action_executor=exec_,
-            popup_inspector=lambda h: popup_seq.pop(0),
-        )
-        ans = assistant.answer_request(file_snap, "Open notes.txt with Notepad", "en")
-        self.assertEqual(ans, "Opening notes.txt with Notepad.")
-        self.assertEqual(
-            events,
-            [("fg", 600), ("rclick", 500, 165), ("hover", 590, 221), ("click", 771, 221)],
-        )
-
-        # 2) "Open this file with Notepad plus plus" uses currently selected file -> clicks Notepad++
-        exec2, events2 = self.make_executor()
-        popup_seq2 = [[ctx_menu], [open_with_sub, ctx_menu]]
-        assistant2 = WindowAssistant(
-            local_model_getter=lambda: None,
-            action_executor=exec2,
-            popup_inspector=lambda h: popup_seq2.pop(0),
-        )
-        ans2 = assistant2.answer_request(file_snap, "Open this file with Notepad plus plus", "en")
-        self.assertEqual(ans2, "Opening notes.txt with Notepad++.")
-        self.assertIn(("click", 771, 249), events2)
-
-        # 3) "Show more options" fallback + ordinal file ("second file" -> readme.md) + VS Code
-        modern_menu = WindowRegion(
-            "popup_menu", "center", "Open Menu",
-            ["Open", "Show more options"],
-            item_rects=[(500, 180, 680, 206), (500, 208, 680, 234)],
-        )
-        exec3, events3 = self.make_executor()
-        popup_seq3 = [[modern_menu], [ctx_menu], [open_with_sub, ctx_menu]]
-        assistant3 = WindowAssistant(
-            local_model_getter=lambda: None,
-            action_executor=exec3,
-            popup_inspector=lambda h: popup_seq3.pop(0),
-        )
-        ans3 = assistant3.answer_request(file_snap, "Open the second file with VS Code", "en")
-        self.assertEqual(ans3, "Opening readme.md with Visual Studio Code.")
-        self.assertIn(("rclick", 500, 200), events3)
-        self.assertIn(("click", 771, 277), events3)
-
-    def test_open_file_with_unknown_app_dismisses_menu_and_speaks_exact_notice(self):
-        file_snap = WindowSnapshot(
-            hwnd=601,
-            process_name="explorer.exe",
-            app_name="File Explorer",
-            title="Documents - File Explorer",
-            regions=[
-                WindowRegion("list", "center", "Items View", ["notes.txt"], selected="notes.txt",
-                             item_rects=[(300, 150, 700, 180)])
-            ],
-            controls=[WindowControl("list_item", "notes.txt", "center", (300, 150, 700, 180), container="Items View")],
-        )
-        ctx_menu = WindowRegion(
-            "popup_menu", "center", "Open Menu",
-            ["Open", "Open with"],
-            item_rects=[(500, 180, 680, 206), (500, 208, 680, 234)],
-        )
-        open_with_sub = WindowRegion(
-            "popup_menu", "center", "Open Menu",
-            ["Notepad", "Notepad++", "Choose another app"],
-            item_rects=[(682, 208, 860, 234), (682, 236, 860, 262), (682, 264, 860, 290)],
-        )
-
-        # English: unrecognized app -> dismiss menu via Escape and say exact required phrase
-        exec_, events = self.make_executor()
-        popup_seq = [[ctx_menu], [open_with_sub, ctx_menu]]
-        assistant = WindowAssistant(
-            local_model_getter=lambda: None,
-            action_executor=exec_,
-            popup_inspector=lambda h: popup_seq.pop(0),
-        )
-        ans = assistant.answer_request(file_snap, "Open notes.txt with BananaApp", "en")
-        self.assertEqual(ans, "I do not know to open with BananaApp.")
-        self.assertIn(("esc",), events)
-        self.assertNotIn("click", [e[0] for e in events])
-
-        # Hebrew: unrecognized app
-        exec_he, events_he = self.make_executor()
-        popup_seq_he = [[ctx_menu], [open_with_sub, ctx_menu]]
-        assistant_he = WindowAssistant(
-            local_model_getter=lambda: None,
-            action_executor=exec_he,
-            popup_inspector=lambda h: popup_seq_he.pop(0),
-        )
-        ans_he = assistant_he.answer_request(file_snap, "פתח את notes.txt עם BananaApp", "he")
-        self.assertEqual(ans_he, "אני לא יודע לפתוח עם BananaApp.")
-        self.assertIn(("esc",), events_he)
-
-    def test_conversational_hebrew_actions_and_llm_action_bridge(self):
-        chrome_snap = WindowSnapshot(
-            hwnd=700,
-            process_name="chrome.exe",
-            app_name="Google Chrome",
-            title="New Tab - Google Chrome",
-            rect=(0, 0, 1400, 900),
-            screenshot=png_bytes(300, 200),
-            controls=[
-                WindowControl("tab", "Best Diagramming | Draw Diagrams Quickly and Easily", "top", (20, 4, 260, 34)),
-                WindowControl("tab", "New Tab", "top", (270, 4, 420, 34)),
-                WindowControl("input", "Address and search bar", "top", (200, 46, 1000, 78)),
-                WindowControl("link", "Courses", "top", (300, 110, 380, 134)),
-                WindowControl("link", "Google Translate", "bottom", (400, 520, 520, 560)),
-                WindowControl("button", "Delete", "bottom-right", (900, 700, 980, 736)),
-            ],
-        )
-
-        # 1) "אני רוצה שתכתוב בשורה של החיפוש את המילה לומדים ונהנים."
-        exec_, events = self.make_executor()
-        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
-        ans1 = assistant.answer_request(chrome_snap, "אני רוצה שתכתוב בשורה של החיפוש את המילה לומדים ונהנים.", "he")
-        self.assertIn("לומדים ונהנים", ans1)
-        self.assertIn(("click", 600, 62), events)
-        self.assertIn(("type", "לומדים ונהנים"), events)
-
-        # 2) "אני רוצה שתעשה פעולה פשוטה אני רוצים שאתה תלחץ על התפריט שכתוב שם COURSES"
-        events.clear()
-        ans2 = assistant.answer_request(
-            chrome_snap, "אני רוצה שתעשה פעולה פשוטה אני רוצים שאתה תלחץ על התפריט שכתוב שם COURSES", "he"
-        )
-        self.assertIn("Courses", ans2)
-        self.assertIn(("click", 340, 122), events)
-
-        # 3) "תוכל ללחוץ על הטאב Best Diagrams?"
-        events.clear()
-        ans3 = assistant.answer_request(chrome_snap, "תוכל ללחוץ על הטאב Best Diagrams?", "he")
-        self.assertIn("Best Diagramming", ans3)
-        self.assertIn(("click", 140, 19), events)
-
-        # 4) "אז תלחץ בבקשה על התרגום."
-        events.clear()
-        ans4 = assistant.answer_request(chrome_snap, "אז תלחץ בבקשה על התרגום.", "he")
-        self.assertIn("Google Translate", ans4)
-        self.assertIn(("click", 460, 540), events)
-
-        # 5) Indirect request handled by local Qwen3.5-4B ACTION: bridge (still respects risky guard!)
-        events.clear()
-        model = mock.MagicMock()
-        model.device = "cuda"
-        model.describe_raw.return_value = "ACTION: CLICK #5"
-        assistant_llm = WindowAssistant(local_model_getter=lambda: model, action_executor=exec_)
-        ans5 = assistant_llm.answer_request(chrome_snap, "go over to the translator shortcut at the bottom", "en")
-        self.assertEqual(ans5, "Clicked Google Translate.")
-        self.assertIn(("click", 460, 540), events)
-
-        # Risky LLM action (#6 Delete) asks confirmation instead of clicking immediately
-        events.clear()
-        model.describe_raw.return_value = "ACTION: CLICK #6"
-        ans6 = assistant_llm.answer_request(chrome_snap, "get rid of this item using the red button", "en")
-        self.assertIn("Do you want me to click Delete?", ans6)
-        self.assertEqual(events, [])
+            self.assertEqual(svc.window_assistant._last_overview, saved)
 
 
 class TestVoiceComponentManifest(unittest.TestCase):

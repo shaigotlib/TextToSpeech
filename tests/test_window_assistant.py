@@ -1095,6 +1095,69 @@ class TestWindowActionsAndForms(unittest.TestCase):
         self.assertEqual(ans_he, "אני לא יודע לפתוח עם BananaApp.")
         self.assertIn(("esc",), events_he)
 
+    def test_conversational_hebrew_actions_and_llm_action_bridge(self):
+        chrome_snap = WindowSnapshot(
+            hwnd=700,
+            process_name="chrome.exe",
+            app_name="Google Chrome",
+            title="New Tab - Google Chrome",
+            rect=(0, 0, 1400, 900),
+            screenshot=png_bytes(300, 200),
+            controls=[
+                WindowControl("tab", "Best Diagramming | Draw Diagrams Quickly and Easily", "top", (20, 4, 260, 34)),
+                WindowControl("tab", "New Tab", "top", (270, 4, 420, 34)),
+                WindowControl("input", "Address and search bar", "top", (200, 46, 1000, 78)),
+                WindowControl("link", "Courses", "top", (300, 110, 380, 134)),
+                WindowControl("link", "Google Translate", "bottom", (400, 520, 520, 560)),
+                WindowControl("button", "Delete", "bottom-right", (900, 700, 980, 736)),
+            ],
+        )
+
+        # 1) "אני רוצה שתכתוב בשורה של החיפוש את המילה לומדים ונהנים."
+        exec_, events = self.make_executor()
+        assistant = WindowAssistant(local_model_getter=lambda: None, action_executor=exec_)
+        ans1 = assistant.answer_request(chrome_snap, "אני רוצה שתכתוב בשורה של החיפוש את המילה לומדים ונהנים.", "he")
+        self.assertIn("לומדים ונהנים", ans1)
+        self.assertIn(("click", 600, 62), events)
+        self.assertIn(("type", "לומדים ונהנים"), events)
+
+        # 2) "אני רוצה שתעשה פעולה פשוטה אני רוצים שאתה תלחץ על התפריט שכתוב שם COURSES"
+        events.clear()
+        ans2 = assistant.answer_request(
+            chrome_snap, "אני רוצה שתעשה פעולה פשוטה אני רוצים שאתה תלחץ על התפריט שכתוב שם COURSES", "he"
+        )
+        self.assertIn("Courses", ans2)
+        self.assertIn(("click", 340, 122), events)
+
+        # 3) "תוכל ללחוץ על הטאב Best Diagrams?"
+        events.clear()
+        ans3 = assistant.answer_request(chrome_snap, "תוכל ללחוץ על הטאב Best Diagrams?", "he")
+        self.assertIn("Best Diagramming", ans3)
+        self.assertIn(("click", 140, 19), events)
+
+        # 4) "אז תלחץ בבקשה על התרגום."
+        events.clear()
+        ans4 = assistant.answer_request(chrome_snap, "אז תלחץ בבקשה על התרגום.", "he")
+        self.assertIn("Google Translate", ans4)
+        self.assertIn(("click", 460, 540), events)
+
+        # 5) Indirect request handled by local Qwen3.5-4B ACTION: bridge (still respects risky guard!)
+        events.clear()
+        model = mock.MagicMock()
+        model.device = "cuda"
+        model.describe_raw.return_value = "ACTION: CLICK #5"
+        assistant_llm = WindowAssistant(local_model_getter=lambda: model, action_executor=exec_)
+        ans5 = assistant_llm.answer_request(chrome_snap, "go over to the translator shortcut at the bottom", "en")
+        self.assertEqual(ans5, "Clicked Google Translate.")
+        self.assertIn(("click", 460, 540), events)
+
+        # Risky LLM action (#6 Delete) asks confirmation instead of clicking immediately
+        events.clear()
+        model.describe_raw.return_value = "ACTION: CLICK #6"
+        ans6 = assistant_llm.answer_request(chrome_snap, "get rid of this item using the red button", "en")
+        self.assertIn("Do you want me to click Delete?", ans6)
+        self.assertEqual(events, [])
+
 
 class TestVoiceComponentManifest(unittest.TestCase):
     def test_voice_commands_component_is_pinned(self):

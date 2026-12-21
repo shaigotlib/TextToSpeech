@@ -78,11 +78,19 @@ WINDOW_QA_PROMPT = (
     "STRICT RULES:\n"
     "1. Answer ONLY using text, UI controls, images, and visual content present inside this focused window.\n"
     "2. Never use outside knowledge, never guess, and never refer to anything outside this window.\n"
-    "3. If the requested information is not present in this focused window, reply ONLY with: "
+    "3. If the user asks to perform an action (click, press, open, select, write/type, replace, or clear) "
+    "on one of the numbered Actionable controls listed below, reply ONLY with one command line and nothing else:\n"
+    "   ACTION: CLICK #<id>\n"
+    "   ACTION: SELECT #<id>\n"
+    "   ACTION: WRITE #<id> | <exact text to type>\n"
+    "   ACTION: REPLACE #<id> | <exact text to type>\n"
+    "   ACTION: CLEAR #<id>\n"
+    "   Never claim you cannot click or type when a matching #<id> control is listed.\n"
+    "4. If the requested information is not present in this focused window, reply ONLY with: "
     "'That information is not in the focused window.'\n"
-    "4. When reading or describing a form or dialog, always mention its fields and the clickable buttons that exist.\n"
-    "5. If the user's request is unclear or ambiguous, briefly ask for clarification.\n"
-    "6. Keep the answer clear and concise for speech (no markdown bullets, asterisks, or headings).\n\n"
+    "5. When reading or describing a form or dialog, always mention its fields and the clickable buttons that exist.\n"
+    "6. If the user's request is unclear or ambiguous, briefly ask for clarification.\n"
+    "7. Keep spoken answers clear and concise (no markdown bullets, asterisks, or headings).\n\n"
     "Focused window content:\n{context}\n\n"
     "User request: {question}"
 )
@@ -148,59 +156,66 @@ _EN_REPLACE_RE = re.compile(
     re.I,
 )
 _HE_REPLACE_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?חליף|החלף)\s+(?:את\s+)?(?:הטקסט\s+)?(?:ב(.+?)\s+)?(?:ב|ל)(.+?)\s*\.?$",
+    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?חליף|החלף|להחליף)\s+(?:בבקשה\s+)?(?:את\s+)?(?:הטקסט\s+)?(?:ב(.+?)\s+)?(?:ב|ל)(.+?)\s*[.?]?$",
     re.I,
 )
 _EN_CLEAR_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:clear|empty|erase|delete\s+(?:all\s+)?(?:the\s+)?text\s+(?:in|from))\s+(?:the\s+)?(.+?)\s*\.?$",
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:clear|empty|erase|delete\s+(?:all\s+)?(?:the\s+)?text\s+(?:in|from))\s+(?:the\s+)?(.+?)\s*[.?]?$",
     re.I,
 )
 _HE_CLEAR_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?נקה|נקה|ת?מחק\s+את\s+(?:כל\s+)?הטקסט\s+ב)\s*(?:את\s+)?(.+?)\s*\.?$",
+    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?נקה|נקה|לנקות|ת?מחק\s+את\s+(?:כל\s+)?הטקסט\s+ב)\s*(?:בבקשה\s+)?(?:את\s+)?(.+?)\s*[.?]?$",
     re.I,
 )
 _EN_WRITE_INTO_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert|put)\s+(.+?)\s+(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?)\s*\.?$",
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert|put)\s+(.+?)\s+(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?)\s*[.?]?$",
     re.I,
 )
 _EN_INTO_WRITE_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?),?\s+(?:please\s+)?(?:write|type|enter|insert)\s+(.+?)\s*\.?$",
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?),?\s+(?:please\s+)?(?:write|type|enter|insert)\s+(.+?)\s*[.?]?$",
     re.I,
 )
 _EN_WRITE_MISSING_TEXT_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert)\s+(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?)\s*\.?$",
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert)\s+(?:in(?:to)?|inside)\s+(?:the\s+)?(.+?)\s*[.?]?$",
     re.I,
 )
 _EN_WRITE_HERE_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert)\s+(.+?)\s*\.?$",
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:write|type|enter|insert)\s+(.+?)\s*[.?]?$",
+    re.I,
+)
+# Hebrew target-first write: "תכתוב בשורה של החיפוש את המילה לומדים ונהנים"
+_HE_WRITE_TARGET_FIRST_RE = re.compile(
+    r"^\s*(?:בבקשה\s+)?(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד|הכנס|תכניס|להכניס)\s+(?:בבקשה\s+)?"
+    r"(?:בתוך\s+|ב)(.+?)\s+(?:את\s+(?:המילה|המילים|הטקסט|המשפט)\s+|את\s+)(.+?)\s*[.?]?$",
     re.I,
 )
 _HE_WRITE_INTO_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?כתוב|הקלד|ת?קליד|הכנס|תכניס)\s+(.+?)\s+(?:בתוך\s+|ב)(.+?)\s*\.?$",
+    r"^\s*(?:בבקשה\s+)?(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד|הכנס|תכניס|להכניס)\s+(?:בבקשה\s+)?"
+    r"(?:את\s+(?:המילה|המילים|הטקסט)\s+)?(.+?)\s+(?:בתוך\s+|ב)(.+?)\s*[.?]?$",
     re.I,
 )
 _HE_WRITE_MISSING_TEXT_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?כתוב|הקלד|ת?קליד)\s+(?:בתוך\s+|ב)(.+?)\s*\.?$",
+    r"^\s*(?:בבקשה\s+)?(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד)\s+(?:בבקשה\s+)?(?:בתוך\s+|ב)(.+?)\s*[.?]?$",
     re.I,
 )
 _HE_WRITE_HERE_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?כתוב|הקלד|ת?קליד)\s+(.+?)\s*\.?$",
+    r"^\s*(?:בבקשה\s+)?(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד)\s+(?:בבקשה\s+)?(?:את\s+(?:המילה|המילים|הטקסט)\s+)?(.+?)\s*[.?]?$",
     re.I,
 )
 _EN_OPEN_WITH_FILE_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?open\s+(.+?)\s+(?:with|using)\s+(.+?)\s*\.?$",
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?open\s+(.+?)\s+(?:with|using)\s+(.+?)\s*[.?]?$",
     re.I,
 )
 _EN_OPEN_WITH_SELECTED_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?open\s+(?:with|using)\s+(.+?)\s*\.?$",
+    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?open\s+(?:with|using)\s+(.+?)\s*[.?]?$",
     re.I,
 )
 _HE_OPEN_WITH_FILE_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?פתח|פתח)\s+(?:את\s+)?(.+?)\s+(?:עם|באמצעות)\s+(.+?)\s*\.?$",
+    r"^\s*(?:בבקשה\s+)?(?:ת?פתח|פתח|לפתוח)\s+(?:בבקשה\s+)?(?:את\s+)?(.+?)\s+(?:עם|באמצעות)\s+(.+?)\s*[.?]?$",
     re.I,
 )
 _HE_OPEN_WITH_SELECTED_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?(?:ת?פתח|פתח)\s+(?:עם|באמצעות)\s+(.+?)\s*\.?$",
+    r"^\s*(?:בבקשה\s+)?(?:ת?פתח|פתח|לפתוח)\s+(?:בבקשה\s+)?(?:עם|באמצעות)\s+(.+?)\s*[.?]?$",
     re.I,
 )
 _SELECTED_FILE_REF_RE = re.compile(
@@ -209,32 +224,88 @@ _SELECTED_FILE_REF_RE = re.compile(
     re.I,
 )
 _EN_CLICK_SELECT_RE = re.compile(
-    r"^\s*(?:please\s+|can\s+you\s+|could\s+you\s+)?"
-    r"(click(?:\s+on)?|press|tap|push|activate|follow|open|select|choose|pick|check|uncheck|toggle)\s+(.+?)\s*\.?$",
+    r"^\s*(?:please\s+)?"
+    r"(click(?:\s+please)?(?:\s+on)?|press|tap|push|activate|follow|open|select|choose|pick|check|uncheck|toggle)\s+(.+?)\s*[.?]?$",
     re.I,
 )
 _HE_CLICK_SELECT_RE = re.compile(
-    r"^\s*(?:בבקשה\s+|אפשר\s+)?"
-    r"(ת?לחץ\s+על|לחץ\s+על|ת?פתח|פתח|ת?בחר\s+(?:ב|את\s+)?|בחר\s+(?:ב|את\s+)?|ת?סמן\s+(?:את\s+)?|סמן\s+(?:את\s+)?)\s*(.+?)\s*\.?$",
+    r"^\s*(?:בבקשה\s+)?"
+    r"((?:ת?לחץ|לחץ|ללחוץ)(?:\s+בבקשה)?\s+על|(?:ת?פתח|פתח|לפתוח)(?:\s+בבקשה)?|"
+    r"(?:ת?בחר|בחר|לבחור)(?:\s+בבקשה)?\s+(?:ב|את\s+)?|(?:ת?סמן|סמן|לסמן)(?:\s+בבקשה)?\s+(?:את\s+)?)\s*(.+?)\s*[.?]?$",
     re.I,
 )
 
+# Conversational lead-ins stripped before checking action patterns (English & Hebrew)
+_CONVERSATIONAL_LEADIN_RE = re.compile(
+    r"^(?:"
+    r"(?:so|now|then|please|ok|okay|hey|just|go\s+ahead\s+and)\s+|"
+    r"(?:i\s+(?:want|would\s+like)\s+you\s+to|can\s+you|could\s+you|would\s+you|will\s+you)\s+|"
+    r"(?:אז|עכשיו|בבקשה|שמע|תראה)\s+|"
+    r"(?:אני\s+(?:רוצה|רוצים)\s+ש(?:אתה\s+)?)|"
+    r"(?:האם\s+)?(?:אתה\s+יכול|את\s+יכולה|תוכל|תוכלי|אפשר)\s+|"
+    r"(?:תיקח|קח)\s+את\s+(?:הפוינטר|העכבר)\s+ו"
+    r")+",
+    re.I,
+)
+_MID_ACTION_CLAUSE_RE = re.compile(
+    r"(?:^|[\s,])("
+    r"(?:ת?לחץ|ללחוץ)(?:\s+בבקשה)?\s+על\s+.+|"
+    r"(?:ת?כתוב|לכתוב|הקלד|ת?קליד|להקליד)(?:\s+בבקשה)?\s+(?:ב|בתוך\s+|את\s+).+|"
+    r"(?:ת?בחר|לבחור)(?:\s+בבקשה)?\s+(?:ב|את\s+).+|"
+    r"(?:ת?פתח|לפתוח)(?:\s+בבקשה)?\s+(?:את\s+).+|"
+    r"(?:click(?:\s+please)?(?:\s+on)?|select|type|write)\s+.+"
+    r")$",
+    re.I,
+)
+_LLM_ACTION_RE = re.compile(
+    r"^\s*ACTION\s*:\s*(CLICK|SELECT|WRITE|REPLACE|CLEAR)\s+#?(\d{1,3})(?:\s*\|\s*(.+))?$",
+    re.I,
+)
+_HEBREW_UI_SYNONYMS = {
+    "חיפוש": ("search", "address and search bar", "find"),
+    "החיפוש": ("search", "address and search bar", "find"),
+    "תרגום": ("translate", "google translate"),
+    "התרגום": ("translate", "google translate"),
+    "קובץ": ("file",),
+    "עריכה": ("edit",),
+    "תצוגה": ("view",),
+    "עזרה": ("help",),
+    "הגדרות": ("settings",),
+    "שמירה": ("save",),
+    "שמור": ("save",),
+    "שמירה בשם": ("save as",),
+    "שלח": ("send", "submit"),
+    "ביטול": ("cancel",),
+    "בטל": ("cancel",),
+    "סגור": ("close",),
+    "מחק": ("delete",),
+    "הורדות": ("downloads",),
+    "מסמכים": ("documents",),
+    "שולחן עבודה": ("desktop",),
+    "בית": ("home",),
+    "רענן": ("reload", "refresh"),
+    "חזור": ("back",),
+    "קדימה": ("forward",),
+    "קורסים": ("courses",),
+}
+
 _CONTROL_KIND_HINTS: List[Tuple[str, str]] = [
     ("button", r"\bbuttons?\b|כפתור(?:ים)?"),
-    ("link", r"\blinks?\b|קישור(?:ים)?"),
+    ("link", r"\blinks?\b|קישור(?:ים)?|לינק(?:ים)?"),
     ("menu_item", r"\b(?:sub\s*-?\s*menus?|menus?|menu\s+items?|drop\s*-?\s*downs?)\b|תפריט|תת\s*-?\s*תפריט"),
     ("tree_item", r"\b(?:nav(?:igation)?(?:\s+(?:bar|pane|panel|tree))?|left\s+(?:bar|pane)|folders?|tree)\b|סרגל\s+ניווט|חלונית\s+ניווט|ניווט|תיקיי?ה"),
     ("list_item", r"\b(?:list|files?|emails?|messages?)\b|רשימ(?:ה|ת)|קובץ|מייל|הודעה"),
-    ("tab", r"\btabs?\b|לשונית|טאב"),
+    ("tab", r"\btabs?\b|לשונית|ה?טאב|כרטיסיי?ה"),
     ("checkbox", r"\bcheck\s*box(?:es)?\b|תיבת\s+סימון"),
     ("radio", r"\bradio(?:\s+button)?s?\b|אפשרות"),
     ("combobox", r"\b(?:combo\s*box|drop\s*-?\s*down\s+box|select\s+box)\b|תיבה\s+נפתחת"),
-    ("input", r"\b(?:text\s*box|input(?:\s+box|\s+field)?|field|box|search\s+bar|address\s+bar)\b|תיבת\s+טקסט|שדה|תיבה"),
+    ("input", r"\b(?:text\s*box|input(?:\s+box|\s+field)?|field|box|search\s+bar|address\s+bar)\b|תיבת\s+טקסט|שורה\s+של\s+החיפוש|תיבת\s+ה?חיפוש|שדה|תיבה"),
     ("editor", r"\b(?:editor|document|notepad|text\s+area|body)\b|עורך|מסמך"),
 ]
 _STRIP_TARGET_NOISE_RE = re.compile(
     r"\b(?:the|a|an|on|in|into|from|to|item|option|control|button|link|tab|menu|submenu|dropdown|box|field|input|bar|pane|panel|editor|document|please|for\s+me)\b|"
-    r"(?:^|\s)(?:את|ה|של|בבקשה|כפתור|קישור|תפריט|שדה|תיבת|תיבה|פריט|ה?עורך|ה?מסמך)(?=\s|$)",
+    r"שכתוב\s+שם|שנקרא|שורה\s+של|"
+    r"(?:^|\s)(?:את|ה|של|בבקשה|ה?כפתור|ה?קישור|ה?לינק|ה?תפריט|ה?טאב|ה?לשונית|ה?כרטיסיי?ה|ה?שדה|תיבת|תיבה|פריט|ה?עורך|ה?מסמך)(?=\s|$)",
     re.I,
 )
 
@@ -511,7 +582,7 @@ class WindowAssistant:
             if reg_ans is not None:
                 return reg_ans
 
-        # 5. Grounded Q&A via local Qwen3.5-4B (strictly scoped to focused window snapshot + screenshot)
+        # 5. Grounded Q&A (and conversational ACTION fallback) via local Qwen3.5-4B
         model = self._vision_model()
         if model is not None and snapshot.screenshot:
             try:
@@ -521,11 +592,15 @@ class WindowAssistant:
                     edge = 1024 if gpu else 768
                     prep = prepare_for_upload(img, max_edge=edge, upscale_below=0)
                     if prep is not None:
-                        ctx = self._qa_context(snapshot)
+                        action_controls = self._all_controls(snapshot)[:60]
+                        ctx = self._qa_context(snapshot, action_controls)
                         prompt = WINDOW_QA_PROMPT.format(context=ctx, question=q)
                         raw = model.describe_raw(prep[0], prep[1], cancelled=cancelled, prompt=prompt, max_tokens=500)
                         ans = _clean_model_text(raw)
                         if ans:
+                            llm_act = self._try_execute_llm_action(snapshot, ans, action_controls, language)
+                            if llm_act is not None:
+                                return llm_act
                             return _localize_english(ans, language, self.translate)
             except Exception as e:
                 logging.warning(f"Vision window Q&A failed; falling back to UIA lookup: {e!r}")
@@ -533,13 +608,41 @@ class WindowAssistant:
         # 6. Pure UIA grounded fallback (counts, region lookup, or request clarification)
         return self._uia_fallback_answer(snapshot, q, language)
 
-    def _qa_context(self, snapshot: WindowSnapshot) -> str:
-        base = snapshot.summary_context(4500)
-        if snapshot.paragraphs and len(base) < 7000:
+    def _qa_context(self, snapshot: WindowSnapshot, action_controls: Optional[List[WindowControl]] = None) -> str:
+        base = snapshot.summary_context(4000)
+        parts = [base]
+        if action_controls:
+            ctrl_lines = ["Actionable controls (use ID in ACTION commands):"]
+            for i, c in enumerate(action_controls, 1):
+                cont = f" in {c.container}" if c.container else ""
+                ctrl_lines.append(f"  #{i} [{c.kind}{cont}] {c.name}")
+            parts.append("\n".join(ctrl_lines))
+        joined = "\n\n".join(parts)
+        if snapshot.paragraphs and len(joined) < 7000:
             full = "\n".join(f"[{i}] {p}" for i, p in enumerate(snapshot.paragraphs, 1))
-            extra = full[: 7500 - len(base)]
-            return f"{base}\n\nFull text in focused window:\n{extra}"
-        return base
+            extra = full[: 7500 - len(joined)]
+            joined = f"{joined}\n\nFull text in focused window:\n{extra}"
+        return joined
+
+    def _try_execute_llm_action(
+        self,
+        snapshot: WindowSnapshot,
+        ans: str,
+        action_controls: List[WindowControl],
+        language: str,
+    ) -> Optional[str]:
+        m = _LLM_ACTION_RE.match(ans.strip())
+        if not m:
+            return None
+        verb = m.group(1).lower()
+        idx = int(m.group(2))
+        text = (m.group(3) or "").strip()
+        if idx < 1 or idx > len(action_controls):
+            return None
+        ctrl = action_controls[idx - 1]
+        plan = ActionPlan(kind=verb, control=ctrl, target_label=ctrl.name, text=text)
+        logging.info(f"LLM structured action resolved: {verb} #{idx} ({ctrl.kind} {ctrl.name!r})")
+        return self._execute_or_confirm(snapshot, plan, language)
 
     def _handle_paragraph_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
         if not snapshot.paragraphs:
@@ -869,27 +972,44 @@ class WindowAssistant:
 
         target_low = label.lower()
         target_tokens = set(re.findall(r"[\w\u0590-\u05ff]+", target_low))
+        target_variants: List[str] = [target_low]
+        for he_key, en_syns in _HEBREW_UI_SYNONYMS.items():
+            if target_low == he_key or he_key in target_tokens:
+                for syn in en_syns:
+                    if syn not in target_variants:
+                        target_variants.append(syn)
+
+        def _score_variant(variant: str, cname: str, base_name: str, ctoks: set) -> int:
+            if variant == cname or variant == base_name:
+                return 100
+            if cname.startswith(variant) or base_name.startswith(variant):
+                return 72
+            if re.search(rf"(?:^|\W){re.escape(variant)}(?:$|\W)", cname):
+                return 64
+            if variant in cname or (len(base_name) >= 3 and base_name in variant):
+                return 50
+            vtoks = [t for t in re.findall(r"[\w\u0590-\u05ff]+", variant) if len(t) >= 2]
+            if vtoks and ctoks:
+                matched = 0
+                for vt in vtoks:
+                    if vt in ctoks or (len(vt) >= 4 and any(ct.startswith(vt[:5]) or vt.startswith(ct[:5]) for ct in ctoks if len(ct) >= 4)):
+                        matched += 1
+                coverage = matched / len(vtoks)
+                if coverage >= 0.75:
+                    return int(45 + 25 * coverage)
+                jaccard = matched / max(len(vtoks), len(ctoks))
+                if jaccard >= 0.5:
+                    return int(35 + 30 * jaccard)
+            return 0
+
         scored: List[Tuple[int, WindowControl]] = []
         for c in pool:
             cname = (c.name or "").strip().lower()
             base_name = self._base_control_name(c.name)
             if not cname:
                 continue
-            score = 0
-            if target_low == cname or target_low == base_name:
-                score = 100
-            elif cname.startswith(target_low) or base_name.startswith(target_low):
-                score = 72
-            elif re.search(rf"(?:^|\W){re.escape(target_low)}(?:$|\W)", cname):
-                score = 64
-            elif target_low in cname or (len(base_name) >= 3 and base_name in target_low):
-                score = 50
-            else:
-                ctoks = set(re.findall(r"[\w\u0590-\u05ff]+", base_name or cname))
-                if target_tokens and ctoks:
-                    overlap = len(target_tokens & ctoks) / max(len(target_tokens), len(ctoks))
-                    if overlap >= 0.5:
-                        score = int(35 + 30 * overlap)
+            ctoks = set(re.findall(r"[\w\u0590-\u05ff]+", base_name or cname))
+            score = max(_score_variant(v, cname, base_name, ctoks) for v in target_variants)
             if score == 0:
                 continue
             if hint and c.kind == hint:
@@ -1139,12 +1259,38 @@ class WindowAssistant:
 
     def _handle_action_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
         # Never hijack explicit read/describe/list questions (e.g. "What is in the menu that I open?")
-        if re.match(r"^\s*(?:what|which|how|read|list|describe|tell|show|is\s+there|are\s+there)\b|^\s*(?:מה|איזה|אילו|כמה|תקריא?|הקרא|קרא|תתאר|תאר|האם)", q, re.I):
+        if re.match(r"^\s*(?:what|which|how|read|list|describe|tell|show|is\s+there|are\s+there)\b|^\s*(?:מה|איזה|אילו|כמה|תקריא?|הקרא|קרא|תתאר|תאר)", q, re.I):
             return None
 
+        # Strip conversational lead-ins ("I want you to...", "אני רוצה ש...", "תוכל...", "אז...")
+        q_act = _CONVERSATIONAL_LEADIN_RE.sub("", q).strip() or q
+        if not (
+            _EN_OPEN_WITH_SELECTED_RE.match(q_act)
+            or _HE_OPEN_WITH_SELECTED_RE.match(q_act)
+            or _EN_OPEN_WITH_FILE_RE.match(q_act)
+            or _HE_OPEN_WITH_FILE_RE.match(q_act)
+            or _EN_REPLACE_RE.match(q_act)
+            or _HE_REPLACE_RE.match(q_act)
+            or _EN_CLEAR_RE.match(q_act)
+            or _HE_CLEAR_RE.match(q_act)
+            or _HE_WRITE_TARGET_FIRST_RE.match(q_act)
+            or _EN_WRITE_MISSING_TEXT_RE.match(q_act)
+            or _HE_WRITE_MISSING_TEXT_RE.match(q_act)
+            or _EN_WRITE_INTO_RE.match(q_act)
+            or _HE_WRITE_INTO_RE.match(q_act)
+            or _EN_INTO_WRITE_RE.match(q_act)
+            or _EN_WRITE_HERE_RE.match(q_act)
+            or _HE_WRITE_HERE_RE.match(q_act)
+            or _EN_CLICK_SELECT_RE.match(q_act)
+            or _HE_CLICK_SELECT_RE.match(q_act)
+        ):
+            m_mid = _MID_ACTION_CLAUSE_RE.search(q_act)
+            if m_mid:
+                q_act = m_mid.group(1).strip()
+
         # 0. Open file with <app> (mimics right-click -> Open with -> <app>)
-        m_ow_sel = _EN_OPEN_WITH_SELECTED_RE.match(q) or _HE_OPEN_WITH_SELECTED_RE.match(q)
-        m_ow_file = None if m_ow_sel else (_EN_OPEN_WITH_FILE_RE.match(q) or _HE_OPEN_WITH_FILE_RE.match(q))
+        m_ow_sel = _EN_OPEN_WITH_SELECTED_RE.match(q_act) or _HE_OPEN_WITH_SELECTED_RE.match(q_act)
+        m_ow_file = None if m_ow_sel else (_EN_OPEN_WITH_FILE_RE.match(q_act) or _HE_OPEN_WITH_FILE_RE.match(q_act))
         if m_ow_sel or m_ow_file:
             raw_file = "" if m_ow_sel else (m_ow_file.group(1) or "").strip()
             raw_app = (m_ow_sel.group(1) if m_ow_sel else m_ow_file.group(2) or "").strip()
@@ -1154,7 +1300,7 @@ class WindowAssistant:
             return self._execute_open_with(snapshot, file_ctrl, raw_app, language)
 
         # 1. Replace text
-        m = _EN_REPLACE_RE.match(q) or _HE_REPLACE_RE.match(q)
+        m = _EN_REPLACE_RE.match(q_act) or _HE_REPLACE_RE.match(q_act)
         if m:
             raw_target = (m.group(1) or "").strip()
             new_text = (m.group(2) or "").strip()
@@ -1167,7 +1313,7 @@ class WindowAssistant:
             return self._execute_or_confirm(snapshot, plan, language)
 
         # 2. Clear text
-        m = _EN_CLEAR_RE.match(q) or _HE_CLEAR_RE.match(q)
+        m = _EN_CLEAR_RE.match(q_act) or _HE_CLEAR_RE.match(q_act)
         if m:
             raw_target = (m.group(1) or "").strip()
             ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
@@ -1179,7 +1325,19 @@ class WindowAssistant:
             return self._execute_or_confirm(snapshot, plan, language)
 
         # 3. Write / Type text into a specific box or editor
-        m_missing = _EN_WRITE_MISSING_TEXT_RE.match(q) or _HE_WRITE_MISSING_TEXT_RE.match(q)
+        m_he_tf = _HE_WRITE_TARGET_FIRST_RE.match(q_act)
+        if m_he_tf:
+            raw_target = (m_he_tf.group(1) or "").strip()
+            text_to_write = (m_he_tf.group(2) or "").strip().strip("'\"")
+            ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
+            if ctrl is None and cands:
+                return self._ask_disambiguation("write", raw_target, cands, language, text=text_to_write)
+            if ctrl is None and not re.search(r"עורך|מסמך|כאן", raw_target, re.I):
+                return self._ask_disambiguation("write", raw_target, cands, language, text=text_to_write)
+            plan = ActionPlan(kind="write", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"), text=text_to_write)
+            return self._execute_or_confirm(snapshot, plan, language)
+
+        m_missing = _EN_WRITE_MISSING_TEXT_RE.match(q_act) or _HE_WRITE_MISSING_TEXT_RE.match(q_act)
         if m_missing:
             raw_target = (m_missing.group(1) or "").strip()
             ctrl, cands = self._resolve_editable_target(snapshot, raw_target)
@@ -1193,7 +1351,7 @@ class WindowAssistant:
                 return f"איזה טקסט תרצה שאכתוב ב{target_name}?"
             return f"What text would you like me to write in {target_name}?"
 
-        m_into = _EN_WRITE_INTO_RE.match(q) or _HE_WRITE_INTO_RE.match(q)
+        m_into = _EN_WRITE_INTO_RE.match(q_act) or _HE_WRITE_INTO_RE.match(q_act)
         if m_into:
             text_to_write = (m_into.group(1) or "").strip().strip("'\"")
             raw_target = (m_into.group(2) or "").strip()
@@ -1205,7 +1363,7 @@ class WindowAssistant:
             plan = ActionPlan(kind="write", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"), text=text_to_write)
             return self._execute_or_confirm(snapshot, plan, language)
 
-        m_rev = _EN_INTO_WRITE_RE.match(q)
+        m_rev = _EN_INTO_WRITE_RE.match(q_act)
         if m_rev:
             raw_target = (m_rev.group(1) or "").strip()
             text_to_write = (m_rev.group(2) or "").strip().strip("'\"")
@@ -1217,7 +1375,7 @@ class WindowAssistant:
             plan = ActionPlan(kind="write", control=ctrl, target_label=(ctrl.name if ctrl else "the editor"), text=text_to_write)
             return self._execute_or_confirm(snapshot, plan, language)
 
-        m_here = _EN_WRITE_HERE_RE.match(q) or _HE_WRITE_HERE_RE.match(q)
+        m_here = _EN_WRITE_HERE_RE.match(q_act) or _HE_WRITE_HERE_RE.match(q_act)
         if m_here:
             text_to_write = (m_here.group(1) or "").strip().strip("'\"")
             ctrl, cands = self._resolve_editable_target(snapshot, "")
@@ -1227,7 +1385,7 @@ class WindowAssistant:
             return self._execute_or_confirm(snapshot, plan, language)
 
         # 4. Click / Open / Select menu item, button, link, tab, checkbox, radio, list/tree item
-        m_act = _EN_CLICK_SELECT_RE.match(q) or _HE_CLICK_SELECT_RE.match(q)
+        m_act = _EN_CLICK_SELECT_RE.match(q_act) or _HE_CLICK_SELECT_RE.match(q_act)
         if m_act:
             verb = (m_act.group(1) or "").strip().lower()
             raw_target = (m_act.group(2) or "").strip()

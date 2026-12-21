@@ -68,7 +68,7 @@ MAX_REGION_ITEMS = 60
 MAX_DOC_CHARS = 40_000
 MAX_PARAGRAPHS = 150
 MAX_WINDOW_IMAGES = 12
-MAX_WINDOW_CONTROLS = 120
+MAX_WINDOW_CONTROLS = 200
 _WINDOW_CHROME_BUTTONS = frozenset({"minimize", "maximize", "restore", "restore down"})
 
 FRIENDLY_APPS = {
@@ -1143,6 +1143,7 @@ class WindowInspector:
                     break
 
         walk(top, 1)
+        self._supplement_controls_via_findall(top, win_r, uia, walker, UIA, controls)
 
         if not doc_texts:
             win32_txt, win32_rect = self._extract_win32_editor_text(hwnd)
@@ -1177,3 +1178,79 @@ class WindowInspector:
                         break
 
         return regions, paragraphs, images, controls
+
+    def _supplement_controls_via_findall(
+        self, top, win_r: Rect, uia, walker, UIA, controls: List[WindowControl]
+    ) -> None:
+        """Supplement depth-limited tree walk with direct UIA FindAll subtree queries so deeply
+        nested browser/Electron controls (e.g. Chrome's Address and search bar, web form inputs,
+        links, checkboxes, and page buttons) are never missed."""
+        if self._foreground_info is not None:
+            return
+        if not hasattr(uia, "CreatePropertyCondition") or not hasattr(top, "FindAll"):
+            return
+        seen = {(c.kind, c.name.strip().lower(), c.rect) for c in controls}
+        queries = (
+            (UIA_EDIT, "input", 20),
+            (UIA_COMBO_BOX, "combobox", 15),
+            (UIA_HYPERLINK, "link", 40),
+            (UIA_CHECKBOX, "checkbox", 20),
+            (UIA_RADIO_BUTTON, "radio", 15),
+            (UIA_TAB_ITEM, "tab", 25),
+            (UIA_BUTTON, "button", 40),
+        )
+        for ctype, kind, limit in queries:
+            if len(controls) >= MAX_WINDOW_CONTROLS:
+                break
+            try:
+                cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, ctype)
+                found = top.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
+                count = int(getattr(found, "Length", 0) or 0)
+            except Exception:
+                continue
+            added = 0
+            for i in range(min(count, limit * 2)):
+                if len(controls) >= MAX_WINDOW_CONTROLS or added >= limit:
+                    break
+                try:
+                    el = found.GetElement(i)
+                    if bool(el.CurrentIsOffscreen):
+                        continue
+                    r = self.backend._rect(el)
+                    if width(r) <= 0 or height(r) <= 0:
+                        continue
+                    name = self._clean(getattr(el, "CurrentName", "")) or self._first_child_label(el, walker)
+                    if not name:
+                        continue
+                    actual_kind = kind
+                    val = ""
+                    checked = None
+                    if ctype == UIA_EDIT:
+                        if height(r) >= 140 and width(r) >= 260:
+                            actual_kind = "editor"
+                        else:
+                            val = self._clean(self._extract_text_of(el, UIA))[:120]
+                    elif ctype == UIA_COMBO_BOX:
+                        val = self._clean(self._extract_text_of(el, UIA))[:120]
+                    elif ctype == UIA_CHECKBOX:
+                        checked = self._toggle_state(el, UIA)
+                    elif ctype == UIA_RADIO_BUTTON:
+                        checked = self._is_selected(el, UIA)
+                    key = (actual_kind, name.lower(), r)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    controls.append(
+                        WindowControl(
+                            kind=actual_kind,
+                            name=name,
+                            position=spatial_position(r, win_r),
+                            rect=r,
+                            value=val,
+                            enabled=self._is_enabled(el),
+                            checked=checked,
+                        )
+                    )
+                    added += 1
+                except Exception:
+                    continue

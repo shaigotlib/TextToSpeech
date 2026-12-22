@@ -51,6 +51,7 @@ from src.window_inspector import (
     WindowSnapshot,
     friendly_app_name,
     is_browser_process,
+    is_valid_link_uri,
     spatial_position,
     split_paragraphs,
 )
@@ -1118,10 +1119,18 @@ class TestWindowOverviewDrillDownAndForms(unittest.TestCase):
 
 class TestBrowserLinkNavigator(unittest.TestCase):
     def test_is_browser_process_and_is_click_yes(self):
+        self.assertEqual(LINK_CONFIRM_LISTEN_SECONDS, 1.0)
         for proc in ("chrome.exe", "msedge.exe", "FIREFOX.EXE", "brave.exe", "opera.exe"):
             self.assertTrue(is_browser_process(proc))
         for proc in ("notepad.exe", "OUTLOOK.EXE", "explorer.exe", "code.exe", ""):
             self.assertFalse(is_browser_process(proc))
+
+        self.assertTrue(is_valid_link_uri("https://example.com/page"))
+        self.assertTrue(is_valid_link_uri("http://localhost:8080/docs"))
+        self.assertTrue(is_valid_link_uri("mailto:user@example.com"))
+        self.assertFalse(is_valid_link_uri(""))
+        self.assertFalse(is_valid_link_uri("#top-bar"))
+        self.assertFalse(is_valid_link_uri("javascript:void(0)"))
 
         self.assertTrue(is_click_yes("Yes.", "en"))
         self.assertTrue(is_click_yes("Yes, yes.", "en"))
@@ -1156,15 +1165,26 @@ class TestBrowserLinkNavigator(unittest.TestCase):
         self.assertFalse(res_np.is_browser)
         self.assertEqual(res_np.links, [])
 
-        # 2) Chrome window extracts visible enabled links in order, skipping offscreen & empty links
+        # 2) Chrome window extracts ONLY visible URI-backed links, skipping offscreen, hidden, non-URI, and skip-links
+        class FakeLegacyHidden:
+            def __init__(self, value, state):
+                self.CurrentValue = value
+                self.CurrentState = state
+
         win = El(50032, "Docs - Google Chrome", (0, 0, 1200, 900), hwnd=81)
-        doc = El(50030, "Docs", (0, 80, 1200, 880), parent=win)
-        l1 = El(50005, "Home", (50, 120, 140, 144), parent=doc)
-        l2 = El(50005, "Pricing", (160, 120, 260, 144), parent=doc)
-        l_off = El(50005, "Hidden Footer", (50, 1200, 200, 1224), parent=doc, offscreen=True)
-        l_empty = El(50005, "", (280, 120, 320, 144), parent=doc)
-        l3 = El(50005, "Contact Us", (340, 120, 460, 144), parent=doc)
-        doc.children = [l1, l2, l_off, l_empty, l3]
+        doc = El(50030, "Docs", (0, 80, 1200, 880), parent=win, patterns={10002: FakeValuePattern("https://example.com/docs")})
+        l_skip1 = El(50005, "Top Bar", (60, 435, 166, 470), parent=doc, patterns={10002: FakeValuePattern("https://example.com/docs#top-bar")})
+        l_skip2 = El(50005, "Sidebar", (60, 483, 166, 518), parent=doc, patterns={10002: FakeValuePattern("https://example.com/docs#sidebar")})
+        l_skip3 = El(50005, "Main Content", (60, 531, 241, 566), parent=doc, patterns={10002: FakeValuePattern("https://example.com/docs#main")})
+        l_no_uri = El(50005, "No URI Widget", (50, 90, 140, 114), parent=doc)
+        l_js = El(50005, "JS Action", (150, 90, 240, 114), parent=doc, patterns={10002: FakeValuePattern("javascript:void(0)")})
+        l_invis = El(50005, "Hidden Link", (250, 90, 340, 114), parent=doc, patterns={10018: FakeLegacyHidden("https://example.com/hidden", 0x8000)})
+        l1 = El(50005, "Home", (50, 120, 140, 144), parent=doc, patterns={10002: FakeValuePattern("https://example.com/home")})
+        l2 = El(50005, "Pricing", (160, 120, 260, 144), parent=doc, patterns={10002: FakeValuePattern("https://example.com/pricing")})
+        l_off = El(50005, "Hidden Footer", (50, 1200, 200, 1224), parent=doc, offscreen=True, patterns={10002: FakeValuePattern("https://example.com/footer")})
+        l_empty = El(50005, "", (280, 120, 320, 144), parent=doc, patterns={10002: FakeValuePattern("https://example.com/empty")})
+        l3 = El(50005, "Contact Us", (340, 120, 460, 144), parent=doc, patterns={10002: FakeValuePattern("https://example.com/contact")})
+        doc.children = [l_skip1, l_skip2, l_skip3, l_no_uri, l_js, l_invis, l1, l2, l_off, l_empty, l3]
         win.children = [doc]
 
         inspector_br = WindowInspector(
@@ -1177,6 +1197,11 @@ class TestBrowserLinkNavigator(unittest.TestCase):
         self.assertIsNotNone(res_br)
         self.assertTrue(res_br.is_browser)
         self.assertEqual([l.name for l in res_br.links], ["Home", "Pricing", "Contact Us"])
+        self.assertEqual([l.value for l in res_br.links], [
+            "https://example.com/home",
+            "https://example.com/pricing",
+            "https://example.com/contact",
+        ])
 
     def _make_link_service(self, kb, browser_res, listen_side_effect, clicked_log):
         engine = mock.MagicMock()

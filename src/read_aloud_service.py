@@ -78,7 +78,7 @@ NOTICE_OFFSCREEN = "Image off screen, skipped."
 NOTICE_SEVERAL_OFFSCREEN = "Some images are off screen and are skipped."
 # A Chrome/Edge page builds its accessibility tree on the first request: wait this long for it.
 SCREEN_LOOKUP_RETRY_SECONDS = 1.5
-LINK_CONFIRM_LISTEN_SECONDS = 2.0
+LINK_CONFIRM_LISTEN_SECONDS = 1.0
 
 PROMPT_CLICK_LINK = {
     LANG_EN: "Do you want me to click it?",

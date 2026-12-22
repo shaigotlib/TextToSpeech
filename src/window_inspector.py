@@ -59,9 +59,48 @@ UIA_DATA_ITEM = 50029
 UIA_SPLIT_BUTTON = 50031
 UIA_TABLE = 50036
 UIA_INVOKE_PATTERN = 10000
+UIA_VALUE_PATTERN = 10002
 UIA_TOGGLE_PATTERN = 10015
+UIA_LEGACY_IACCESSIBLE_PATTERN = 10018
 UIA_CONTROL_TYPE_PROP = 30003
 UIA_TREE_SCOPE_SUBTREE = 4
+
+# MSAA / LegacyIAccessible state flags used by browsers to mark visually hidden elements
+STATE_SYSTEM_UNAVAILABLE = 0x00000001
+STATE_SYSTEM_INVISIBLE = 0x00008000
+STATE_SYSTEM_OFFSCREEN = 0x00010000
+
+_VALID_URI_RE = re.compile(r"^(?:https?://\S+|mailto:\S+|tel:\S+|file://\S+|ftp://\S+)$", re.I)
+_SKIP_LINK_LABEL_RE = re.compile(
+    r"^(?:top\s*bar|side\s*bar|main\s*content|skip\s+to\s+.+|skip\s+navigation|jump\s+to\s+.+)$",
+    re.I,
+)
+
+
+def is_valid_link_uri(uri: str) -> bool:
+    """True when ``uri`` is a real navigable URI (http/https/mailto/tel/file/ftp),
+    rejecting empty strings, bare '#' fragments, and 'javascript:' pseudo-URLs."""
+    u = (uri or "").strip()
+    if not u or u.startswith("#") or u.lower().startswith("javascript:"):
+        return False
+    return bool(_VALID_URI_RE.match(u))
+
+
+def _is_skip_navigation_link(name: str, uri: str, page_url: str = "") -> bool:
+    """True for hidden accessibility skip-to-landmark links (e.g. Confluence's 'Top Bar',
+    'Sidebar', 'Main Content') that jump within the same page rather than presented content."""
+    clean_name = " ".join((name or "").strip().split())
+    if not _SKIP_LINK_LABEL_RE.match(clean_name):
+        return False
+    u = (uri or "").strip()
+    if "#" in u:
+        return True
+    if page_url:
+        base_u = u.split("#", 1)[0].rstrip("/").lower()
+        base_p = page_url.split("#", 1)[0].rstrip("/").lower()
+        if base_u == base_p:
+            return True
+    return False
 
 MAX_WALK_NODES = 650
 MAX_WALK_DEPTH = 14
@@ -1288,6 +1327,7 @@ class WindowInspector:
             return False
 
         target_name = (ctrl.name or "").strip().lower()
+        target_uri = (ctrl.value or "").strip().lower()
         target_rect = ctrl.rect
         with per_monitor_dpi():
             try:
@@ -1295,30 +1335,33 @@ class WindowInspector:
                 top = uia.ElementFromHandle(hwnd)
                 if not top or not hasattr(uia, "CreatePropertyCondition") or not hasattr(top, "FindAll"):
                     return False
+                scope_root, _ = self._find_browser_document(top, uia, UIA)
                 walker = uia.RawViewWalker
                 cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_HYPERLINK)
-                found = top.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
+                found = scope_root.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
                 count = int(getattr(found, "Length", 0) or 0)
                 best_el = None
                 best_score = -1
                 for i in range(min(count, 2000)):
                     try:
                         el = found.GetElement(i)
-                        if bool(el.CurrentIsOffscreen):
+                        if bool(el.CurrentIsOffscreen) or self._is_legacy_hidden(el, UIA):
                             continue
                         name = (
                             self._clean(getattr(el, "CurrentName", "")) or self._first_child_label(el, walker)
                         ).strip().lower()
                         if name != target_name:
                             continue
+                        uri = self._extract_link_uri(el, UIA).strip().lower()
+                        if target_uri and uri and uri != target_uri:
+                            continue
                         r = self.backend._rect(el)
-                        if r == target_rect:
+                        score = 1 + (2 if (target_uri and uri == target_uri) else 0) + (2 if r == target_rect else 0)
+                        if score > best_score:
+                            best_score = score
                             best_el = el
-                            best_score = 2
-                            break
-                        if best_score < 1:
-                            best_el = el
-                            best_score = 1
+                            if score >= 5:
+                                break
                     except Exception:
                         continue
                 if best_el is None:
@@ -1347,9 +1390,78 @@ class WindowInspector:
                 logging.debug(f"invoke_browser_link lookup failed: {e!r}")
                 return False
 
+    def _extract_link_uri(self, el, UIA) -> str:
+        """Read a browser hyperlink's target URI from UIA ValuePattern or LegacyIAccessiblePattern."""
+        try:
+            pat = el.GetCurrentPattern(UIA_VALUE_PATTERN)
+            if pat:
+                if hasattr(pat, "CurrentValue"):
+                    val = pat.CurrentValue
+                else:
+                    val = pat.QueryInterface(UIA.IUIAutomationValuePattern).CurrentValue
+                if val and str(val).strip():
+                    return str(val).strip()
+        except Exception:
+            pass
+        try:
+            pat = el.GetCurrentPattern(UIA_LEGACY_IACCESSIBLE_PATTERN)
+            if pat:
+                if hasattr(pat, "CurrentValue"):
+                    val = pat.CurrentValue
+                else:
+                    val = pat.QueryInterface(UIA.IUIAutomationLegacyIAccessiblePattern).CurrentValue
+                if val and str(val).strip():
+                    return str(val).strip()
+        except Exception:
+            pass
+        return ""
+
+    def _is_legacy_hidden(self, el, UIA) -> bool:
+        """True if MSAA/LegacyIAccessible marks the element invisible, offscreen, or unavailable."""
+        try:
+            pat = el.GetCurrentPattern(UIA_LEGACY_IACCESSIBLE_PATTERN)
+            if pat:
+                if hasattr(pat, "CurrentState"):
+                    state = int(pat.CurrentState or 0)
+                else:
+                    state = int(pat.QueryInterface(UIA.IUIAutomationLegacyIAccessiblePattern).CurrentState or 0)
+                if state & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN | STATE_SYSTEM_UNAVAILABLE):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _find_browser_document(self, top, uia, UIA) -> Tuple[object, str]:
+        """Locate the active web page UIA_DOCUMENT element (and its URL) inside a browser window
+        so link scanning stays strictly within presented page content, excluding browser chrome."""
+        try:
+            if hasattr(uia, "CreatePropertyCondition") and hasattr(top, "FindAll"):
+                cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_DOCUMENT)
+                found = top.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
+                count = int(getattr(found, "Length", 0) or 0)
+                best_doc = None
+                best_area = -1
+                for i in range(min(count, 10)):
+                    try:
+                        d = found.GetElement(i)
+                        if bool(d.CurrentIsOffscreen):
+                            continue
+                        r = self.backend._rect(d)
+                        area = width(r) * height(r)
+                        if area > best_area:
+                            best_area = area
+                            best_doc = d
+                    except Exception:
+                        continue
+                if best_doc is not None:
+                    return best_doc, self._extract_link_uri(best_doc, UIA)
+        except Exception:
+            pass
+        return top, ""
+
     def _collect_browser_links_uia(self, hwnd: int, win_r: Rect) -> List[WindowControl]:
         try:
-            uia, _UIA = self.backend._client()
+            uia, UIA = self.backend._client()
             top = uia.ElementFromHandle(hwnd)
             if not top:
                 return []
@@ -1363,6 +1475,16 @@ class WindowInspector:
             logging.debug(f"Browser link UIA init failed: {e!r}")
             return []
 
+        scope_root, page_url = self._find_browser_document(top, uia, UIA)
+        doc_r = win_r
+        if scope_root is not top:
+            try:
+                dr = self.backend._rect(scope_root)
+                if width(dr) > 50 and height(dr) > 50:
+                    doc_r = dr
+            except Exception:
+                pass
+
         links: List[WindowControl] = []
         seen = set()
 
@@ -1372,19 +1494,26 @@ class WindowInspector:
                     return
                 if not self._is_enabled(el):
                     return
+                if self._is_legacy_hidden(el, UIA):
+                    return
                 r = self.backend._rect(el)
                 if width(r) <= 2 or height(r) <= 2:
                     return
-                # Keep only links whose center lies within the visible browser window
-                if width(win_r) > 0 and height(win_r) > 0:
+                # Keep only links whose center lies within the visible web document viewport
+                if width(doc_r) > 0 and height(doc_r) > 0:
                     cx = (r[0] + r[2]) // 2
                     cy = (r[1] + r[3]) // 2
-                    if not (win_r[0] <= cx <= win_r[2] and win_r[1] <= cy <= win_r[3]):
+                    if not (doc_r[0] <= cx <= doc_r[2] and doc_r[1] <= cy <= doc_r[3]):
                         return
+                uri = self._extract_link_uri(el, UIA)
+                if not is_valid_link_uri(uri):
+                    return
                 name = self._clean(getattr(el, "CurrentName", "")) or self._first_child_label(el, walker)
                 if not name or not any(ch.isalnum() for ch in name):
                     return
-                key = (name.lower(), r)
+                if _is_skip_navigation_link(name, uri, page_url):
+                    return
+                key = (name.lower(), uri.lower(), r)
                 if key in seen:
                     return
                 seen.add(key)
@@ -1394,6 +1523,7 @@ class WindowInspector:
                         name=name,
                         position=spatial_position(r, win_r),
                         rect=r,
+                        value=uri,
                         enabled=True,
                     )
                 )
@@ -1401,10 +1531,10 @@ class WindowInspector:
                 return
 
         used_findall = False
-        if hasattr(uia, "CreatePropertyCondition") and hasattr(top, "FindAll"):
+        if hasattr(uia, "CreatePropertyCondition") and hasattr(scope_root, "FindAll"):
             try:
                 cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_HYPERLINK)
-                found = top.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
+                found = scope_root.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
                 count = int(getattr(found, "Length", 0) or 0)
                 used_findall = True
                 for i in range(min(count, 2000)):
@@ -1440,7 +1570,7 @@ class WindowInspector:
                     except Exception:
                         break
 
-            walk(top, 1)
+            walk(scope_root, 1)
 
         return links
 

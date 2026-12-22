@@ -15,6 +15,8 @@ from src.image_description import DescriptionResult
 from src.model_manager import load_manifest
 from src.read_aloud_service import (
     LINK_CONFIRM_LISTEN_SECONDS,
+    NOTICE_BROWSER_BACK,
+    NOTICE_BROWSER_FORWARD,
     NOTICE_NO_BROWSER_LINKS,
     NOTICE_NO_MORE_LINKS,
     NOTICE_NO_SELECTION_LINKS,
@@ -1588,6 +1590,129 @@ class TestBrowserLinkNavigator(unittest.TestCase):
         res_bg = inspector_bg.inspect_browser_links()
         self.assertFalse(res_bg.from_pointer)
         self.assertEqual([l.name for l in res_bg.links], ["Share & coauthor in Word", "Save & print"])
+
+    def test_ctrl_alt_l_voice_back_and_forward_in_browser_only(self):
+        nav_events = []
+        browser_snap = WindowSnapshot(
+            hwnd=970,
+            process_name="chrome.exe",
+            app_name="Google Chrome",
+            title="Docs - Google Chrome",
+            paragraphs=["Page content."],
+        )
+        replies = [
+            ListenResult("speech", text="back", language="en"),
+            ListenResult("speech", text="forward", language="en"),
+            ListenResult("speech", text="אחורה", language="he"),
+            ListenResult("speech", text="קדימה", language="he"),
+            ListenResult("stopped"),
+        ]
+        listener = mock.MagicMock()
+        listener.is_available.return_value = True
+        listener.listen_once.side_effect = lambda stop_event, **kw: replies.pop(0) if replies else ListenResult("stopped")
+        engine = mock.MagicMock()
+        engine.is_speaking.return_value = False
+        engine.is_paused.return_value = False
+        engine.has_hebrew_voice.return_value = True
+        inspector = mock.MagicMock()
+        inspector.inspect_focused.return_value = browser_snap
+        svc = ReadAloudService(
+            engine=engine,
+            capturer=mock.MagicMock(),
+            hotkey_mgr=mock.MagicMock(),
+            feedback_beeps=False,
+            keyboard_language_fn=lambda: "en",
+            window_inspector=inspector,
+            window_assistant=WindowAssistant(local_model_getter=lambda: None),
+            voice_listener=listener,
+            browser_nav_fn=lambda hwnd, direction: nav_events.append((hwnd, direction)) or True,
+        )
+        svc.on_voice_listen_pressed()
+        svc._listen_thread.join(timeout=3.0)
+        self.assertEqual(
+            nav_events,
+            [(970, "back"), (970, "forward"), (970, "back"), (970, "forward")],
+        )
+        self.assertIn(mock.call(NOTICE_BROWSER_BACK["en"]), engine.say_notice.call_args_list)
+        self.assertIn(mock.call(NOTICE_BROWSER_FORWARD["en"]), engine.say_notice.call_args_list)
+
+        # In a non-browser window (Notepad), saying "back" does NOT trigger browser_nav_fn
+        nav_events_np = []
+        np_snap = WindowSnapshot(hwnd=971, process_name="notepad.exe", app_name="Notepad", title="a.txt", paragraphs=["Hi."])
+        replies_np = [ListenResult("speech", text="back", language="en"), ListenResult("stopped")]
+        listener_np = mock.MagicMock()
+        listener_np.is_available.return_value = True
+        listener_np.listen_once.side_effect = lambda stop_event, **kw: replies_np.pop(0) if replies_np else ListenResult("stopped")
+        inspector_np = mock.MagicMock()
+        inspector_np.inspect_focused.return_value = np_snap
+        svc_np = ReadAloudService(
+            engine=mock.MagicMock(is_speaking=mock.MagicMock(return_value=False), is_paused=mock.MagicMock(return_value=False)),
+            capturer=mock.MagicMock(),
+            hotkey_mgr=mock.MagicMock(),
+            feedback_beeps=False,
+            keyboard_language_fn=lambda: "en",
+            window_inspector=inspector_np,
+            window_assistant=WindowAssistant(local_model_getter=lambda: None),
+            voice_listener=listener_np,
+            browser_nav_fn=lambda hwnd, direction: nav_events_np.append((hwnd, direction)) or True,
+        )
+        svc_np.on_voice_listen_pressed()
+        svc_np._listen_thread.join(timeout=3.0)
+        self.assertEqual(nav_events_np, [])
+
+    def test_ctrl_alt_left_and_right_trigger_browser_back_forward_when_nothing_selected(self):
+        # 1) WindowInspector.browser_navigation_context detects browser + selection state accurately
+        win = El(50032, "Page - Google Chrome", (0, 0, 1200, 900), hwnd=980)
+        doc_no_sel = FakeDoc("Some page text", [], sel=None, hwnd=980, parent=win)
+        win.children = [doc_no_sel]
+        insp_no_sel = WindowInspector(
+            backend=UiaBackend(client=FakeUia(doc_no_sel, win), module=FakeUiaModule),
+            foreground_info=lambda: (980, "Chrome_WidgetWin_1", "Page - Google Chrome", "chrome.exe"),
+        )
+        self.assertEqual(insp_no_sel.browser_navigation_context(), (980, True, False))
+
+        win_sel = El(50032, "Page - Google Chrome", (0, 0, 1200, 900), hwnd=980)
+        doc_with_sel = FakeDoc("Some page text", [], sel=(0, 4), hwnd=980, parent=win_sel)
+        win_sel.children = [doc_with_sel]
+        insp_with_sel = WindowInspector(
+            backend=UiaBackend(client=FakeUia(doc_with_sel, win_sel), module=FakeUiaModule),
+            foreground_info=lambda: (980, "Chrome_WidgetWin_1", "Page - Google Chrome", "chrome.exe"),
+        )
+        self.assertEqual(insp_with_sel.browser_navigation_context(), (980, True, True))
+
+        insp_np = WindowInspector(
+            backend=UiaBackend(client=FakeUia(doc_no_sel, win), module=FakeUiaModule),
+            foreground_info=lambda: (981, "Notepad", "a.txt - Notepad", "notepad.exe"),
+        )
+        self.assertEqual(insp_np.browser_navigation_context(), (981, False, False))
+
+        # 2) ReadAloudService Ctrl+Alt+Left -> Go Back, Ctrl+Alt+Right -> Go Forward when nothing selected
+        nav_events = []
+        svc = ReadAloudService(
+            engine=mock.MagicMock(is_speaking=mock.MagicMock(return_value=False), is_paused=mock.MagicMock(return_value=False)),
+            capturer=mock.MagicMock(),
+            hotkey_mgr=mock.MagicMock(),
+            feedback_beeps=False,
+            window_inspector=insp_no_sel,
+            browser_nav_fn=lambda hwnd, direction: nav_events.append((hwnd, direction)) or True,
+        )
+        svc.on_skip_backward_pressed()
+        svc.on_skip_forward_pressed()
+        self.assertEqual(nav_events, [(980, "back"), (980, "forward")])
+
+        # 3) When text IS selected in the browser, Ctrl+Alt+Left/Right does NOT navigate browser history
+        nav_events_sel = []
+        svc_sel = ReadAloudService(
+            engine=mock.MagicMock(is_speaking=mock.MagicMock(return_value=False), is_paused=mock.MagicMock(return_value=False)),
+            capturer=mock.MagicMock(),
+            hotkey_mgr=mock.MagicMock(),
+            feedback_beeps=False,
+            window_inspector=insp_with_sel,
+            browser_nav_fn=lambda hwnd, direction: nav_events_sel.append((hwnd, direction)) or True,
+        )
+        svc_sel.on_skip_backward_pressed()
+        svc_sel.on_skip_forward_pressed()
+        self.assertEqual(nav_events_sel, [])
 
 
 class TestVoiceComponentManifest(unittest.TestCase):

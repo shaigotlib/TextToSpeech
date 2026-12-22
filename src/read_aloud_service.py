@@ -104,6 +104,70 @@ NOTICE_NO_MORE_LINKS = {
     LANG_EN: "No more clickable links.",
     LANG_HE: "אין עוד קישורים לחיצים.",
 }
+NOTICE_BROWSER_BACK = {
+    LANG_EN: "Going back.",
+    LANG_HE: "חוזר אחורה.",
+}
+NOTICE_BROWSER_FORWARD = {
+    LANG_EN: "Going forward.",
+    LANG_HE: "מתקדם קדימה.",
+}
+
+_SPOKEN_BROWSER_BACK_RE = re.compile(
+    r"^(?:please\s+)?(?:go\s+)?(?:back(?:\s+page)?|previous\s+page)[\s.!?]*$|"
+    r"^(?:בבקשה\s+)?(?:חזור(?:\s+אחורה)?|לך\s+אחורה|אחורה|ל?(?:עמוד|דף)\s+ה?קודם)[\s.!?]*$",
+    re.I,
+)
+_SPOKEN_BROWSER_FORWARD_RE = re.compile(
+    r"^(?:please\s+)?(?:go\s+)?(?:forward(?:\s+page)?|next\s+page)[\s.!?]*$|"
+    r"^(?:בבקשה\s+)?(?:המשך\s+קדימה|לך\s+קדימה|קדימה|ל?(?:עמוד|דף)\s+ה?בא)[\s.!?]*$",
+    re.I,
+)
+
+
+def _default_browser_navigate(hwnd: int, direction: str) -> bool:
+    """Trigger Go Back / Go Forward in browser window ``hwnd`` using Win32 WM_APPCOMMAND
+    (works across Chrome, Edge, Firefox, Brave, Opera, Vivaldi regardless of UI language or held
+    Ctrl/Alt modifiers), with VK_BROWSER_BACK / VK_BROWSER_FORWARD fallback."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    WM_APPCOMMAND = 0x0319
+    APPCOMMAND_BROWSER_BACKWARD = 1
+    APPCOMMAND_BROWSER_FORWARD = 2
+    SMTO_ABORTIFHUNG = 0x0002
+    VK_BROWSER_BACK = 0xA6
+    VK_BROWSER_FORWARD = 0xA7
+    KEYEVENTF_KEYUP = 0x0002
+
+    is_back = direction == "back"
+    cmd = APPCOMMAND_BROWSER_BACKWARD if is_back else APPCOMMAND_BROWSER_FORWARD
+    vk = VK_BROWSER_BACK if is_back else VK_BROWSER_FORWARD
+    try:
+        user32 = ctypes.windll.user32
+        if hwnd:
+            result = ctypes.c_size_t(0)
+            ok = user32.SendMessageTimeoutW(
+                wt.HWND(hwnd),
+                wt.UINT(WM_APPCOMMAND),
+                wt.WPARAM(hwnd),
+                wt.LPARAM(cmd << 16),
+                wt.UINT(SMTO_ABORTIFHUNG),
+                wt.UINT(300),
+                ctypes.byref(result),
+            )
+            if ok and result.value:
+                logging.info(f"Browser navigation ({direction}) executed via WM_APPCOMMAND on hwnd={hwnd}.")
+                return True
+        # Fallback: hardware browser Back / Forward virtual key (does not depend on Ctrl/Alt state)
+        user32.keybd_event(vk, 0, 0, 0)
+        time.sleep(0.02)
+        user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        logging.info(f"Browser navigation ({direction}) executed via VK_BROWSER_{'BACK' if is_back else 'FORWARD'}.")
+        return True
+    except Exception as e:
+        logging.error(f"Browser navigation ({direction}) failed: {e!r}")
+        return False
 
 _YES_WORDS_EN = frozenset({"yes", "yeah", "yep", "yup", "ya", "yah", "sure", "click"})
 _YES_WORDS_HE = frozenset({"כן", "בטח", "קליק", "לחץ", "תלחץ"})
@@ -213,6 +277,7 @@ class ReadAloudService:
         click_link_fn: Optional[Callable[[int, object], bool]] = None,
         link_confirm_timeout_s: float = LINK_CONFIRM_LISTEN_SECONDS,
         doc_clear_delay: float = 1.0,
+        browser_nav_fn: Optional[Callable[[int, str], bool]] = None,
     ):
         self.engine = engine or SpeechEngine()
         self.capturer = capturer or TextCapturer()
@@ -234,10 +299,14 @@ class ReadAloudService:
         self._listen_thread: Optional[threading.Thread] = None
         self._voice_answer_cancel: Optional[threading.Event] = None
         self._click_link_fn = click_link_fn or _default_click_window_control
+        self._browser_nav_fn = browser_nav_fn or _default_browser_navigate
         self._link_confirm_timeout_s = link_confirm_timeout_s
         self._doc_clear_delay = doc_clear_delay
         self._doc_lock = threading.Lock()
         self._doc_gen = 0
+        self._browser_nav_hooked = False
+        self._focus_watcher_stop: Optional[threading.Event] = None
+        self._focus_watcher_thread: Optional[threading.Thread] = None
         self._navigating_links = False
         self._link_nav_lock = threading.Lock()
         self._link_nav_stop: Optional[threading.Event] = None
@@ -277,6 +346,7 @@ class ReadAloudService:
         if not self._passthrough_active:
             # Activate passthrough: release all shortcuts to the focused application
             self._passthrough_active = True
+            self._browser_nav_hooked = False
             self._stop_listening()
             self._stop_link_navigation()
             self.stop_speech()
@@ -475,7 +545,7 @@ class ReadAloudService:
                         if self._doc_gen != gen or self._current_doc is not doc:
                             return
                         self._current_doc = None
-                    if not self._navigating_links:
+                    if not self._navigating_links and not self._browser_nav_hooked:
                         self._disable_navigation_hotkeys()
                     logging.info(f"Read finished; cleared cached document after {self._doc_clear_delay:.1f}s idle.")
                     return
@@ -1302,6 +1372,24 @@ class ReadAloudService:
                         self.engine.stop()
                         continue
 
+                    from src.window_inspector import is_browser_process
+
+                    browser_dir = (
+                        "back"
+                        if _SPOKEN_BROWSER_BACK_RE.match(spoken_q)
+                        else ("forward" if _SPOKEN_BROWSER_FORWARD_RE.match(spoken_q) else None)
+                    )
+                    if browser_dir is not None:
+                        snap_now = snapshot_box[0]
+                        if snap_now is not None and is_browser_process(getattr(snap_now, "process_name", "")):
+                            cue_stop()
+                            nav_lang = self._notice_lang(norm_lang(self._keyboard_language()) or res.language or lang)
+                            logging.info(f"Ctrl+Alt+L: browser voice command ({spoken_q!r}) -> go {browser_dir}.")
+                            self._browser_nav_fn(snap_now.hwnd, browser_dir)
+                            notice = NOTICE_BROWSER_BACK[nav_lang] if browser_dir == "back" else NOTICE_BROWSER_FORWARD[nav_lang]
+                            self.engine.say_notice(notice)
+                            continue
+
                     reply_lang = norm_lang(self._keyboard_language()) or res.language or lang
                     logging.info(f"Ctrl+Alt+L request ({res.language} -> {reply_lang}): {spoken_q[:80]!r}")
                     ans_cancel = threading.Event()
@@ -1434,7 +1522,7 @@ class ReadAloudService:
                 except Exception:
                     pass
             self.engine.stop()
-            if self._current_doc is None:
+            if self._current_doc is None and not self._browser_nav_hooked:
                 self._disable_navigation_hotkeys()
             logging.info("Ctrl+Alt+N: browser link navigation stopped.")
 
@@ -1717,7 +1805,7 @@ class ReadAloudService:
                     self._link_nav_stop = None
                     self._link_step_stop = None
                     self._link_pending_cmd = None
-            if self._current_doc is None:
+            if self._current_doc is None and not self._browser_nav_hooked:
                 self._disable_navigation_hotkeys()
 
     def on_translate_pressed(self) -> None:
@@ -1867,12 +1955,37 @@ class ReadAloudService:
             except Exception:
                 pass
 
+    def _try_browser_history_nav(self, direction: str) -> bool:
+        """When a browser window is focused and nothing is selected, navigate browser history
+        (Go Back / Go Forward) via Ctrl+Alt+Left / Ctrl+Alt+Right."""
+        inspector = self._window_inspector
+        if inspector is None and isinstance(self.capturer, TextCapturer):
+            inspector = self.window_inspector
+        if inspector is None:
+            return False
+        ctx_fn = getattr(inspector, "browser_navigation_context", None)
+        if not callable(ctx_fn):
+            return False
+        try:
+            hwnd, is_browser, has_selection = ctx_fn()
+        except Exception as e:
+            logging.debug(f"Browser navigation context check failed: {e!r}")
+            return False
+        if not is_browser or has_selection:
+            return False
+        logging.info(f"Hotkey Ctrl+Alt+{'Left' if direction == 'back' else 'Right'} -> browser go {direction}.")
+        return bool(self._browser_nav_fn(hwnd, direction))
+
     def on_skip_forward_pressed(self) -> None:
-        """Triggered whenever user presses Ctrl+Alt+Right (next link in Ctrl+Alt+N, else skip forward 1 word)."""
+        """Triggered whenever user presses Ctrl+Alt+Right: next link in Ctrl+Alt+N, else skip
+        forward 1 word while reading, else browser Go Forward when focused on a browser with
+        nothing selected."""
         if self._trigger_link_nav_cmd("next"):
             logging.info("Hotkey Ctrl+Alt+Right triggered (Next Browser Link).")
             return
         if not self._current_doc or self._current_doc.total_words == 0:
+            if self._try_browser_history_nav("forward"):
+                return
             logging.info("Ctrl+Alt+Right pressed but no active document to navigate.")
             if self.feedback_beeps:
                 try:
@@ -1885,11 +1998,15 @@ class ReadAloudService:
         self._debouncer.add_step(1, on_first_click=self.engine.pause)
 
     def on_skip_backward_pressed(self) -> None:
-        """Triggered whenever user presses Ctrl+Alt+Left (previous link in Ctrl+Alt+N, else move back 1 word)."""
+        """Triggered whenever user presses Ctrl+Alt+Left: previous link in Ctrl+Alt+N, else move
+        back 1 word while reading, else browser Go Back when focused on a browser with nothing
+        selected."""
         if self._trigger_link_nav_cmd("prev"):
             logging.info("Hotkey Ctrl+Alt+Left triggered (Previous Browser Link).")
             return
         if not self._current_doc or self._current_doc.total_words == 0:
+            if self._try_browser_history_nav("back"):
+                return
             logging.info("Ctrl+Alt+Left pressed but no active document to navigate.")
             if self.feedback_beeps:
                 try:
@@ -1964,10 +2081,45 @@ class ReadAloudService:
                 logging.error(f"Voice warm-up could not be started: {e!r}")
         self._active = True
         self._passthrough_active = False
+        if isinstance(self.capturer, TextCapturer):
+            self._focus_watcher_stop = threading.Event()
+            self._focus_watcher_thread = threading.Thread(
+                target=self._browser_focus_watcher_loop,
+                args=(self._focus_watcher_stop,),
+                daemon=True,
+                name="BrowserFocusWatcher",
+            )
+            self._focus_watcher_thread.start()
         logging.info(
             "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+D, Ctrl+Alt+L, Ctrl+Alt+N, "
             "Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, and Ctrl+Alt+\\ (Passthrough Toggle)."
         )
+
+    def _browser_focus_watcher_loop(self, stop_event: threading.Event) -> None:
+        """Dynamically hook Ctrl+Alt+Left/Right while a web browser window is focused (for browser
+        Go Back / Go Forward when nothing is selected) and release them when focus moves to IDEs or
+        other apps while not reading."""
+        from src.window_inspector import is_browser_process
+
+        while not stop_event.is_set() and self._active:
+            try:
+                if self._passthrough_active:
+                    self._browser_nav_hooked = False
+                else:
+                    hwnd, _, _ = self.capturer.get_foreground_window_info()
+                    proc = self.capturer.get_foreground_process_name(hwnd) if hwnd else ""
+                    if is_browser_process(proc):
+                        if not self._browser_nav_hooked:
+                            self._browser_nav_hooked = True
+                            self._enable_navigation_hotkeys()
+                    else:
+                        if self._browser_nav_hooked:
+                            self._browser_nav_hooked = False
+                            if self._current_doc is None and not self._navigating_links:
+                                self._disable_navigation_hotkeys()
+            except Exception:
+                pass
+            stop_event.wait(0.25)
 
     def stop(self) -> None:
         """Stop listening and cleanly shutdown."""
@@ -1975,6 +2127,10 @@ class ReadAloudService:
             return
         self._active = False
         self._passthrough_active = False
+        self._browser_nav_hooked = False
+        if self._focus_watcher_stop is not None:
+            self._focus_watcher_stop.set()
+            self._focus_watcher_stop = None
         self._stop_listening()
         self._stop_link_navigation()
         self._debouncer.cancel()

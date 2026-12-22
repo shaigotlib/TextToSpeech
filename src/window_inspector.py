@@ -1301,6 +1301,29 @@ class WindowInspector:
 
         return regions, paragraphs, images, controls
 
+    def browser_navigation_context(self) -> Tuple[int, bool, bool]:
+        """Return ``(hwnd, is_browser, has_selection)`` for the currently focused window so
+        Ctrl+Alt+Left/Right can trigger browser Back/Forward only when a browser is focused
+        and nothing is selected."""
+        try:
+            hwnd, _cls, _title, proc = self._get_foreground()
+        except Exception:
+            return 0, False, False
+        if not hwnd or not is_browser_process(proc):
+            return hwnd or 0, False, False
+        if not self.available():
+            return hwnd, True, False
+        with per_monitor_dpi():
+            try:
+                uia, UIA = self.backend._client()
+                top = uia.ElementFromHandle(hwnd)
+                if not top:
+                    return hwnd, True, False
+                _doc, _tp, sel = self._selected_document_range(top, uia, UIA, hwnd)
+                return hwnd, True, (sel is not None)
+            except Exception:
+                return hwnd, True, False
+
     def inspect_browser_links(self, retry_seconds: float = 1.2) -> Optional[BrowserLinksResult]:
         """Inspect the currently focused window for all visible clickable links (Ctrl+Alt+N).
         Returns a ``BrowserLinksResult`` (with ``is_browser=False`` if the foreground window is

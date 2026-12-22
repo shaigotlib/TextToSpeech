@@ -20,6 +20,7 @@ from typing import Callable, List, Optional, Tuple
 
 from src.image_language import LANG_EN, LANG_HE, Translate, norm_lang, translate_sentences
 from src.image_utils import make_image, prepare_for_upload
+from src.voice_listener import is_whisper_hallucination
 from src.window_inspector import WindowControl, WindowImage, WindowRegion, WindowSnapshot
 
 NOTICE_LISTENING = {
@@ -83,7 +84,8 @@ WINDOW_QA_PROMPT = (
     "'That information is not in the focused window.'\n"
     "5. When reading or describing a form or dialog, always mention its fields and the clickable buttons that exist.\n"
     "6. If the user's request is unclear or ambiguous, briefly ask for clarification.\n"
-    "7. Keep the answer clear and concise for speech (no markdown bullets, asterisks, or headings).\n\n"
+    "7. Never output conversational filler or pleasantries such as 'You are welcome' or 'Is there anything else I can help you with?'.\n"
+    "8. Keep the answer clear and concise for speech (no markdown bullets, asterisks, or headings).\n\n"
     "Focused window content:\n{context}\n\n"
     "User request: {question}"
 )
@@ -375,7 +377,7 @@ class WindowAssistant:
         if not snapshot or not snapshot.has_content():
             return NOTICE_NO_FOCUSED_WINDOW[language]
         raw_q = (instruction or "").strip()
-        if not raw_q:
+        if not raw_q or is_whisper_hallucination(raw_q):
             return ""
         q = _READ_LEADIN_RE.sub("", raw_q).strip() or raw_q
 

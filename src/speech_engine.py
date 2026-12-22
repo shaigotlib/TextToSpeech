@@ -122,7 +122,7 @@ class _ClipSession:
     _ids = itertools.count(1)
 
     def __init__(self, text: str, chunks: List[SpeechChunk], word_starts: List[int], word_counts: List[int],
-                 open_ended: bool = False):
+                 open_ended: bool = False, play_cue: bool = True):
         self.id = next(self._ids)
         self.text = text
         self.chunks = chunks
@@ -132,7 +132,9 @@ class _ClipSession:
         self.aliases = (f"read_aloud_tts_{self.id}_a", f"read_aloud_tts_{self.id}_b")
         self.current: Optional[_Clip] = None
         self.prepared: Optional[_Clip] = None
+        self.current_pos_ms: int = 0  # updated on ClipPlayer thread for thread-safe word lookup
         self.played_any = False
+        self.play_cue = play_cue
         self.timings: Dict[str, float] = {}
         self.open_ended = open_ended
         self.finished = not open_ended
@@ -314,7 +316,7 @@ class SpeechEngine:
         logging.info(f"Spoken notice: {text}")
         self.stop()
         if self.uses_clip_pipeline(text) and self.has_hebrew_voice():
-            self._start_clips(text.strip(), base_word_index=0, async_mode=True)
+            self._start_clips(text.strip(), base_word_index=0, async_mode=True, play_cue=False)
             return
         with self._lock:
             pythoncom.CoInitialize()
@@ -464,7 +466,8 @@ class SpeechEngine:
         try:
             pos_s = int(self._mci_query(f"status {clip.alias} position")) / 1000.0
         except ValueError:
-            return base
+            # Windows MCI aliases are thread-affine; fall back to the position tracked by ClipPlayer.
+            pos_s = max(0, getattr(session, "current_pos_ms", 0)) / 1000.0
         starts = clip.result.word_starts
         if clip.word_starts_used is not None:
             starts = starts[: max(1, clip.word_starts_used)]
@@ -608,10 +611,10 @@ class SpeechEngine:
             word_counts.append(max(1, hi - lo))
         return word_starts, word_counts
 
-    def _build_session(self, text: str, base_word_index: int) -> _ClipSession:
+    def _build_session(self, text: str, base_word_index: int, play_cue: bool = True) -> _ClipSession:
         chunks = self.plan_chunks(text)
         word_starts, word_counts = self._plan_word_ranges(text, chunks, base_word_index)
-        session = _ClipSession(text, chunks, word_starts, word_counts)
+        session = _ClipSession(text, chunks, word_starts, word_counts, play_cue=play_cue)
         session.base_word_index = base_word_index
         return session
 
@@ -627,8 +630,8 @@ class SpeechEngine:
         else:
             self._run_session(session)
 
-    def _start_clips(self, text: str, base_word_index: int, async_mode: bool) -> None:
-        self._activate(self._build_session(text, base_word_index), async_mode)
+    def _start_clips(self, text: str, base_word_index: int, async_mode: bool, play_cue: bool = True) -> None:
+        self._activate(self._build_session(text, base_word_index, play_cue=play_cue), async_mode)
 
     def start_stream(self) -> StreamHandle:
         """Start an open-ended read: the processing cue plays until text arrives via
@@ -766,7 +769,8 @@ class SpeechEngine:
         try:
             if not chunks and not session.open_ended:
                 return
-            self.cue.start(session)
+            if session.play_cue:
+                self.cue.start(session)
             while not cancel.is_set():
                 rate = self._rate_cache
                 with session.lock:
@@ -830,29 +834,33 @@ class SpeechEngine:
                 handoff = False
                 if cur is not None:
                     mode = self._mci_query(f"status {cur.alias} mode").lower()
-                    if mode == "paused" or (self._is_paused and mode != "playing"):
+                    # Windows MCI aliases are thread-affine: enforce pause/resume on this owning
+                    # ClipPlayer thread so Ctrl+Alt+Space works reliably every time.
+                    if self._is_paused:
+                        if mode == "playing":
+                            self._mci(f"pause {cur.alias}")
+                        self.cue.stop(session)
                         cancel.wait(PLAYER_POLL_SECONDS)
                         continue
+                    if mode == "paused":
+                        self._mci(f"resume {cur.alias}")
+                        mode = "playing"
                     if mode == "playing":
                         end_ms = cur.end_ms if cur.end_ms is not None else cur.length_ms
-                        if session.prepared is None:
-                            if cur.end_ms is not None:
-                                try:
-                                    pos = int(self._mci_query(f"status {cur.alias} position"))
-                                except ValueError:
-                                    pos = 0
-                                if pos >= cur.end_ms:
-                                    # Re-synthesized remainder not ready yet: stop at the cut
-                                    # rather than repeat words; the cue covers the short wait.
-                                    self._close_clip(cur)
-                                    session.current = None
-                                    continue
-                            cancel.wait(PLAYER_POLL_SECONDS)
-                            continue
                         try:
                             pos = int(self._mci_query(f"status {cur.alias} position"))
+                            session.current_pos_ms = pos
                         except ValueError:
-                            pos = 0
+                            pos = session.current_pos_ms
+                        if session.prepared is None:
+                            if cur.end_ms is not None and pos >= cur.end_ms:
+                                # Re-synthesized remainder not ready yet: stop at the cut
+                                # rather than repeat words; the cue covers the short wait.
+                                self._close_clip(cur)
+                                session.current = None
+                                continue
+                            cancel.wait(PLAYER_POLL_SECONDS)
+                            continue
                         if end_ms - pos > HANDOFF_REMAINING_MS:
                             cancel.wait(PLAYER_POLL_SECONDS)
                             continue
@@ -873,6 +881,7 @@ class SpeechEngine:
                     self._mci(f"play {nxt.alias}")
                     session.prepared = None
                     session.current = nxt
+                    session.current_pos_ms = 0
                     session.played_any = True
                     session.timings.setdefault("first_audio", time.perf_counter() - t0)
                     self._last_word_index = session.word_starts[nxt.index]
@@ -896,7 +905,8 @@ class SpeechEngine:
                     if session.played_any and stall_started is None:
                         stall_started = time.perf_counter()
                         session.timings["stall_count"] = session.timings.get("stall_count", 0) + 1
-                    self.cue.start(session)
+                    if session.play_cue:
+                        self.cue.start(session)
                 cancel.wait(PLAYER_POLL_SECONDS)
 
             session.timings["total"] = time.perf_counter() - t0
@@ -922,7 +932,7 @@ class SpeechEngine:
                     self._is_paused = False
 
     # ------------------------------------------------------------------ public speak/stop
-    def speak(self, text: str, async_mode: bool = True) -> bool:
+    def speak(self, text: str, async_mode: bool = True, play_cue: bool = True) -> bool:
         """Speak given text aloud in Hebrew or English automatically."""
         if not text or not text.strip():
             return False
@@ -938,7 +948,7 @@ class SpeechEngine:
 
         # Hebrew or mixed Hebrew/English: local clip pipeline
         if self.uses_clip_pipeline(clean_text):
-            self._start_clips(clean_text, base_word_index=0, async_mode=async_mode)
+            self._start_clips(clean_text, base_word_index=0, async_mode=async_mode, play_cue=play_cue)
             return True
 
         # Pure English: direct local SAPI5

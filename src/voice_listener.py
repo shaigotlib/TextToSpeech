@@ -17,6 +17,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -38,9 +39,80 @@ FRAME_MS = 100
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000  # 1,600 samples = 3,200 bytes
 DEFAULT_SILENCE_TIMEOUT_S = 30.0
 END_SILENCE_S = 1.1
-MIN_SPEECH_S = 0.25
+MIN_SPEECH_S = 0.28
 MAX_UTTERANCE_S = 20.0
-MIN_SPEECH_RMS = 0.004
+MIN_SPEECH_RMS = 0.005
+# Barge-in thresholds while TTS is actively speaking (higher & sustained so speaker audio does
+# not self-trigger, while a user speaking to interrupt stops the answer immediately).
+BARGE_IN_MIN_RMS = 0.025
+BARGE_IN_CONSECUTIVE_FRAMES = 3
+TTS_TAIL_SETTLE_S = 0.25
+NO_SPEECH_PROB_THRESHOLD = 0.60
+
+# Known Whisper silence/noise hallucinations and polite filler that must never trigger an answer
+# (such as "Thank you." -> "You're welcome! Is there anything else...").
+_WHISPER_HALLUCINATION_EXACT = frozenset({
+    "thank you",
+    "thank you very much",
+    "thank you so much",
+    "thanks",
+    "thanks a lot",
+    "thanks for watching",
+    "thank you for watching",
+    "thanks for listening",
+    "thank you for listening",
+    "youre welcome",
+    "you are welcome",
+    "bye",
+    "bye bye",
+    "goodbye",
+    "see you",
+    "see you next time",
+    "okay",
+    "ok",
+    "uh",
+    "um",
+    "hmm",
+    "hm",
+    "music",
+    "applause",
+    "silence",
+    "תודה",
+    "תודה רבה",
+    "תודה לכולם",
+    "תודה על הצפייה",
+    "תודה על ההקשבה",
+    "תודה שצפיתם",
+    "בבקשה",
+    "אין בעד מה",
+    "להתראות",
+    "ביי",
+    "אוקיי",
+    "אה",
+    "אמ",
+})
+_WHISPER_HALLUCINATION_PREFIXES = (
+    "subtitles by ",
+    "transcribed by ",
+    "captioned by ",
+    "amara.org",
+    "כתוביות ",
+)
+
+
+def is_whisper_hallucination(text: str) -> bool:
+    """True if ``text`` is a known Whisper noise/silence hallucination or empty filler."""
+    if not text:
+        return True
+    cleaned = re.sub(r"[^\w\s\u0590-\u05ff]", "", text.lower())
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned or len(cleaned) <= 1:
+        return True
+    if cleaned in _WHISPER_HALLUCINATION_EXACT:
+        return True
+    if any(cleaned.startswith(p) for p in _WHISPER_HALLUCINATION_PREFIXES):
+        return True
+    return False
 
 # Win32 waveIn constants
 WAVE_MAPPER = 0xFFFFFFFF
@@ -346,7 +418,7 @@ class WhisperTranscriber:
                     device = "cuda"
             except Exception:
                 device = "cpu"
-        intra_threads = max(4, min(8, (os.cpu_count() or 8) // 2))
+        intra_threads = max(2, min(4, (os.cpu_count() or 8) // 2))
         try:
             if device == "cpu":
                 self._model = ctranslate2.models.Whisper(
@@ -422,13 +494,21 @@ class WhisperTranscriber:
                     [prompt],
                     beam_size=1,
                     max_length=128,
+                    return_no_speech_prob=True,
                     suppress_blank=True,
                     suppress_tokens=suppress,
                     no_repeat_ngram_size=3,
                 )
+                no_speech_prob = float(getattr(res[0], "no_speech_prob", 0.0) or 0.0) if res else 0.0
                 tokens = res[0].sequences_ids[0] if res and res[0].sequences_ids else []
                 text = decode_whisper_tokens(tokens, self._vocab, eot_id=self._eot)
                 elapsed = time.perf_counter() - t0
+                if no_speech_prob >= NO_SPEECH_PROB_THRESHOLD or is_whisper_hallucination(text):
+                    logging.info(
+                        f"Whisper ignored noise/hallucination ({lang}, {elapsed:.2f}s, "
+                        f"no_speech={no_speech_prob:.2f}): {text!r}"
+                    )
+                    return "", lang
                 logging.info(f"Whisper transcribed ({lang}, {elapsed:.2f}s): {text!r}")
                 return text.strip(), lang
             finally:
@@ -481,16 +561,23 @@ class VoiceListener:
         silence_timeout_s: Optional[float] = None,
         on_speech_end: Optional[Callable[[], None]] = None,
         on_transcribe_empty: Optional[Callable[[], None]] = None,
+        is_tts_speaking: Optional[Callable[[], bool]] = None,
+        on_barge_in: Optional[Callable[[], None]] = None,
     ) -> ListenResult:
         """Record one spoken utterance from the mic and transcribe it.
-        Returns ``status="timeout"`` if silent for ``silence_timeout_s`` (default 30 s), or
-        ``status="stopped"`` if ``stop_event`` is set."""
+        When ``is_tts_speaking`` is provided and returns True, listens for sustained voice barge-in
+        (calling ``on_barge_in`` to interrupt ongoing speech) and pauses the silence timeout until
+        TTS finishes. Returns ``status="timeout"`` if silent for ``silence_timeout_s`` (default 30 s),
+        or ``status="stopped"`` if ``stop_event`` is set."""
         timeout_s = self.silence_timeout_s if silence_timeout_s is None else silence_timeout_s
         try:
             with self._mic_factory() as mic:
                 return self._capture_and_transcribe(
                     mic, stop_event, hint_language, timeout_s,
-                    on_speech_end=on_speech_end, on_transcribe_empty=on_transcribe_empty,
+                    on_speech_end=on_speech_end,
+                    on_transcribe_empty=on_transcribe_empty,
+                    is_tts_speaking=is_tts_speaking,
+                    on_barge_in=on_barge_in,
                 )
         except Exception as e:
             logging.error(f"Microphone capture failed: {e!r}")
@@ -504,15 +591,23 @@ class VoiceListener:
         timeout_s: float,
         on_speech_end: Optional[Callable[[], None]] = None,
         on_transcribe_empty: Optional[Callable[[], None]] = None,
+        is_tts_speaking: Optional[Callable[[], bool]] = None,
+        on_barge_in: Optional[Callable[[], None]] = None,
     ) -> ListenResult:
         t_start = self._clock()
         pre_roll = collections.deque(maxlen=4)  # ~400 ms pre-roll so the first syllable is kept
         noise_samples: collections.deque = collections.deque(maxlen=10)
+        tts_noise_samples: collections.deque = collections.deque(maxlen=10)
         threshold = MIN_SPEECH_RMS
         speaking = False
         speech_chunks: List[np.ndarray] = []
         speech_started_at = 0.0
         last_voice_at = 0.0
+        voiced_frames = 0
+        barge_in_buf: List[np.ndarray] = []
+        was_tts = False
+        settle_until = 0.0
+        frame_s = FRAME_MS / 1000.0
 
         while not stop_event.is_set():
             chunk = mic.read_chunk(stop_event)
@@ -520,12 +615,63 @@ class VoiceListener:
                 return ListenResult("stopped")
             now = self._clock()
             rms = chunk_rms(chunk)
+            tts_active = bool(is_tts_speaking()) if callable(is_tts_speaking) else False
 
             if not speaking:
+                if tts_active:
+                    # While our own answer is being spoken: keep silence timeout reset and watch
+                    # for sustained user voice clearly above the speaker floor to barge in.
+                    was_tts = True
+                    t_start = now
+                    tts_ambient = (
+                        sum(tts_noise_samples) / len(tts_noise_samples) if tts_noise_samples else 0.0
+                    )
+                    barge_thresh = max(BARGE_IN_MIN_RMS, min(0.18, tts_ambient * 2.2))
+                    if len(tts_noise_samples) >= 3 and rms >= barge_thresh:
+                        barge_in_buf.append(chunk)
+                        if len(barge_in_buf) >= BARGE_IN_CONSECUTIVE_FRAMES:
+                            logging.info(
+                                f"Voice barge-in detected during speech (rms={rms:.4f} >= {barge_thresh:.4f}); interrupting."
+                            )
+                            if callable(on_barge_in):
+                                try:
+                                    on_barge_in()
+                                except Exception:
+                                    pass
+                            speaking = True
+                            was_tts = False
+                            speech_started_at = now - len(barge_in_buf) * frame_s
+                            last_voice_at = now
+                            voiced_frames = len(barge_in_buf)
+                            threshold = max(MIN_SPEECH_RMS, min(0.02, barge_thresh * 0.5))
+                            speech_chunks = list(pre_roll) + barge_in_buf
+                            pre_roll.clear()
+                            barge_in_buf = []
+                    else:
+                        barge_in_buf = []
+                        tts_noise_samples.append(rms)
+                        pre_roll.append(chunk)
+                    continue
+
+                if was_tts:
+                    # TTS just finished (or was paused): brief acoustic tail settle before normal VAD.
+                    was_tts = False
+                    barge_in_buf = []
+                    tts_noise_samples.clear()
+                    pre_roll.clear()
+                    t_start = now
+                    settle_until = now + TTS_TAIL_SETTLE_S
+                    continue
+
+                if now < settle_until:
+                    noise_samples.append(rms)
+                    continue
+
                 if rms >= threshold:
                     speaking = True
                     speech_started_at = now
                     last_voice_at = now
+                    voiced_frames = 1
                     speech_chunks = list(pre_roll) + [chunk]
                     pre_roll.clear()
                     logging.info(f"Voice VAD triggered (rms={rms:.4f} >= threshold={threshold:.4f}).")
@@ -542,34 +688,39 @@ class VoiceListener:
                 speech_chunks.append(chunk)
                 if rms >= threshold * 0.7:
                     last_voice_at = now
+                    voiced_frames += 1
                 speech_dur = now - speech_started_at
                 quiet_dur = now - last_voice_at
+                voiced_s = voiced_frames * frame_s
                 if quiet_dur >= self.end_silence_s or speech_dur >= self.max_utterance_s:
-                    if speech_dur < self.min_speech_s:
-                        # Too brief (e.g. a click/cough): discard and keep waiting for real speech
+                    if voiced_s < self.min_speech_s:
+                        # Too brief (e.g. a click/cough/tap): discard and keep waiting for real speech
+                        logging.debug(f"Voice VAD discarded brief sound ({voiced_s:.2f}s voiced < {self.min_speech_s:.2f}s).")
                         speaking = False
                         speech_chunks = []
+                        voiced_frames = 0
                         if now - t_start >= timeout_s:
                             return ListenResult("timeout")
                         continue
                     audio = np.concatenate(speech_chunks) if speech_chunks else np.zeros(0, dtype=np.float32)
-                    logging.info(f"Voice utterance captured ({speech_dur:.2f}s); transcribing...")
+                    logging.info(f"Voice utterance captured ({speech_dur:.2f}s, {voiced_s:.2f}s voiced); transcribing...")
                     if callable(on_speech_end):
                         try:
                             on_speech_end()
                         except Exception:
                             pass
                     text, lang = self.transcriber.transcribe(audio, hint_language=hint_language)
-                    if text and any(ch.isalnum() for ch in text):
+                    if text and any(ch.isalnum() for ch in text) and not is_whisper_hallucination(text):
                         return ListenResult("speech", text=text, language=lang)
                     if callable(on_transcribe_empty):
                         try:
                             on_transcribe_empty()
                         except Exception:
                             pass
-                    # Empty / non-speech noise: keep listening within remaining silence timeout
+                    # Empty / noise / hallucination: keep listening within remaining silence timeout
                     speaking = False
                     speech_chunks = []
+                    voiced_frames = 0
                     if now - t_start >= timeout_s:
                         return ListenResult("timeout")
 

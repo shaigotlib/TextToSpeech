@@ -20,6 +20,7 @@ from src.voice_listener import (
     VoiceListener,
     _bytes_to_unicode,
     decode_whisper_tokens,
+    is_whisper_hallucination,
     log_mel_spectrogram,
     slaney_mel_filters,
 )
@@ -309,6 +310,125 @@ class TestVoiceListenerAndWhisperMath(unittest.TestCase):
         )
         res2 = listener2.listen_once(threading.Event(), hint_language="he")
         self.assertEqual(res2.status, "timeout")
+
+    def test_brief_click_and_whisper_hallucinations_ignored_silently(self):
+        self.assertTrue(is_whisper_hallucination("Thank you."))
+        self.assertTrue(is_whisper_hallucination("Thanks for watching!"))
+        self.assertTrue(is_whisper_hallucination("You're welcome."))
+        self.assertTrue(is_whisper_hallucination("תודה רבה."))
+        self.assertFalse(is_whisper_hallucination("read the second email"))
+        self.assertFalse(is_whisper_hallucination("תקריא את המייל השני"))
+
+        class FakeMic:
+            def __init__(self, chunks, clock_box):
+                self.chunks = list(chunks)
+                self.clock_box = clock_box
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read_chunk(self, stop_event):
+                if stop_event.is_set() or not self.chunks:
+                    return None
+                self.clock_box[0] += 0.1
+                return self.chunks.pop(0)
+
+        quiet = np.zeros(1600, dtype=np.float32)
+        click = np.full(1600, 0.015, dtype=np.float32)
+        speech = np.full(1600, 0.012, dtype=np.float32)
+
+        # 1) Brief 1-frame click followed by silence is discarded WITHOUT calling Whisper
+        clock = [0.0]
+        transcriber = mock.MagicMock()
+        transcriber.is_available.return_value = True
+        listener = VoiceListener(
+            transcriber=transcriber,
+            mic_factory=lambda: FakeMic([quiet] * 4 + [click] * 1 + [quiet] * 20, clock),
+            silence_timeout_s=2.0,
+            end_silence_s=1.0,
+            clock=lambda: clock[0],
+        )
+        res = listener.listen_once(threading.Event(), hint_language="en")
+        self.assertEqual(res.status, "timeout")
+        transcriber.transcribe.assert_not_called()
+
+        # 2) Whisper returning "Thank you." is discarded as hallucination, never returned as speech
+        clock2 = [0.0]
+        transcriber2 = mock.MagicMock()
+        transcriber2.is_available.return_value = True
+        transcriber2.transcribe.return_value = ("Thank you.", "en")
+        listener2 = VoiceListener(
+            transcriber=transcriber2,
+            mic_factory=lambda: FakeMic([quiet] * 4 + [speech] * 5 + [quiet] * 25, clock2),
+            silence_timeout_s=2.5,
+            end_silence_s=1.0,
+            clock=lambda: clock2[0],
+        )
+        res2 = listener2.listen_once(threading.Event(), hint_language="en")
+        self.assertEqual(res2.status, "timeout")
+
+        # 3) WindowAssistant also ignores "Thank you." directly without calling the vision model
+        model = mock.MagicMock()
+        assistant = WindowAssistant(local_model_getter=lambda: model)
+        snap = WindowSnapshot(1, "Notepad.exe", "Notepad", "a.txt", paragraphs=["Hello."], screenshot=png_bytes(100, 100))
+        self.assertEqual(assistant.answer_request(snap, "Thank you.", "en"), "")
+        self.assertEqual(assistant.answer_request(snap, "תודה רבה.", "he"), "")
+        model.describe_raw.assert_not_called()
+
+    def test_voice_barge_in_interrupts_ongoing_tts_without_timing_out(self):
+        class FakeMic:
+            def __init__(self, chunks, clock_box):
+                self.chunks = list(chunks)
+                self.clock_box = clock_box
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read_chunk(self, stop_event):
+                if stop_event.is_set() or not self.chunks:
+                    return None
+                self.clock_box[0] += 0.1
+                return self.chunks.pop(0)
+
+        echo = np.full(1600, 0.008, dtype=np.float32)  # moderate speaker echo during TTS
+        barge = np.full(1600, 0.05, dtype=np.float32)  # user speaking loudly to interrupt
+        quiet = np.zeros(1600, dtype=np.float32)
+        tts_state = [True]
+        barged_in = []
+
+        def on_barge_in():
+            barged_in.append(True)
+            tts_state[0] = False
+
+        clock = [0.0]
+        transcriber = mock.MagicMock()
+        transcriber.is_available.return_value = True
+        transcriber.transcribe.return_value = ("read the third email", "en")
+        # 50 frames (5.0s) of TTS speaker echo > silence_timeout_s (2.0s) -> must NOT time out or false-trigger!
+        # Then 5 frames of user barge-in voice -> must fire on_barge_in and transcribe the interrupting command!
+        chunks = [echo] * 50 + [barge] * 5 + [quiet] * 15
+        listener = VoiceListener(
+            transcriber=transcriber,
+            mic_factory=lambda: FakeMic(chunks, clock),
+            silence_timeout_s=2.0,
+            end_silence_s=1.0,
+            clock=lambda: clock[0],
+        )
+        res = listener.listen_once(
+            threading.Event(),
+            hint_language="en",
+            is_tts_speaking=lambda: tts_state[0],
+            on_barge_in=on_barge_in,
+        )
+        self.assertEqual(barged_in, [True])
+        self.assertEqual(res.status, "speech")
+        self.assertEqual(res.text, "read the third email")
 
 
 # ------------------------------------------------------------------ WindowAssistant
@@ -716,6 +836,52 @@ class TestServiceWindowHotkeys(unittest.TestCase):
         self.assertIn("New, Open..., Save, Exit", spoken_text)
         svc.on_voice_listen_pressed()
         svc._listen_thread.join(timeout=3.0)
+
+    def test_ctrl_alt_l_zero_beeps_barge_in_spoken_stop_and_pause_hotkey(self):
+        spoken = []
+        cue = mock.MagicMock()
+        gate = threading.Event()
+        calls = [0]
+
+        def fake_listen(stop_event, hint_language="en", silence_timeout_s=30.0,
+                        on_speech_end=None, on_transcribe_empty=None,
+                        is_tts_speaking=None, on_barge_in=None):
+            calls[0] += 1
+            if calls[0] == 1:
+                if callable(on_speech_end):
+                    on_speech_end()
+                return ListenResult("speech", text="read the first paragraph", language="en")
+            if calls[0] == 2:
+                # Simulate voice barge-in interrupting the ongoing answer with "stop"
+                if callable(on_barge_in):
+                    on_barge_in()
+                return ListenResult("speech", text="stop", language="en")
+            if calls[0] == 3:
+                # Verify keyboard Ctrl+Alt+Space works while listening
+                gate.set()
+                return ListenResult("speech", text="stop listening", language="en")
+            return ListenResult("stopped")
+
+        listener = mock.MagicMock()
+        listener.is_available.return_value = True
+        listener.listen_once.side_effect = fake_listen
+        svc, engine = self.make_service(kb="en", listener=listener)
+        engine.cue = cue
+        engine.is_paused.return_value = False
+        engine.speak.side_effect = lambda t, **kw: spoken.append(t)
+
+        svc.on_voice_listen_pressed()
+        svc._listen_thread.join(timeout=3.0)
+        self.assertTrue(gate.is_set())
+        self.assertFalse(svc.is_listening())
+        # First answer spoken, "stop" interrupted silently without speaking an answer, "stop listening" stopped cleanly
+        self.assertEqual(spoken, ["Para 1."])
+        self.assertEqual(
+            engine.say_notice.call_args_list,
+            [mock.call(NOTICE_LISTENING["en"]), mock.call(NOTICE_STOP_LISTENING["en"])],
+        )
+        # ZERO processing-cue beeps started during Ctrl+Alt+L!
+        cue.start.assert_not_called()
 
 
 class TestWindowOverviewDrillDownAndForms(unittest.TestCase):

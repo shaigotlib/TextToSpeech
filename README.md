@@ -79,7 +79,8 @@ Many modern desktop and web apps display text inside controls that cannot be hig
   - **Describe visible images & grounded Q&A:** Ask about pictures inside the focused window (e.g., *"describe the image on the right"*, *"תתאר את התמונה"*) or ask follow-up questions strictly grounded in what is visible in the focused window.
   - **Live window & open submenu refresh:** Every spoken request refreshes the focused window automatically, including open dropdown/submenus in Windows 11 Notepad (WinUI 3), Notepad++ (Win32), and other apps. Start `Ctrl + Alt + L` first (wait for *"Listening."*), then open **File / Edit / View** and ask *"read the submenu"*.
   - **Clarifications:** If a request is unclear or ambiguous, the utility asks a short spoken clarifying question.
-  - **Toggle & auto-stop:** Odd presses of **`Ctrl + Alt + L`** (1st, 3rd, 5th…) turn listening ON; pressing **`Ctrl + Alt + L`** again or staying silent for **30 seconds** says **"Stop listening."** (Hebrew keyboard: **"מפסיק להקשיב."**) and stops.
+  - **Keyboard controls & voice barge-in:** All playback shortcuts (`Ctrl + Alt + Space` pause/resume, `Ctrl + Alt + Up/Down` speed, `Ctrl + Alt + Left/Right` word skip, `Ctrl + Alt + R` stop) stay active while answers are spoken. You can also interrupt an ongoing answer by speaking a new command (or saying *"stop"* / *"עצור"* to stop speaking while staying in listening mode, or *"stop listening"* / *"תפסיק להקשיב"* to exit). No processing beeps play during `Ctrl + Alt + L`.
+  - **Toggle & auto-stop:** Odd presses of **`Ctrl + Alt + L`** (1st, 3rd, 5th…) turn listening ON; pressing **`Ctrl + Alt + L`** again, saying *"stop listening"* / *"תפסיק להקשיב"*, or staying silent for **30 seconds** says **"Stop listening."** (Hebrew keyboard: **"מפסיק להקשיב."**) and stops.
 
 <a id="translate-and-read-ctrl--alt--t"></a>
 ### 🌐 Translate and Read (`Ctrl + Alt + T`)

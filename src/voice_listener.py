@@ -506,7 +506,10 @@ class WhisperTranscriber:
                 tokens = res[0].sequences_ids[0] if res and res[0].sequences_ids else []
                 text = decode_whisper_tokens(tokens, self._vocab, eot_id=self._eot)
                 elapsed = time.perf_counter() - t0
-                if no_speech_prob >= NO_SPEECH_PROB_THRESHOLD or is_whisper_hallucination(text):
+                # Short 1-word confirmations (force_language=True, e.g. 'yes' / 'כן') often get a
+                # higher no_speech_prob despite an exact transcript; use a looser cutoff for them.
+                nsp_cutoff = 0.85 if force_language else NO_SPEECH_PROB_THRESHOLD
+                if no_speech_prob >= nsp_cutoff or is_whisper_hallucination(text):
                     logging.info(
                         f"Whisper ignored noise/hallucination ({lang}, {elapsed:.2f}s, "
                         f"no_speech={no_speech_prob:.2f}): {text!r}"

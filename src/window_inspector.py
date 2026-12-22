@@ -58,6 +58,7 @@ UIA_DATA_GRID = 50028
 UIA_DATA_ITEM = 50029
 UIA_SPLIT_BUTTON = 50031
 UIA_TABLE = 50036
+UIA_INVOKE_PATTERN = 10000
 UIA_TOGGLE_PATTERN = 10015
 UIA_CONTROL_TYPE_PROP = 30003
 UIA_TREE_SCOPE_SUBTREE = 4
@@ -1269,15 +1270,82 @@ class WindowInspector:
         if not self.available():
             return BrowserLinksResult(hwnd=hwnd, process_name=proc, app_name=app_name, is_browser=True, links=[])
 
-        win_r = self._window_rect(hwnd) or (0, 0, 0, 0)
-        links = self._collect_browser_links_uia(hwnd, win_r)
-        # Chrome/Edge build their accessibility tree lazily on first UIA query; retry briefly if empty.
-        if not links and self._foreground_info is None and retry_seconds > 0:
-            deadline = time.monotonic() + retry_seconds
-            while not links and time.monotonic() < deadline:
-                time.sleep(0.2)
-                links = self._collect_browser_links_uia(hwnd, win_r)
+        with per_monitor_dpi():
+            win_r = self._window_rect(hwnd) or (0, 0, 0, 0)
+            links = self._collect_browser_links_uia(hwnd, win_r)
+            # Chrome/Edge build their accessibility tree lazily on first UIA query; retry briefly if empty.
+            if not links and self._foreground_info is None and retry_seconds > 0:
+                deadline = time.monotonic() + retry_seconds
+                while not links and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                    links = self._collect_browser_links_uia(hwnd, win_r)
         return BrowserLinksResult(hwnd=hwnd, process_name=proc, app_name=app_name, is_browser=True, links=links)
+
+    def invoke_browser_link(self, hwnd: int, ctrl: WindowControl) -> bool:
+        """Activate a browser link directly via UIA InvokePattern (DPI-independent and exact on
+        wrapped/wide links). Returns True if Invoke succeeded, False to fall back to mouse click."""
+        if not hwnd or not self.available():
+            return False
+
+        target_name = (ctrl.name or "").strip().lower()
+        target_rect = ctrl.rect
+        with per_monitor_dpi():
+            try:
+                uia, UIA = self.backend._client()
+                top = uia.ElementFromHandle(hwnd)
+                if not top or not hasattr(uia, "CreatePropertyCondition") or not hasattr(top, "FindAll"):
+                    return False
+                walker = uia.RawViewWalker
+                cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_HYPERLINK)
+                found = top.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
+                count = int(getattr(found, "Length", 0) or 0)
+                best_el = None
+                best_score = -1
+                for i in range(min(count, 2000)):
+                    try:
+                        el = found.GetElement(i)
+                        if bool(el.CurrentIsOffscreen):
+                            continue
+                        name = (
+                            self._clean(getattr(el, "CurrentName", "")) or self._first_child_label(el, walker)
+                        ).strip().lower()
+                        if name != target_name:
+                            continue
+                        r = self.backend._rect(el)
+                        if r == target_rect:
+                            best_el = el
+                            best_score = 2
+                            break
+                        if best_score < 1:
+                            best_el = el
+                            best_score = 1
+                    except Exception:
+                        continue
+                if best_el is None:
+                    return False
+                try:
+                    pat = best_el.GetCurrentPattern(UIA_INVOKE_PATTERN)
+                    if pat:
+                        inv = pat.QueryInterface(UIA.IUIAutomationInvokePattern)
+                        inv.Invoke()
+                        logging.info(f"Ctrl+Alt+N: invoked link {ctrl.name!r} directly via UIA InvokePattern.")
+                        return True
+                except Exception as e:
+                    logging.debug(f"UIA InvokePattern failed for {ctrl.name!r}: {e!r}")
+                # Try UIA GetClickablePoint for a guaranteed physical hit-point if Invoke wasn't supported
+                try:
+                    pt_res = best_el.GetClickablePoint()
+                    if isinstance(pt_res, tuple) and len(pt_res) == 2 and pt_res[1]:
+                        pt = pt_res[0]
+                        px, py = int(getattr(pt, "x", 0)), int(getattr(pt, "y", 0))
+                        if px > 0 or py > 0:
+                            ctrl.rect = (px - 2, py - 2, px + 2, py + 2)
+                except Exception:
+                    pass
+                return False
+            except Exception as e:
+                logging.debug(f"invoke_browser_link lookup failed: {e!r}")
+                return False
 
     def _collect_browser_links_uia(self, hwnd: int, win_r: Rect) -> List[WindowControl]:
         try:

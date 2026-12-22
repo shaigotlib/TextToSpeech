@@ -97,24 +97,30 @@ NOTICE_NO_MORE_LINKS = {
     LANG_HE: "אין עוד קישורים לחיצים.",
 }
 
-_YES_EN_RE = re.compile(r"^(?:yes(?:\s+please)?|yeah|yep)$", re.I)
-_YES_HE_RE = re.compile(r"^כן(?:\s+בבקשה)?$", re.I)
+_YES_WORDS_EN = frozenset({"yes", "yeah", "yep", "yup", "ya", "yah", "sure", "click"})
+_YES_WORDS_HE = frozenset({"כן", "בטח", "קליק", "לחץ", "תלחץ"})
+_NO_WORDS_ALL = frozenset({"no", "not", "dont", "skip", "next", "cancel", "stop", "לא", "הבא", "דלג", "בטל", "עצור"})
 
 
 def is_click_yes(text: str, language: str) -> bool:
-    """True when ``text`` is an affirmative 'yes' (English) or 'כן' (Hebrew) for ``language``."""
-    cleaned = re.sub(r"[^\w\s\u0590-\u05ff]", " ", (text or "").strip())
-    cleaned = " ".join(cleaned.split()).strip()
-    if not cleaned:
+    """True when ``text`` is an affirmative 'yes' (English) or 'כן' (Hebrew) for ``language``
+    — including repeated confirmations like 'Yes, yes.' or 'כן, כן.'."""
+    cleaned = re.sub(r"[^\w\s\u0590-\u05ff]", " ", (text or "").strip().lower())
+    tokens = [t for t in cleaned.split() if t]
+    if not tokens:
+        return False
+    if any(t in _NO_WORDS_ALL for t in tokens):
         return False
     if norm_lang(language) == LANG_HE:
-        return bool(_YES_HE_RE.match(cleaned))
-    return bool(_YES_EN_RE.match(cleaned))
+        return any(t in _YES_WORDS_HE for t in tokens)
+    return any(t in _YES_WORDS_EN for t in tokens)
 
 
 def _default_click_window_control(hwnd: int, ctrl) -> bool:
-    """Left-click the center of ``ctrl.rect`` inside browser window ``hwnd`` using Win32 API."""
+    """Left-click the center of ``ctrl.rect`` inside browser window ``hwnd`` using per-monitor-v2
+    DPI-aware physical coordinates (matching UIA ``CurrentBoundingRectangle`` on scaled displays)."""
     import ctypes
+    from src.screen_images import per_monitor_dpi
 
     rect = getattr(ctrl, "rect", None)
     if not rect or len(rect) != 4:
@@ -125,19 +131,21 @@ def _default_click_window_control(hwnd: int, ctrl) -> bool:
     cx = (left + right) // 2
     cy = (top + bottom) // 2
     try:
-        user32 = ctypes.windll.user32
-        if hwnd:
-            try:
-                if user32.GetForegroundWindow() != hwnd:
-                    user32.SetForegroundWindow(hwnd)
-                    time.sleep(0.05)
-            except Exception:
-                pass
-        user32.SetCursorPos(int(cx), int(cy))
-        time.sleep(0.02)
-        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
-        time.sleep(0.03)
-        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        with per_monitor_dpi():
+            user32 = ctypes.windll.user32
+            if hwnd:
+                try:
+                    if user32.GetForegroundWindow() != hwnd:
+                        user32.SetForegroundWindow(hwnd)
+                        time.sleep(0.05)
+                except Exception:
+                    pass
+            user32.SetCursorPos(int(cx), int(cy))
+            time.sleep(0.03)
+            user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+            time.sleep(0.03)
+            user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+            logging.info(f"Ctrl+Alt+N: physical mouse click sent at ({cx}, {cy}).")
         return True
     except Exception as e:
         logging.error(f"Ctrl+Alt+N: failed to click link at ({cx}, {cy}): {e!r}")
@@ -1075,7 +1083,7 @@ class ReadAloudService:
         self._listen_thread = worker
         worker.start()
 
-    def _wait_speech_finish(self, stop_event: threading.Event, max_wait: float = 120.0) -> None:
+    def _wait_speech_finish(self, stop_event: threading.Event, max_wait: float = 120.0, tail_s: float = 0.18) -> None:
         """Wait until ongoing speech finishes (or listening is stopped) before opening the mic."""
         saw_speaking = False
         # For the real SpeechEngine, SAPI5 async Speak() may take a few milliseconds to flip
@@ -1095,9 +1103,9 @@ class ReadAloudService:
             saw_speaking = True
             time.sleep(0.05)
 
-        if saw_speaking and not stop_event.is_set():
+        if saw_speaking and tail_s > 0 and not stop_event.is_set():
             # Brief acoustic tail so speaker decay does not immediately trip the microphone VAD.
-            stop_event.wait(0.18)
+            stop_event.wait(tail_s)
 
     def _listen_once_with_hooks(self, stop_event: threading.Event, hint_language: str,
                                 timeout_s: Optional[float], on_speech_end, on_transcribe_empty,
@@ -1308,9 +1316,9 @@ class ReadAloudService:
         if has_varkw or "force_language" in params:
             kwargs["force_language"] = True
         if has_varkw or "min_speech_s" in params:
-            kwargs["min_speech_s"] = 0.15
+            kwargs["min_speech_s"] = 0.10
         if has_varkw or "end_silence_s" in params:
-            kwargs["end_silence_s"] = 0.65
+            kwargs["end_silence_s"] = 0.45
         return fn(stop_event, **kwargs)
 
     def on_navigate_links_pressed(self) -> None:
@@ -1408,7 +1416,7 @@ class ReadAloudService:
                 utterance = f"{link.name}. {prompt}"
                 logging.info(f"Ctrl+Alt+N: link {idx}/{len(links)} ({prompt_lang}): {link.name!r}")
                 self._read_text(utterance, play_cue=False)
-                self._wait_speech_finish(stop_event)
+                self._wait_speech_finish(stop_event, tail_s=0.05)
                 if stop_event.is_set():
                     break
 
@@ -1424,7 +1432,18 @@ class ReadAloudService:
                 if res.status == "speech" and is_click_yes(res.text, prompt_lang):
                     logging.info(f"Ctrl+Alt+N: confirmed ({res.text!r}) -> clicking link {link.name!r} at {link.rect}.")
                     clicked = True
-                    self._click_link_fn(hwnd, link)
+                    # Prefer direct UIA InvokePattern (DPI-independent, works on wrapped/wide links),
+                    # falling back to DPI-aware physical mouse click if InvokePattern is unavailable.
+                    invoked = False
+                    if self._click_link_fn is _default_click_window_control:
+                        inv_fn = getattr(self.window_inspector, "invoke_browser_link", None)
+                        if callable(inv_fn):
+                            try:
+                                invoked = bool(inv_fn(hwnd, link))
+                            except Exception as e:
+                                logging.debug(f"Ctrl+Alt+N: UIA invoke raised {e!r}; falling back to mouse click.")
+                    if not invoked:
+                        self._click_link_fn(hwnd, link)
                     break
 
             if not clicked and not stop_event.is_set():

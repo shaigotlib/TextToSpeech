@@ -1124,14 +1124,21 @@ class TestBrowserLinkNavigator(unittest.TestCase):
             self.assertFalse(is_browser_process(proc))
 
         self.assertTrue(is_click_yes("Yes.", "en"))
+        self.assertTrue(is_click_yes("Yes, yes.", "en"))
+        self.assertTrue(is_click_yes("Yes, yes, yes.", "en"))
+        self.assertTrue(is_click_yes("Yes. Yes!", "en"))
+        self.assertTrue(is_click_yes("Yeah.", "en"))
         self.assertTrue(is_click_yes("yes please", "en"))
         self.assertFalse(is_click_yes("no", "en"))
+        self.assertFalse(is_click_yes("no, not yes", "en"))
         self.assertFalse(is_click_yes("next", "en"))
         self.assertFalse(is_click_yes("כן", "en"))  # English keyboard requires English yes
 
         self.assertTrue(is_click_yes("כן.", "he"))
+        self.assertTrue(is_click_yes("כן, כן.", "he"))
         self.assertTrue(is_click_yes("כן בבקשה", "he"))
         self.assertFalse(is_click_yes("לא", "he"))
+        self.assertFalse(is_click_yes("לא כן", "he"))
         self.assertFalse(is_click_yes("הבא", "he"))
         self.assertFalse(is_click_yes("yes", "he"))  # Hebrew keyboard requires Hebrew כן
 

@@ -837,9 +837,12 @@ class TestServiceWindowHotkeys(unittest.TestCase):
         svc.on_voice_listen_pressed()
         svc._listen_thread.join(timeout=3.0)
 
-    def test_ctrl_alt_l_zero_beeps_barge_in_spoken_stop_and_pause_hotkey(self):
+    def test_ctrl_alt_l_thinking_cue_barge_in_spoken_stop_and_pause_hotkey(self):
         spoken = []
+        cue_events = []
         cue = mock.MagicMock()
+        cue.start.side_effect = lambda owner=None: cue_events.append("start")
+        cue.stop.side_effect = lambda owner=None: cue_events.append("stop")
         gate = threading.Event()
         calls = [0]
 
@@ -857,7 +860,11 @@ class TestServiceWindowHotkeys(unittest.TestCase):
                     on_barge_in()
                 return ListenResult("speech", text="stop", language="en")
             if calls[0] == 3:
-                # Verify keyboard Ctrl+Alt+Space works while listening
+                # Simulate empty/noise transcription -> cue starts then stops without speaking
+                if callable(on_speech_end):
+                    on_speech_end()
+                if callable(on_transcribe_empty):
+                    on_transcribe_empty()
                 gate.set()
                 return ListenResult("speech", text="stop listening", language="en")
             return ListenResult("stopped")
@@ -880,8 +887,9 @@ class TestServiceWindowHotkeys(unittest.TestCase):
             engine.say_notice.call_args_list,
             [mock.call(NOTICE_LISTENING["en"]), mock.call(NOTICE_STOP_LISTENING["en"])],
         )
-        # ZERO processing-cue beeps started during Ctrl+Alt+L!
-        cue.start.assert_not_called()
+        # Thinking cue started ONLY while processing/answering and always stopped afterwards
+        self.assertIn("start", cue_events)
+        self.assertEqual(cue_events[-1], "stop")
 
 
 class TestWindowOverviewDrillDownAndForms(unittest.TestCase):

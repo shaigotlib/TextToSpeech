@@ -1038,8 +1038,25 @@ class ReadAloudService:
         from src.window_assistant import NOTICE_STOP_LISTENING
 
         timeout_s = self._silence_timeout_s
+        cue = getattr(self.engine, "cue", None)
         snapshot_box = [snapshot]
         refreshed_for_utterance = [False]
+
+        def cue_start() -> None:
+            fn = getattr(cue, "start", None)
+            if callable(fn):
+                try:
+                    fn(stop_event)
+                except Exception:
+                    pass
+
+        def cue_stop() -> None:
+            fn = getattr(cue, "stop", None)
+            if callable(fn):
+                try:
+                    fn(stop_event)
+                except Exception:
+                    pass
 
         def is_tts_speaking() -> bool:
             try:
@@ -1050,9 +1067,12 @@ class ReadAloudService:
         def on_barge_in() -> None:
             logging.info("Ctrl+Alt+L: voice barge-in detected; interrupting current speech.")
             self._cancel_pending_voice_answer()
+            cue_stop()
             self.engine.stop()
 
         def on_speech_end() -> None:
+            # Play the soft "thinking" beep only while transcribing and computing the answer.
+            cue_start()
             try:
                 # Capture the live focused window (including any currently open popup menu) at
                 # the moment the user finishes speaking, before Whisper transcription takes ~5 s.
@@ -1066,6 +1086,7 @@ class ReadAloudService:
 
         def on_transcribe_empty() -> None:
             refreshed_for_utterance[0] = False
+            cue_stop()
 
         try:
             # Wait for the initial "Listening." / "מקשיב." announcement before opening the mic.
@@ -1079,24 +1100,29 @@ class ReadAloudService:
                     is_tts_speaking, on_barge_in,
                 )
                 if stop_event.is_set() or res.status == "stopped":
+                    cue_stop()
                     break
                 if res.status == "timeout":
+                    cue_stop()
                     timeout_lang = self._notice_lang(norm_lang(self._keyboard_language()) or lang)
                     logging.info(f"Ctrl+Alt+L: silence timeout reached; saying '{NOTICE_STOP_LISTENING[timeout_lang]}'.")
                     self.engine.say_notice(NOTICE_STOP_LISTENING[timeout_lang])
                     break
                 if res.status == "error":
+                    cue_stop()
                     logging.error(f"Ctrl+Alt+L: listening error: {res.error}")
                     break
                 if res.status == "speech" and res.text:
                     spoken_q = res.text.strip()
                     if _SPOKEN_STOP_LISTENING_RE.match(spoken_q):
+                        cue_stop()
                         stop_lang = self._notice_lang(norm_lang(self._keyboard_language()) or res.language or lang)
                         logging.info(f"Ctrl+Alt+L: spoken stop-listening command ({spoken_q!r}).")
                         self.engine.stop()
                         self.engine.say_notice(NOTICE_STOP_LISTENING[stop_lang])
                         break
                     if _SPOKEN_STOP_SPEECH_RE.match(spoken_q):
+                        cue_stop()
                         logging.info(f"Ctrl+Alt+L: spoken stop-speech interrupt ({spoken_q!r}).")
                         self.engine.stop()
                         continue
@@ -1106,6 +1132,7 @@ class ReadAloudService:
                     ans_cancel = threading.Event()
                     with self._listen_lock:
                         self._voice_answer_cancel = ans_cancel
+                    cue_start()
                     try:
                         if not refreshed_for_utterance[0]:
                             fresh = self.window_inspector.inspect_focused(include_screenshot=True)
@@ -1119,13 +1146,14 @@ class ReadAloudService:
                             cancelled=lambda: stop_event.is_set() or ans_cancel.is_set(),
                         )
                     finally:
+                        cue_stop()
                         with self._listen_lock:
                             if self._voice_answer_cancel is ans_cancel:
                                 self._voice_answer_cancel = None
                     if answer and not stop_event.is_set() and not ans_cancel.is_set():
-                        # Speak without processing-cue beeps; keep mic listening for voice barge-in
-                        # and keep all keyboard shortcuts (Ctrl+Alt+Space/Up/Down/Left/Right) active.
-                        self._read_text(answer, play_cue=False)
+                        # Keep the thinking cue during Hebrew audio prep if needed, stopping once
+                        # speech begins; keep mic listening for voice barge-in and hotkeys active.
+                        self._read_text(answer, play_cue=True)
                         if supports_barge_in:
                             if isinstance(self.engine, SpeechEngine):
                                 stop_event.wait(0.25)
@@ -1134,6 +1162,7 @@ class ReadAloudService:
         except Exception as e:
             logging.error(f"Ctrl+Alt+L listen loop failed: {e!r}")
         finally:
+            cue_stop()
             if self._window_assistant is not None and hasattr(self._window_assistant, "reset_session"):
                 self._window_assistant.reset_session()
             with self._listen_lock:

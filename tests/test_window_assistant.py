@@ -1533,6 +1533,62 @@ class TestBrowserLinkNavigator(unittest.TestCase):
         self.assertFalse(res_all.from_selection)
         self.assertEqual([l.name for l in res_all.links], ["HeaderLink", "MiddleOne", "MiddleTwo", "FooterLink"])
 
+    def test_pointer_on_link_reads_text_only_with_ctrl_alt_r_and_targets_link_with_ctrl_alt_n(self):
+        # 1) Ctrl+Alt+R hovering a link (with a ValuePattern URL) reads ONLY the visible text, never the URL
+        win = El(50032, "Insert a table of contents - Google Chrome", (0, 0, 1200, 900), hwnd=96)
+        doc = El(50030, "Word Training", (0, 80, 1200, 880), parent=win,
+                 patterns={10002: FakeValuePattern("https://support.microsoft.com/en-us/word/training/insert-a-table-of-contents")})
+        l_share = El(50005, "Share & coauthor in Word", (50, 120, 260, 144), parent=doc,
+                     patterns={10002: FakeValuePattern("https://support.microsoft.com/en-us/word/share")})
+        l_save = El(50005, "Save & print", (50, 420, 200, 444), parent=doc,
+                    patterns={10002: FakeValuePattern("https://support.microsoft.com/en-us/word/save-and-print")})
+        span_save = El(50020, "Save & print", (50, 420, 200, 444), parent=l_save)
+        l_save.children = [span_save]
+        doc.children = [l_share, l_save]
+        win.children = [doc]
+
+        backend_hit = UiaBackend(client=FakeUia(doc, win, hit=span_save), module=FakeUiaModule)
+        # Ctrl+Alt+R unselectable_text_at -> reads ONLY "Save & print", NEVER the https:// URL!
+        pointer_text = backend_hit.unselectable_text_at(100, 430, cursor_is_ibeam=False)
+        self.assertEqual(pointer_text, "Save & print")
+        self.assertNotIn("http", pointer_text.lower())
+
+        # 2) Ctrl+Alt+N hovering "Save & print" (nothing selected) targets ONLY "Save & print"
+        inspector_ptr = WindowInspector(
+            backend=backend_hit,
+            foreground_info=lambda: (96, "Chrome_WidgetWin_1", "Word Training - Google Chrome", "chrome.exe"),
+            window_rect_of=lambda h: (0, 0, 1200, 900),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+            cursor_pos_fn=lambda: (100, 430),
+        )
+        res_ptr = inspector_ptr.inspect_browser_links()
+        self.assertTrue(res_ptr.is_browser)
+        self.assertFalse(res_ptr.from_selection)
+        self.assertTrue(res_ptr.from_pointer)
+        self.assertEqual([l.name for l in res_ptr.links], ["Save & print"])
+
+        # Confirming clicks "Save & print" and speaks ONLY "Save & print. Do you want me to click it?"
+        clicked = []
+        svc, _, spoken = self._make_link_service(
+            "en", res_ptr, lambda *a, **kw: ListenResult("speech", text="Yes.", language="en"), clicked
+        )
+        svc.on_navigate_links_pressed()
+        svc._link_nav_thread.join(timeout=3.0)
+        self.assertEqual(spoken, [f"Save & print. {PROMPT_CLICK_LINK['en']}"])
+        self.assertEqual(clicked, [(96, "Save & print", (50, 420, 200, 444))])
+
+        # 3) Pointer on empty space (not over any link) falls back to listing all links on the page
+        inspector_bg = WindowInspector(
+            backend=UiaBackend(client=FakeUia(doc, win, hit=doc), module=FakeUiaModule),
+            foreground_info=lambda: (96, "Chrome_WidgetWin_1", "Word Training - Google Chrome", "chrome.exe"),
+            window_rect_of=lambda h: (0, 0, 1200, 900),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+            cursor_pos_fn=lambda: (900, 600),
+        )
+        res_bg = inspector_bg.inspect_browser_links()
+        self.assertFalse(res_bg.from_pointer)
+        self.assertEqual([l.name for l in res_bg.links], ["Share & coauthor in Word", "Save & print"])
+
 
 class TestVoiceComponentManifest(unittest.TestCase):
     def test_voice_commands_component_is_pinned(self):

@@ -1568,7 +1568,12 @@ class ReadAloudService:
                 self.engine.say_notice(NOTICE_NO_BROWSER_LINKS[notice_lang])
             return
 
-        scope_note = "selected text" if getattr(res, "from_selection", False) else res.app_name
+        if getattr(res, "from_selection", False):
+            scope_note = "selected text"
+        elif getattr(res, "from_pointer", False):
+            scope_note = "pointer link"
+        else:
+            scope_note = res.app_name
         logging.info(f"Ctrl+Alt+N: found {len(res.links)} clickable link(s) in {scope_note}; starting link walk.")
         stop_event = threading.Event()
         with self._link_nav_lock:

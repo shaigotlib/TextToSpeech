@@ -36,6 +36,7 @@ from src.screen_images import (
     UiaBackend,
     capture_rect,
     comtypes_available,
+    cursor_pos,
     height,
     monitor_rects,
     per_monitor_dpi,
@@ -320,6 +321,7 @@ class BrowserLinksResult:
     is_browser: bool
     links: List[WindowControl] = field(default_factory=list)
     from_selection: bool = False
+    from_pointer: bool = False
 
 
 @dataclass
@@ -467,6 +469,7 @@ class WindowInspector:
         window_rect_of: Callable[[int], Optional[Rect]] = window_rect,
         monitors: Callable[[], List[Rect]] = monitor_rects,
         available: Callable[[], bool] = comtypes_available,
+        cursor_pos_fn: Optional[Callable[[], Tuple[int, int]]] = None,
     ):
         self._backend = backend
         self._foreground_info = foreground_info
@@ -474,6 +477,7 @@ class WindowInspector:
         self._window_rect = window_rect_of
         self._monitors = monitors
         self._available = available
+        self._cursor_pos_fn = cursor_pos_fn
 
     @property
     def backend(self) -> UiaBackend:
@@ -1312,13 +1316,13 @@ class WindowInspector:
 
         with per_monitor_dpi():
             win_r = self._window_rect(hwnd) or (0, 0, 0, 0)
-            links, from_selection = self._collect_browser_links_uia(hwnd, win_r)
+            links, from_selection, from_pointer = self._collect_browser_links_uia(hwnd, win_r)
             # Chrome/Edge build their accessibility tree lazily on first UIA query; retry briefly if empty.
             if not links and not from_selection and self._foreground_info is None and retry_seconds > 0:
                 deadline = time.monotonic() + retry_seconds
                 while not links and not from_selection and time.monotonic() < deadline:
                     time.sleep(0.2)
-                    links, from_selection = self._collect_browser_links_uia(hwnd, win_r)
+                    links, from_selection, from_pointer = self._collect_browser_links_uia(hwnd, win_r)
         return BrowserLinksResult(
             hwnd=hwnd,
             process_name=proc,
@@ -1326,6 +1330,7 @@ class WindowInspector:
             is_browser=True,
             links=links,
             from_selection=from_selection,
+            from_pointer=from_pointer,
         )
 
     def invoke_browser_link(self, hwnd: int, ctrl: WindowControl) -> bool:
@@ -1502,12 +1507,25 @@ class WindowInspector:
     def _rects_overlap(a: Rect, b: Rect) -> bool:
         return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
 
-    def _collect_browser_links_uia(self, hwnd: int, win_r: Rect) -> Tuple[List[WindowControl], bool]:
+    def _current_cursor_pos(self) -> Optional[Tuple[int, int]]:
+        if self._cursor_pos_fn is not None:
+            try:
+                return self._cursor_pos_fn()
+            except Exception:
+                return None
+        if self._foreground_info is not None:
+            return None  # mocked unit tests without an explicit cursor never read the real mouse
+        try:
+            return cursor_pos()
+        except Exception:
+            return None
+
+    def _collect_browser_links_uia(self, hwnd: int, win_r: Rect) -> Tuple[List[WindowControl], bool, bool]:
         try:
             uia, UIA = self.backend._client()
             top = uia.ElementFromHandle(hwnd)
             if not top:
-                return [], False
+                return [], False, False
             if width(win_r) == 0 or height(win_r) == 0:
                 try:
                     win_r = self.backend._rect(top)
@@ -1516,7 +1534,7 @@ class WindowInspector:
             walker = uia.RawViewWalker
         except Exception as e:
             logging.debug(f"Browser link UIA init failed: {e!r}")
-            return [], False
+            return [], False, False
 
         sel_doc, sel_tp, sel_range = self._selected_document_range(top, uia, UIA, hwnd)
         if sel_doc is not None:
@@ -1636,7 +1654,33 @@ class WindowInspector:
                 except Exception as e:
                     logging.debug(f"Selected-text link FindAll failed: {e!r}")
 
-            return links, True
+            return links, True, False
+
+        # Priority 2: nothing selected, but mouse pointer is directly over a clickable URI link
+        # in the focused browser document -> suggest ONLY that pointed link!
+        pt = self._current_cursor_pos()
+        if pt is not None:
+            px, py = pt
+            in_doc = (
+                width(doc_r) <= 0
+                or height(doc_r) <= 0
+                or (doc_r[0] <= px <= doc_r[2] and doc_r[1] <= py <= doc_r[3])
+            )
+            if in_doc and hasattr(uia, "ElementFromPoint"):
+                try:
+                    hit = uia.ElementFromPoint(UIA.tagPOINT(px, py))
+                    cur = hit
+                    for _ in range(6):
+                        if not cur:
+                            break
+                        if getattr(cur, "CurrentControlType", 0) == UIA_HYPERLINK:
+                            accept_element(cur)
+                            if links:
+                                return links[:1], False, True
+                            break
+                        cur = walker.GetParentElement(cur) if hasattr(walker, "GetParentElement") else None
+                except Exception as e:
+                    logging.debug(f"Pointer link lookup failed: {e!r}")
 
         used_findall = False
         if hasattr(uia, "CreatePropertyCondition") and hasattr(scope_root, "FindAll"):
@@ -1680,7 +1724,19 @@ class WindowInspector:
 
             walk(scope_root, 1)
 
-        return links, False
+        # Fallback pointer hit check (e.g. CSS overlay over a link where ElementFromPoint hit a wrapper):
+        # if the pointer lies directly inside a visible URI link's bounding box, target ONLY that link.
+        if pt is not None and links:
+            px, py = pt
+            hits = [
+                lk for lk in links
+                if lk.rect[0] <= px <= lk.rect[2] and lk.rect[1] <= py <= lk.rect[3]
+            ]
+            if hits:
+                smallest = min(hits, key=lambda lk: width(lk.rect) * height(lk.rect))
+                return [smallest], False, True
+
+        return links, False, False
 
     def _supplement_controls_via_findall(
         self, top, win_r: Rect, uia, walker, UIA, controls: List[WindowControl]

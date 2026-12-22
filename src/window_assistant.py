@@ -1,15 +1,17 @@
-"""High-level focused-window description (Ctrl+Alt+D) and strictly grounded verbal Q&A / reading
-(Ctrl+Alt+L). Everything runs 100% locally on this computer.
+"""High-level focused-window description (Ctrl+Alt+D) and strictly grounded, read-only verbal
+reading & exploration (Ctrl+Alt+L). Everything runs 100% locally on this computer.
 
-- ``Ctrl+Alt+D`` (``describe_window``): Hybrid description combining UI Automation layout facts
-  with the optional local vision model (Qwen3.5-4B from ``diagram-reading``) when installed,
-  falling back to a pure UIA overview otherwise. Outputs in the keyboard language with clear
-  spatial keywords (left, top, center, right, menu, toolbar, list, paragraphs, images) that the
-  user can reference in follow-up ``Ctrl+Alt+L`` requests.
-- ``Ctrl+Alt+L`` (``answer_request``): Handles spoken requests strictly against the focused
-  window's captured text, UI regions, and visible images — reading specific paragraphs or regions
-  verbatim, describing visible images via ``ImageDescriber``, or answering questions grounded
-  strictly in the focused window.
+- ``Ctrl+Alt+D`` (``describe_window``): Hybrid description combining UI Automation named areas
+  (menus, toolbars, tabs, folder trees, email/file lists, forms & clickable buttons/links,
+  paragraphs, images) with the optional local vision model (Qwen3.5-4B from ``diagram-reading``)
+  when installed, falling back cleanly to a pure UIA overview otherwise. Speaks in the keyboard
+  language with clear, repeatable area names and saves the overview for follow-up ``Ctrl+Alt+L``
+  drill-down requests.
+- ``Ctrl+Alt+L`` (``answer_request``): Strictly read-only verbal requests scoped to the focused
+  window's text, named areas, forms & clickable buttons, open submenus, and visible images —
+  reading specific items (e.g. "read the second email"), sentences, paragraphs, forms, regions,
+  describing images via ``ImageDescriber``, or answering grounded questions (asking for
+  clarification when a request is unclear).
 """
 
 import logging
@@ -18,7 +20,8 @@ from typing import Callable, List, Optional, Tuple
 
 from src.image_language import LANG_EN, LANG_HE, Translate, norm_lang, translate_sentences
 from src.image_utils import make_image, prepare_for_upload
-from src.window_inspector import WindowImage, WindowRegion, WindowSnapshot
+from src.voice_listener import is_whisper_hallucination
+from src.window_inspector import WindowControl, WindowImage, WindowRegion, WindowSnapshot
 
 NOTICE_LISTENING = {
     LANG_EN: "Listening.",
@@ -48,29 +51,55 @@ NOTICE_NO_OPEN_SUBMENU = {
     LANG_EN: "There is no submenu currently open in the focused window.",
     LANG_HE: "אין תפריט משנה פתוח כרגע בחלון הפעיל.",
 }
+NOTICE_CLARIFY_REQUEST = {
+    LANG_EN: "I did not understand your request. Please clarify which area or part of this window you would like me to read or describe.",
+    LANG_HE: "לא הבנתי את הבקשה. אפשר להבהיר איזה אזור או חלק מהחלון תרצה שאקריא או אתאר?",
+}
 
 WINDOW_OVERVIEW_PROMPT = (
-    "Describe this focused application window at a high level for a blind listener in 2 to 5 concise "
-    "English sentences. Start by naming the application (for example: 'The focused window is Outlook...'). "
-    "Describe its main spatial areas using clear, repeatable keywords that the user can ask about later "
-    "(such as: on the left, at the top, below it, in the center, on the right, at the bottom, text menu, "
-    "icon toolbar, folder list, email list, tabs, paragraphs of text, reading pane, image). "
-    "Use the verified UI Automation facts below for exact counts, selected items, and titles; never invent "
+    "Describe this focused application window at a high level for a blind listener in 2 to 6 concise "
+    "English sentences. Start by naming the application (for example: 'The focused window is Microsoft Outlook...'). "
+    "Describe its main spatial areas using the exact repeatable area names from the verified UI Automation "
+    "facts below (such as: on the left, at the top, below it, in the center, on the right, at the bottom, "
+    "main menu, open submenu, icon toolbar, browser tabs, navigation pane, list of folders, list of emails, "
+    "list of files, reading pane, text editor, paragraphs of text, form, clickable buttons, clickable links, "
+    "visible images) so the listener can immediately ask for details about any area by name in a follow-up request. "
+    "If the window contains a form, dialog, or interactive controls, explicitly describe the form fields "
+    "and list the clickable buttons and clickable links that exist. "
+    "Use the verified UI Automation facts below for exact counts, selected items, buttons, and titles; never invent "
     "elements that are not shown.\n\n"
     "Verified UI Automation facts for this focused window:\n{context}"
 )
 
 WINDOW_QA_PROMPT = (
-    "You are answering a user's spoken request about ONLY the currently focused window shown in the image "
-    "and described in the verified UI Automation data below.\n"
+    "You are a strictly read-only assistant answering a user's spoken request about ONLY the currently "
+    "focused window shown in the image and described in the verified UI Automation data below.\n"
     "STRICT RULES:\n"
     "1. Answer ONLY using text, UI controls, images, and visual content present inside this focused window.\n"
     "2. Never use outside knowledge, never guess, and never refer to anything outside this window.\n"
-    "3. If the requested information is not present in this focused window, reply ONLY with: "
+    "3. If a previous high-level overview is included below, map the user's request directly to the areas "
+    "mentioned in that overview and read the exact requested details (such as the specific email, file, "
+    "paragraph, sentence, section, or area).\n"
+    "4. If the requested information is not present in this focused window, reply ONLY with: "
     "'That information is not in the focused window.'\n"
-    "4. Keep the answer clear and concise for speech (no markdown bullets, asterisks, or headings).\n\n"
+    "5. When reading or describing a form or dialog, always mention its fields and the clickable buttons that exist.\n"
+    "6. If the user's request is unclear or ambiguous, briefly ask for clarification.\n"
+    "7. Never output conversational filler or pleasantries such as 'You are welcome' or 'Is there anything else I can help you with?'.\n"
+    "8. Keep the answer clear and concise for speech (no markdown bullets, asterisks, or headings).\n\n"
     "Focused window content:\n{context}\n\n"
     "User request: {question}"
+)
+
+# Conversational reading lead-ins stripped for cleaner verbatim matching (English & Hebrew)
+_READ_LEADIN_RE = re.compile(
+    r"^(?:"
+    r"(?:so|now|then|please|ok|okay|hey|just)\s+|"
+    r"(?:i\s+(?:want|would\s+like)\s+you\s+to|can\s+you|could\s+you|would\s+you)\s+|"
+    r"(?:אז|עכשיו|בבקשה|שמע|תראה)\s+|"
+    r"(?:אני\s+(?:רוצה|רוצים)\s+ש(?:אתה\s+)?)|"
+    r"(?:האם\s+)?(?:אתה\s+יכול|את\s+יכולה|תוכל|תוכלי|אפשר)\s+"
+    r")+",
+    re.I,
 )
 
 # Ordinal matching (English & Hebrew)
@@ -99,9 +128,15 @@ _ORDINALS: List[Tuple[str, int]] = [
 _LAST_RE = re.compile(r"\b(?:last|final)\b|אחרונה|אחרון", re.I)
 _ALL_RE = re.compile(r"\b(?:all|everything|entire|whole)\b|כל\s+הטקסט|הכל|את\s+כול", re.I)
 _PARAGRAPH_RE = re.compile(r"\bparagraphs?\b|פסק(?:ה|אות|ת)", re.I)
+_SENTENCE_RE = re.compile(r"\bsentences?\b|משפט(?:ים)?", re.I)
 _READ_RE = re.compile(
-    r"\b(?:read|say|tell\s+me|list|what(?:'s|\s+is)(?:\s+in)?|what\s+are|which(?:\s+is)?|name|give\s+me|show)\b|"
-    r"תקריא?|הקרא|קרא|מה\s+יש|מה\s+כתוב|מהו|מהי|מה\s+הוא|מה\s+היא|מהם|מהן|איזה|איזו|אילו|תן\s+לי|תגיד",
+    r"\b(?:read|say|tell\s+me|list|what(?:'s|\s+is)(?:\s+in)?|what\s+are|which(?:\s+is)?|name|give\s+me|show|details?\s+(?:of|about|on))\b|"
+    r"להקריא|תקריא?|הקרא|קרא|מה\s+יש|מה\s+כתוב|מהו|מהי|מה\s+הוא|מה\s+היא|מהם|מהן|איזה|איזו|אילו|תן\s+לי|תגיד|פרטים\s+על",
+    re.I,
+)
+_SELECTED_Q_RE = re.compile(
+    r"\b(?:which|what)\b.{0,28}\bselected\b|\bselected\s+(?:item|folder|email|file|tab)\b|"
+    r"(?:מה|איזה|איזו)\s+.{0,18}נבחר(?:ה|ים|ות)?|הפריט\s+הנבחר",
     re.I,
 )
 _MAIN_MENU_RE = re.compile(
@@ -118,6 +153,18 @@ _OPEN_MENU_RE = re.compile(
 )
 _IMAGE_RE = re.compile(r"\b(?:image|images|picture|pictures|photo|photos|diagram|diagrams|chart|graphic)\b|תמונ(?:ה|ות)|תרשים|תרשימים|צילום|גרף", re.I)
 _COUNT_RE = re.compile(r"\bhow\s+many\b|כמה", re.I)
+_FORM_RE = re.compile(r"\b(?:form|dialog|fields?|inputs?|text\s*box(?:es)?)\b|טופס|שדות|תיבות\s+טקסט", re.I)
+_BUTTONS_Q_RE = re.compile(r"\bbuttons?\b|כפתור(?:ים)?", re.I)
+_LINKS_Q_RE = re.compile(r"\blinks?\b|קישור(?:ים)?|לינק(?:ים)?", re.I)
+_DESCRIBE_RE = re.compile(r"\b(?:describe|explain|summarize|overview|what\s+is\s+in\s+this)\b|תתאר|תאר|הסבר|סכם", re.I)
+_SUMMARIZE_RE = re.compile(r"\b(?:summarize|explain|analyze|compare)\b|סכם|הסבר|נתח", re.I)
+_WINDOW_OVERVIEW_Q_RE = re.compile(
+    r"\b(?:describe|summarize|overview\s+of)\s+(?:this|the)\s+window\b|\bwhat(?:'s|\s+is)\s+in\s+(?:this|the)\s+window\b|"
+    r"(?:תאר|תתאר|סכם)\s+את\s+החלון|מה\s+יש\s+בחלון",
+    re.I,
+)
+_TEXT_BODY_RE = re.compile(r"\b(?:the\s+)?(?:text|content|body|article)\b|את\s+הטקסט|את\s+התוכן", re.I)
+_FACTUAL_Q_RE = re.compile(r"\b(?:what|who|where|when|why|how|which|is\s+there|are\s+there|does|do\s+you)\b|מה|מי|איפה|מתי|למה|איך|האם|כמה", re.I)
 
 _NUMBER_WORDS = {
     "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
@@ -147,16 +194,18 @@ _REGION_KEYWORDS = {
         r"תפריט", r"תת\s*-?\s*תפריט",
     ),
     "menu": (r"\bmenus?\b", r"תפריט"),
-    "toolbar": (r"\b(?:toolbar|icon\s+menu|icons|buttons)\b", r"סרגל\s+כלים", r"סרגל\s+אייקונים", r"אייקונים"),
-    "tabs": (r"\btabs?\b", r"לשוני(?:ת|ות)", r"טאבים"),
+    "toolbar": (r"\b(?:toolbar|ribbon|icon\s+menu|icons)\b", r"סרגל\s+כלים", r"סרגל\s+אייקונים", r"אייקונים"),
+    "tabs": (r"\btabs?\b", r"לשוני(?:ת|ות)", r"טאב(?:ים)?", r"כרטיסיי?(?:ה|ות)"),
     "list": (
-        r"\b(?:list|files?|file\s+names?|emails?|messages?|inbox|rows?|entries)\b",
-        r"רשימ(?:ה|ת)", r"קבצים", r"קובץ", r"מיילים", r"אימיילים", r"הודעות",
+        r"\b(?:list|files?|file\s+names?|e-?mails?|messages?|inbox|rows?|entries)\b",
+        r"רשימ(?:ה|ת)", r"קבצים", r"קובץ", r"מייל(?:ים)?", r"אימייל(?:ים)?", r"הודע(?:ה|ות)",
     ),
     "tree": (
         r"\b(?:tree|folders?|groups?|side\s*bar|nav(?:igation)?(?:\s+(?:bar|pane|panel|tree))?|left\s+(?:bar|pane|panel))\b",
-        r"תיקיות", r"קבוצות", r"סרגל\s+ניווט", r"חלונית\s+ניווט", r"סרגל\s+שמאלי", r"ניווט",
+        r"תיקיי?(?:ה|ות)", r"קבוצות", r"סרגל\s+ניווט", r"חלונית\s+ניווט", r"סרגל\s+שמאלי", r"ניווט",
     ),
+    "document": (r"\b(?:reading\s+pane|document|article|page\s+text|body)\b", r"חלונית\s+קריאה", r"מסמך", r"תוכן\s+ההודעה"),
+    "editor": (r"\b(?:editor|text\s+area|notes?)\b", r"עורך"),
     "status": (r"\bstatus(?:\s+bar)?\b", r"שורת\s+מצב", r"סטטוס"),
 }
 _POSITION_KEYWORDS = {
@@ -186,8 +235,8 @@ def _parse_count_token(token: str) -> Optional[int]:
 
 
 def _parse_slice(text: str) -> Optional[Tuple[str, int]]:
-    """Extract ``('first', N)`` or ``('last', N)`` from requests like 'first 5 file names',
-    'top three items', or 'חמשת הקבצים הראשונים'."""
+    """Extract ``('first', N)`` or ``('last', N)`` from requests like 'first 5 emails',
+    'top three files', or 'חמשת הקבצים הראשונים'."""
     m = _EN_SLICE_RE.search(text)
     if m:
         n = _parse_count_token(m.group(2))
@@ -222,6 +271,18 @@ def _parse_index(text: str) -> Optional[int]:
     return None
 
 
+def _split_sentences(paragraphs: List[str]) -> List[str]:
+    """Split extracted paragraphs into clean speakable sentences for verbatim sentence lookup."""
+    out: List[str] = []
+    for p in paragraphs:
+        pieces = re.split(r"(?<=[.!?])\s+", p.strip())
+        for piece in pieces:
+            s = piece.strip()
+            if s and any(ch.isalnum() for ch in s):
+                out.append(s)
+    return out
+
+
 def _matched_positions(text: str) -> List[str]:
     return [pos for pos, pats in _POSITION_KEYWORDS.items() if any(re.search(p, text, re.I) for p in pats)]
 
@@ -238,7 +299,7 @@ def _localize_english(text: str, language: str, translate: Optional[Translate]) 
 
 
 class WindowAssistant:
-    """High-level window describer (Ctrl+Alt+D) and strictly grounded Q&A handler (Ctrl+Alt+L)."""
+    """High-level window describer (Ctrl+Alt+D) and strictly read-only verbal detail reader (Ctrl+Alt+L)."""
 
     def __init__(
         self,
@@ -251,6 +312,14 @@ class WindowAssistant:
         self.translate = translate
         self._image_describer = image_describer
         self._screen_capture = screen_capture
+        # Remembers the last Ctrl+Alt+D overview for (hwnd, english_overview) so Ctrl+Alt+L
+        # follow-ups map cleanly to the exact areas Ctrl+Alt+D described.
+        self._last_overview: Optional[Tuple[int, str]] = None
+
+    def reset_session(self) -> None:
+        """Hook called when Ctrl+Alt+L starts/stops. Preserves ``_last_overview`` so follow-up
+        Ctrl+Alt+L sessions still know the areas just described by Ctrl+Alt+D."""
+        return None
 
     def _vision_model(self):
         if self._local_model_getter is not None:
@@ -268,8 +337,8 @@ class WindowAssistant:
         language: str = LANG_EN,
         cancelled: Callable[[], bool] = lambda: False,
     ) -> str:
-        """High-level description of ``snapshot`` in ``language`` ('en' or 'he') with clear
-        region keywords usable for follow-up Ctrl+Alt+L requests."""
+        """High-level description of ``snapshot`` in ``language`` ('en' or 'he') using clear,
+        repeatable area names so follow-up Ctrl+Alt+L requests can ask for details about any area."""
         language = norm_lang(language)
         if not snapshot or not snapshot.has_content():
             return NOTICE_NO_FOCUSED_WINDOW[language]
@@ -285,16 +354,17 @@ class WindowAssistant:
                     prep = prepare_for_upload(img, max_edge=edge, upscale_below=0)
                     if prep is not None:
                         prompt = WINDOW_OVERVIEW_PROMPT.format(context=snapshot.summary_context(4500))
-                        raw = model.describe_raw(prep[0], prep[1], cancelled=cancelled, prompt=prompt, max_tokens=420)
+                        raw = model.describe_raw(prep[0], prep[1], cancelled=cancelled, prompt=prompt, max_tokens=450)
                         english = _clean_model_text(raw)
             except Exception as e:
                 logging.warning(f"Vision window overview failed; falling back to UIA summary: {e!r}")
 
         if not english:
             english = snapshot.fallback_overview()
+        self._last_overview = (snapshot.hwnd, english)
         return _localize_english(english, language, self.translate)
 
-    # ------------------------------------------------------------------ Ctrl+Alt+L
+    # ------------------------------------------------------------------ Ctrl+Alt+L (read-only)
     def answer_request(
         self,
         snapshot: WindowSnapshot,
@@ -302,13 +372,18 @@ class WindowAssistant:
         language: str = LANG_EN,
         cancelled: Callable[[], bool] = lambda: False,
     ) -> str:
-        """Fulfill a spoken request strictly against ``snapshot`` (focused window only)."""
+        """Fulfill a read-only spoken request strictly against ``snapshot`` (focused window only)."""
         language = norm_lang(language)
         if not snapshot or not snapshot.has_content():
             return NOTICE_NO_FOCUSED_WINDOW[language]
-        q = (instruction or "").strip()
-        if not q:
+        raw_q = (instruction or "").strip()
+        if not raw_q or is_whisper_hallucination(raw_q):
             return ""
+        q = _READ_LEADIN_RE.sub("", raw_q).strip() or raw_q
+
+        # 0. Explicit request to re-describe the whole window -> reuse describe_window
+        if _WINDOW_OVERVIEW_Q_RE.search(q):
+            return self.describe_window(snapshot, language=language, cancelled=cancelled)
 
         # 1. Image / picture / diagram description request inside the focused window
         if _IMAGE_RE.search(q) and not _COUNT_RE.search(q):
@@ -316,31 +391,63 @@ class WindowAssistant:
             if img_ans:
                 return img_ans
 
-        # 2. Direct verbatim paragraph reading (e.g. "read the second paragraph", "תקריא את הפסקה הראשונה")
+        # 2. Form, clickable buttons, and clickable links reading requests
+        if (_READ_RE.search(q) or _DESCRIBE_RE.search(q) or _FACTUAL_Q_RE.search(q) or _parse_index(q) is not None or _parse_slice(q) is not None) and not _COUNT_RE.search(q):
+            if _FORM_RE.search(q) or _BUTTONS_Q_RE.search(q) or _LINKS_Q_RE.search(q):
+                form_ans = self._handle_form_or_controls_request(snapshot, q, language)
+                if form_ans is not None:
+                    return form_ans
+
+        # 3. Direct verbatim sentence reading (e.g. "read the second sentence", "תקריא את המשפט השני")
+        if _SENTENCE_RE.search(q) and not _COUNT_RE.search(q):
+            sent_ans = self._handle_sentence_request(snapshot, q, language)
+            if sent_ans is not None:
+                return sent_ans
+
+        # 4. Direct verbatim paragraph reading (e.g. "read the second paragraph", "תקריא את הפסקה הראשונה")
         if _PARAGRAPH_RE.search(q) and not _COUNT_RE.search(q):
             para_ans = self._handle_paragraph_request(snapshot, q, language)
             if para_ans is not None:
                 return para_ans
 
-        # 3. Direct "read all text" request (only when not asking for a specific region like "all the menu items")
+        # 5. Direct "read all text" / "read the text" request (only when not targeting a specific area)
         if (
             _READ_RE.search(q)
-            and _ALL_RE.search(q)
+            and (_ALL_RE.search(q) or _TEXT_BODY_RE.search(q))
             and snapshot.paragraphs
             and not _matched_kinds(q)
             and not _OPEN_MENU_RE.search(q)
+            and not _FORM_RE.search(q)
+            and not _BUTTONS_Q_RE.search(q)
+            and not _LINKS_Q_RE.search(q)
         ):
             return snapshot.full_text
 
-        # 4. Direct region reading (open popup menu, main menu, toolbar, navigation bar, file/email list, tabs, status bar)
-        if snapshot.regions and (
-            _READ_RE.search(q) or _parse_slice(q) is not None or _parse_index(q) is not None or _OPEN_MENU_RE.search(q)
+        # 6. Direct selected-item query (e.g. "which folder is selected?", "איזו תיקייה נבחרה?")
+        if _SELECTED_Q_RE.search(q) and snapshot.regions:
+            sel_ans = self._handle_selected_request(snapshot, q, language)
+            if sel_ans is not None:
+                return sel_ans
+
+        # 7. Direct named-area drill-down reading (list of emails, list of files, navigation pane,
+        #    folders, open submenu, main menu, tabs, reading pane, status bar).
+        #    Semantic summarize/explain/compare questions defer to local Qwen3.5-4B when available.
+        if (
+            snapshot.regions
+            and not (_SUMMARIZE_RE.search(q) and snapshot.screenshot and self._vision_model() is not None)
+            and (
+                _READ_RE.search(q)
+                or _DESCRIBE_RE.search(q)
+                or _parse_slice(q) is not None
+                or _parse_index(q) is not None
+                or _OPEN_MENU_RE.search(q)
+            )
         ):
             reg_ans = self._handle_region_request(snapshot, q, language)
             if reg_ans is not None:
                 return reg_ans
 
-        # 5. Grounded Q&A via local Qwen3.5-4B (strictly scoped to focused window snapshot + screenshot)
+        # 8. Grounded Q&A via local Qwen3.5-4B (strictly scoped to focused window + previous Ctrl+Alt+D overview)
         model = self._vision_model()
         if model is not None and snapshot.screenshot:
             try:
@@ -351,7 +458,7 @@ class WindowAssistant:
                     prep = prepare_for_upload(img, max_edge=edge, upscale_below=0)
                     if prep is not None:
                         ctx = self._qa_context(snapshot)
-                        prompt = WINDOW_QA_PROMPT.format(context=ctx, question=q)
+                        prompt = WINDOW_QA_PROMPT.format(context=ctx, question=raw_q)
                         raw = model.describe_raw(prep[0], prep[1], cancelled=cancelled, prompt=prompt, max_tokens=500)
                         ans = _clean_model_text(raw)
                         if ans:
@@ -359,16 +466,43 @@ class WindowAssistant:
             except Exception as e:
                 logging.warning(f"Vision window Q&A failed; falling back to UIA lookup: {e!r}")
 
-        # 6. Pure UIA grounded fallback (counts, overview, region lookup)
+        # 9. Pure UIA grounded fallback (counts, region lookup, or request clarification)
         return self._uia_fallback_answer(snapshot, q, language)
 
     def _qa_context(self, snapshot: WindowSnapshot) -> str:
-        base = snapshot.summary_context(4500)
-        if snapshot.paragraphs and len(base) < 7000:
+        parts: List[str] = []
+        if self._last_overview is not None and self._last_overview[0] == snapshot.hwnd and self._last_overview[1]:
+            parts.append(f"Previous high-level overview given to the user (Ctrl+Alt+D):\n{self._last_overview[1]}")
+        parts.append(snapshot.summary_context(4500))
+        joined = "\n\n".join(parts)
+        if snapshot.paragraphs and len(joined) < 7000:
             full = "\n".join(f"[{i}] {p}" for i, p in enumerate(snapshot.paragraphs, 1))
-            extra = full[: 7500 - len(base)]
-            return f"{base}\n\nFull text in focused window:\n{extra}"
-        return base
+            extra = full[: 7500 - len(joined)]
+            joined = f"{joined}\n\nFull text in focused window:\n{extra}"
+        return joined
+
+    def _handle_sentence_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
+        sentences = _split_sentences(snapshot.paragraphs)
+        if not sentences:
+            if snapshot.screenshot and self._vision_model() is not None:
+                return None
+            return _localize_english("There are no text sentences in the focused window.", language, self.translate)
+        if _ALL_RE.search(q):
+            return " ".join(sentences)
+        sl = _parse_slice(q)
+        if sl is not None:
+            direction, count = sl
+            chosen = sentences[:count] if direction == "first" else sentences[-count:]
+            return " ".join(chosen)
+        idx = _parse_index(q)
+        if idx is None:
+            return sentences[0]
+        if idx == -1:
+            return sentences[-1]
+        if 1 <= idx <= len(sentences):
+            return sentences[idx - 1]
+        msg = f"There are only {len(sentences)} sentences in the focused window."
+        return _localize_english(msg, language, self.translate)
 
     def _handle_paragraph_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
         if not snapshot.paragraphs:
@@ -392,6 +526,83 @@ class WindowAssistant:
         msg = f"There are only {len(snapshot.paragraphs)} paragraphs in the focused window."
         return _localize_english(msg, language, self.translate)
 
+    def _handle_selected_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
+        reg = self._pick_region(snapshot, q)
+        if reg is not None and reg.selected:
+            return _localize_english(
+                f"{reg.selected} is selected in the {reg.spoken_label(snapshot.app_name)}.",
+                language,
+                self.translate,
+            )
+        selected_notes = [
+            f"{r.selected} in the {r.spoken_label(snapshot.app_name)}"
+            for r in snapshot.regions
+            if r.selected
+        ]
+        if selected_notes:
+            return _localize_english("Selected: " + "; ".join(selected_notes) + ".", language, self.translate)
+        return None
+
+    def _handle_form_or_controls_request(self, snapshot: WindowSnapshot, q: str, language: str) -> Optional[str]:
+        """Read form fields AND clickable buttons (or list/index buttons and links specifically)."""
+        wants_form = bool(_FORM_RE.search(q))
+        wants_buttons = bool(_BUTTONS_Q_RE.search(q))
+        wants_links = bool(_LINKS_Q_RE.search(q))
+
+        fields = snapshot.form_fields()
+        buttons = snapshot.clickable_buttons()
+        links = snapshot.clickable_links()
+
+        if wants_form:
+            parts: List[str] = []
+            if fields:
+                field_descs = []
+                for f in fields[:20]:
+                    desc = f"{f.name or f.kind} ({f.kind})"
+                    if f.checked is not None:
+                        desc += " checked" if f.checked else " unchecked"
+                    elif f.value:
+                        desc += f", value {f.value}"
+                    field_descs.append(desc)
+                parts.append(f"Form fields: {', '.join(field_descs)}.")
+            if buttons:
+                btn_descs = [f"{b.name}" + (" (disabled)" if not b.enabled else "") for b in buttons[:15]]
+                parts.append(f"Clickable buttons: {', '.join(btn_descs)}.")
+            if links:
+                link_descs = [l.name for l in links[:10]]
+                parts.append(f"Clickable links: {', '.join(link_descs)}.")
+            if parts:
+                return _localize_english(" ".join(parts), language, self.translate)
+            return None  # let vision model describe visually if UIA exposed no form controls
+
+        if wants_buttons and not wants_links and buttons:
+            names = [f"{b.name}" + (" (disabled)" if not b.enabled else "") for b in buttons]
+            return self._slice_or_list("Clickable buttons", names, q, language)
+
+        if wants_links and not wants_buttons and links:
+            names = [l.name for l in links]
+            return self._slice_or_list("Clickable links", names, q, language)
+
+        return None
+
+    def _slice_or_list(self, heading: str, items: List[str], q: str, language: str) -> str:
+        sl = _parse_slice(q)
+        if sl is not None:
+            direction, count = sl
+            chosen = items[:count] if direction == "first" else items[-count:]
+            return ", ".join(chosen)
+        idx = _parse_index(q)
+        if idx is not None and not _ALL_RE.search(q):
+            if idx == -1:
+                return items[-1]
+            if 1 <= idx <= len(items):
+                return items[idx - 1]
+            return _localize_english(f"There are only {len(items)} {heading.lower()} in the focused window.", language, self.translate)
+        body = ", ".join(items[:20])
+        if language == LANG_HE:
+            return _localize_english(f"{heading}:", language, self.translate) + " " + body
+        return f"{heading}: {body}."
+
     def _pick_region(self, snapshot: WindowSnapshot, q: str) -> Optional[WindowRegion]:
         kinds = _matched_kinds(q)
         positions = _matched_positions(q)
@@ -406,7 +617,21 @@ class WindowAssistant:
                 score += 3
             if any(p in r.position for p in positions):
                 score += 2
+            spoken = r.spoken_label(snapshot.app_name).lower()
             if r.name and r.name.lower() in q_low:
+                score += 4
+            elif spoken and spoken in q_low:
+                score += 4
+            # Domain noun affinity between spoken area label (Ctrl+Alt+D) and follow-up request (Ctrl+Alt+L)
+            if "email" in spoken and re.search(r"\be-?mails?\b|\bmessages?\b|מייל|אימייל|הודע", q, re.I):
+                score += 4
+            elif "file" in spoken and re.search(r"\bfiles?\b|קובץ|קבצים", q, re.I):
+                score += 4
+            elif "folder" in spoken and re.search(r"\bfolders?\b|\bgroups?\b|תיקיי|קבוצ", q, re.I):
+                score += 4
+            elif "navigation" in spoken and re.search(r"\bnav(?:igation)?\b|\bside\s*bar\b|ניווט", q, re.I):
+                score += 4
+            elif "reading" in spoken and re.search(r"\breading\b|חלונית\s+קריאה", q, re.I):
                 score += 4
             if r.kind == "popup_menu" and ("popup_menu" in kinds or "menu" in kinds or wants_open_menu) and not wants_main_menu:
                 # When a dropdown/context/submenu is open (e.g. Notepad File/Edit menu), prefer it
@@ -429,6 +654,7 @@ class WindowAssistant:
         reg = self._pick_region(snapshot, q)
         if reg is None:
             return None
+        area_name = reg.spoken_label(snapshot.app_name)
         if reg.items:
             sl = _parse_slice(q)
             if sl is not None:
@@ -441,9 +667,9 @@ class WindowAssistant:
                     return reg.items[-1]
                 if 1 <= idx <= len(reg.items):
                     return reg.items[idx - 1]
-                msg = f"There are only {len(reg.items)} visible items in the {reg.label()}."
+                msg = f"There are only {len(reg.items)} visible items in the {area_name}."
                 return _localize_english(msg, language, self.translate)
-            header = f"{reg.label()}: "
+            header = f"{area_name}: "
             if reg.selected:
                 header += f"{reg.selected} is selected. "
             body = ", ".join(reg.items[:25])
@@ -484,7 +710,7 @@ class WindowAssistant:
                         return res.text
         # Fallback if UIA didn't expose the picture (e.g. empty alt) but we have the window screenshot + vision model
         if snapshot.screenshot and self._vision_model() is not None:
-            return None  # let step 5 ask Qwen3.5-4B on the focused window screenshot
+            return None  # let step 8 ask Qwen3.5-4B on the focused window screenshot
         return NOTICE_NO_IMAGES[language]
 
     def _uia_fallback_answer(self, snapshot: WindowSnapshot, q: str, language: str) -> str:
@@ -493,18 +719,40 @@ class WindowAssistant:
                 return _localize_english(
                     f"There are {len(snapshot.paragraphs)} paragraphs in the focused window.", language, self.translate
                 )
+            if _SENTENCE_RE.search(q):
+                return _localize_english(
+                    f"There are {len(_split_sentences(snapshot.paragraphs))} sentences in the focused window.",
+                    language,
+                    self.translate,
+                )
             if _IMAGE_RE.search(q):
                 return _localize_english(
                     f"There are {len(snapshot.images)} visible images in the focused window.", language, self.translate
                 )
+            if _BUTTONS_Q_RE.search(q):
+                return _localize_english(
+                    f"There are {len(snapshot.clickable_buttons())} clickable buttons in the focused window.",
+                    language,
+                    self.translate,
+                )
+            if _LINKS_Q_RE.search(q):
+                return _localize_english(
+                    f"There are {len(snapshot.clickable_links())} clickable links in the focused window.",
+                    language,
+                    self.translate,
+                )
             reg = self._pick_region(snapshot, q)
             if reg is not None and reg.items:
                 return _localize_english(
-                    f"There are {len(reg.items)} items in the {reg.label()}.", language, self.translate
+                    f"There are {len(reg.items)} items in the {reg.spoken_label(snapshot.app_name)}.",
+                    language,
+                    self.translate,
                 )
         reg_ans = self._handle_region_request(snapshot, q, language)
         if reg_ans is not None:
             return reg_ans
         if _OPEN_MENU_RE.search(q) and not any(r.kind == "popup_menu" and r.items for r in snapshot.regions):
             return NOTICE_NO_OPEN_SUBMENU[language]
-        return NOTICE_NOT_IN_WINDOW[language]
+        if _FACTUAL_Q_RE.search(q):
+            return NOTICE_NOT_IN_WINDOW[language]
+        return NOTICE_CLARIFY_REQUEST[language]

@@ -213,20 +213,37 @@ class HotkeyManager:
         return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
 
     def _watchdog_loop(self) -> None:
-        """Lightweight background watchdog ensuring hotkeys remain registered across laptop lid events."""
+        """Lightweight background watchdog that re-registers hotkeys only after sleep/time jumps
+        or if any hotkey is unregistered (avoiding unnecessary 30 s unregister/re-register gaps)."""
+        last_wall = time.time()
+        last_mono = time.monotonic()
         while self._running:
-            time.sleep(30.0)
+            time.sleep(10.0)
             if not self._running:
                 break
-            try:
-                hwnd = self._hwnd
-                if hwnd and win32gui.IsWindow(hwnd):
-                    win32api.PostMessage(hwnd, WM_USER_REREGISTER_ALL, 0, 0)
-            except Exception:
-                pass
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            # A jump > 5 s between wall clock and monotonic clock indicates suspend/hibernation.
+            slept = abs((now_wall - last_wall) - (now_mono - last_mono)) > 5.0
+            last_wall, last_mono = now_wall, now_mono
+            with self._lock:
+                needs_rereg = slept or any(not item.get("registered", False) for item in self._hotkeys.values())
+            if needs_rereg:
+                try:
+                    hwnd = self._hwnd
+                    if hwnd and win32gui.IsWindow(hwnd):
+                        win32api.PostMessage(hwnd, WM_USER_REREGISTER_ALL, 0, 0)
+                except Exception:
+                    pass
 
     def _run(self) -> None:
         """Message pump thread procedure."""
+        try:
+            # Keep global hotkey delivery responsive even during CPU-heavy local Whisper/TTS work.
+            k32 = ctypes.windll.kernel32
+            k32.SetThreadPriority(k32.GetCurrentThread(), 1)  # THREAD_PRIORITY_ABOVE_NORMAL
+        except Exception:
+            pass
         wc = win32gui.WNDCLASS()
         wc.hInstance = win32api.GetModuleHandle(None)
         wc.lpszClassName = f"ReadAloudHotkeyClass_{id(self)}_{int(time.time() * 1000)}"

@@ -824,7 +824,12 @@ class UiaBackend:
                 chosen = child_text  # prefer the actual visible inner text over a separate aria-label
         else:
             chosen = name
-        value = self._value_of(element, UIA) if ctype != UIA_EDIT else ""
+        # Never append a hyperlink's target URL/URI to its visible text label when reading hovered text.
+        value = self._value_of(element, UIA) if ctype not in (UIA_EDIT, UIA_HYPERLINK) else ""
+        if value and chosen and value.strip().lower().startswith(
+            ("http://", "https://", "mailto:", "tel:", "ftp://", "file://", "javascript:")
+        ):
+            value = ""
         if value and value.lower() not in chosen.lower():
             chosen = f"{chosen} {value}".strip() if chosen else value
         chosen = self._clean_text(chosen)

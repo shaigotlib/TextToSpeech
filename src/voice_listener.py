@@ -489,7 +489,13 @@ class WhisperTranscriber:
                             p_he = probs.get("<|he|>", 0.0)
                             p_en = probs.get("<|en|>", 0.0)
                             if p_he > 0 or p_en > 0:
-                                lang = "he" if p_he > p_en else "en"
+                                # Short single-word Hebrew commands (e.g. 'אחורה' / 'קדימה') can
+                                # score slightly below English in Whisper's language detector; keep
+                                # Hebrew when the keyboard is Hebrew and Hebrew probability is real.
+                                if hint_language == "he" and p_he >= 0.12 and p_en < 0.70:
+                                    lang = "he"
+                                else:
+                                    lang = "he" if p_he > p_en else "en"
                     except Exception as e:
                         logging.debug(f"Whisper language detection skipped: {e!r}")
 

@@ -1605,6 +1605,10 @@ class TestBrowserLinkNavigator(unittest.TestCase):
             ListenResult("speech", text="forward", language="en"),
             ListenResult("speech", text="אחורה", language="he"),
             ListenResult("speech", text="קדימה", language="he"),
+            ListenResult("speech", text="אחורה,", language="he"),
+            ListenResult("speech", text="קדימה בבקשה!", language="he"),
+            ListenResult("speech", text="תחזור אחורה.", language="he"),
+            ListenResult("speech", text="לעמוד הבא", language="he"),
             ListenResult("stopped"),
         ]
         listener = mock.MagicMock()
@@ -1631,10 +1635,52 @@ class TestBrowserLinkNavigator(unittest.TestCase):
         svc._listen_thread.join(timeout=3.0)
         self.assertEqual(
             nav_events,
-            [(970, "back"), (970, "forward"), (970, "back"), (970, "forward")],
+            [
+                (970, "back"),
+                (970, "forward"),
+                (970, "back"),
+                (970, "forward"),
+                (970, "back"),
+                (970, "forward"),
+                (970, "back"),
+                (970, "forward"),
+            ],
         )
         self.assertIn(mock.call(NOTICE_BROWSER_BACK["en"]), engine.say_notice.call_args_list)
         self.assertIn(mock.call(NOTICE_BROWSER_FORWARD["en"]), engine.say_notice.call_args_list)
+        self.assertIn(mock.call(NOTICE_BROWSER_BACK["he"]), engine.say_notice.call_args_list)
+        self.assertIn(mock.call(NOTICE_BROWSER_FORWARD["he"]), engine.say_notice.call_args_list)
+
+        # Hebrew keyboard mode in browser: saying אחורה / קדימה triggers Back / Forward with Hebrew notices
+        nav_events_he = []
+        replies_he = [
+            ListenResult("speech", text="אחורה.", language="he"),
+            ListenResult("speech", text="קדימה.", language="he"),
+            ListenResult("stopped"),
+        ]
+        listener_he = mock.MagicMock()
+        listener_he.is_available.return_value = True
+        listener_he.listen_once.side_effect = lambda stop_event, **kw: replies_he.pop(0) if replies_he else ListenResult("stopped")
+        engine_he = mock.MagicMock()
+        engine_he.is_speaking.return_value = False
+        engine_he.is_paused.return_value = False
+        engine_he.has_hebrew_voice.return_value = True
+        svc_he = ReadAloudService(
+            engine=engine_he,
+            capturer=mock.MagicMock(),
+            hotkey_mgr=mock.MagicMock(),
+            feedback_beeps=False,
+            keyboard_language_fn=lambda: "he",
+            window_inspector=inspector,
+            window_assistant=WindowAssistant(local_model_getter=lambda: None),
+            voice_listener=listener_he,
+            browser_nav_fn=lambda hwnd, direction: nav_events_he.append((hwnd, direction)) or True,
+        )
+        svc_he.on_voice_listen_pressed()
+        svc_he._listen_thread.join(timeout=3.0)
+        self.assertEqual(nav_events_he, [(970, "back"), (970, "forward")])
+        self.assertIn(mock.call(NOTICE_BROWSER_BACK["he"]), engine_he.say_notice.call_args_list)
+        self.assertIn(mock.call(NOTICE_BROWSER_FORWARD["he"]), engine_he.say_notice.call_args_list)
 
         # In a non-browser window (Notepad), saying "back" does NOT trigger browser_nav_fn
         nav_events_np = []

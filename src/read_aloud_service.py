@@ -114,15 +114,33 @@ NOTICE_BROWSER_FORWARD = {
 }
 
 _SPOKEN_BROWSER_BACK_RE = re.compile(
-    r"^(?:please\s+)?(?:go\s+)?(?:back(?:\s+page)?|previous\s+page)[\s.!?]*$|"
-    r"^(?:בבקשה\s+)?(?:חזור(?:\s+אחורה)?|לך\s+אחורה|אחורה|ל?(?:עמוד|דף)\s+ה?קודם)[\s.!?]*$",
+    r"^(?:please\s+)?(?:(?:click|go(?:\s+to)?)\s+)?(?:back(?:\s+page)?|previous\s+page|go\s+back|achora|akhora|ahora)(?:\s+please)?$|"
+    r"^(?:בבקשה\s+)?(?:(?:לחץ|תלחץ)\s+)?(?:(?:חזור|תחזור|לחזור)(?:\s+אחורה)?|(?:לך|תלך|עבור|תעבור)\s+אחורה|ל?אחורה|אחורנית|ל?ה?(?:עמוד|דף)\s+ה?קודם)(?:\s+בבקשה)?$",
     re.I,
 )
 _SPOKEN_BROWSER_FORWARD_RE = re.compile(
-    r"^(?:please\s+)?(?:go\s+)?(?:forward(?:\s+page)?|next\s+page)[\s.!?]*$|"
-    r"^(?:בבקשה\s+)?(?:המשך\s+קדימה|לך\s+קדימה|קדימה|ל?(?:עמוד|דף)\s+ה?בא)[\s.!?]*$",
+    r"^(?:please\s+)?(?:(?:click|go(?:\s+to)?)\s+)?(?:forward(?:\s+page)?|next\s+page|go\s+forward|kadima|qadima)(?:\s+please)?$|"
+    r"^(?:בבקשה\s+)?(?:(?:לחץ|תלחץ)\s+)?(?:(?:המשך|תמשיך|להמשיך|התקדם|תתקדם|להתקדם|לך|תלך|עבור|תעבור)\s+קדימה|התקדם|תתקדם|ל?קדימה|ל?ה?(?:עמוד|דף)\s+ה?בא)(?:\s+בבקשה)?$",
     re.I,
 )
+
+
+def match_spoken_browser_nav(text: str) -> Optional[str]:
+    """Return ``'back'`` or ``'forward'`` if ``text`` is a spoken browser navigation command
+    in English or Hebrew (e.g. 'back', 'forward', 'אחורה', 'קדימה'), else ``None``."""
+    if not text:
+        return None
+    # Strip Hebrew nikkud, directional marks, and punctuation before matching.
+    cleaned = re.sub(r"[\u0591-\u05c7\u200e\u200f\u202a-\u202e\ufeff]", "", text)
+    cleaned = re.sub(r"[.,!?;:\"'״׳…\-]+", " ", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return None
+    if _SPOKEN_BROWSER_BACK_RE.match(cleaned):
+        return "back"
+    if _SPOKEN_BROWSER_FORWARD_RE.match(cleaned):
+        return "forward"
+    return None
 
 
 def _default_browser_navigate(hwnd: int, direction: str) -> bool:
@@ -1374,20 +1392,35 @@ class ReadAloudService:
 
                     from src.window_inspector import is_browser_process
 
-                    browser_dir = (
-                        "back"
-                        if _SPOKEN_BROWSER_BACK_RE.match(spoken_q)
-                        else ("forward" if _SPOKEN_BROWSER_FORWARD_RE.match(spoken_q) else None)
-                    )
+                    browser_dir = match_spoken_browser_nav(spoken_q)
                     if browser_dir is not None:
+                        if not refreshed_for_utterance[0]:
+                            try:
+                                fresh = self.window_inspector.inspect_focused(include_screenshot=True)
+                                if fresh is not None and fresh.has_content():
+                                    snapshot_box[0] = fresh
+                                    self._last_window_snapshot = fresh
+                            except Exception:
+                                pass
                         snap_now = snapshot_box[0]
                         if snap_now is not None and is_browser_process(getattr(snap_now, "process_name", "")):
                             cue_stop()
-                            nav_lang = self._notice_lang(norm_lang(self._keyboard_language()) or res.language or lang)
+                            spoken_is_he = any("\u0590" <= ch <= "\u05ff" for ch in spoken_q)
+                            kb_now = norm_lang(self._keyboard_language())
+                            nav_lang = self._notice_lang(
+                                LANG_HE if (kb_now == LANG_HE or spoken_is_he) else (res.language or lang)
+                            )
                             logging.info(f"Ctrl+Alt+L: browser voice command ({spoken_q!r}) -> go {browser_dir}.")
                             self._browser_nav_fn(snap_now.hwnd, browser_dir)
+                            if self._window_assistant is not None and hasattr(self._window_assistant, "reset_session"):
+                                self._window_assistant.reset_session()
                             notice = NOTICE_BROWSER_BACK[nav_lang] if browser_dir == "back" else NOTICE_BROWSER_FORWARD[nav_lang]
                             self.engine.say_notice(notice)
+                            if supports_barge_in:
+                                if isinstance(self.engine, SpeechEngine):
+                                    stop_event.wait(0.25)
+                            else:
+                                self._wait_speech_finish(stop_event)
                             continue
 
                     reply_lang = norm_lang(self._keyboard_language()) or res.language or lang

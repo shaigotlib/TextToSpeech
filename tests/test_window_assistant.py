@@ -17,6 +17,7 @@ from src.read_aloud_service import (
     LINK_CONFIRM_LISTEN_SECONDS,
     NOTICE_NO_BROWSER_LINKS,
     NOTICE_NO_MORE_LINKS,
+    NOTICE_NO_SELECTION_LINKS,
     NOTICE_NOT_A_BROWSER,
     PROMPT_CLICK_LINK,
     ReadAloudService,
@@ -56,7 +57,7 @@ from src.window_inspector import (
     split_paragraphs,
 )
 from tests.image_fixtures import png_bytes
-from tests.test_screen_images import El, FakeUia, FakeUiaModule
+from tests.test_screen_images import El, FakeDoc, FakeUia, FakeUiaModule
 from tests.test_service_integration import FakeStream
 
 
@@ -1470,6 +1471,67 @@ class TestBrowserLinkNavigator(unittest.TestCase):
         engine.seek_and_play.reset_mock()
         svc.on_hotkey_pressed()
         engine.seek_and_play.assert_not_called()
+
+    def test_ctrl_alt_n_with_selected_text_lists_only_links_in_selection(self):
+        page_text = "HeaderLink intro text MiddleOne and MiddleTwo trailing FooterLink"
+        l_head = El(50005, "HeaderLink", (50, 90, 150, 114), start=0, end=10,
+                    patterns={10002: FakeValuePattern("https://example.com/header")})
+        l_mid1 = El(50005, "MiddleOne", (50, 150, 150, 174), start=22, end=31,
+                    patterns={10002: FakeValuePattern("https://example.com/mid1")})
+        l_mid2 = El(50005, "MiddleTwo", (170, 150, 270, 174), start=36, end=45,
+                    patterns={10002: FakeValuePattern("https://example.com/mid2")})
+        l_foot = El(50005, "FooterLink", (50, 220, 150, 244), start=55, end=65,
+                    patterns={10002: FakeValuePattern("https://example.com/footer")})
+
+        # 1) Text selected spanning only MiddleOne and MiddleTwo -> returns ONLY those 2 links!
+        win = El(50032, "Page - Google Chrome", (0, 0, 1200, 900), hwnd=95)
+        doc = FakeDoc(page_text, [l_head, l_mid1, l_mid2, l_foot], sel=(20, 48), hwnd=95, parent=win)
+        doc.patterns[10002] = FakeValuePattern("https://example.com/page")
+        win.children = [doc]
+        inspector = WindowInspector(
+            backend=UiaBackend(client=FakeUia(doc, win), module=FakeUiaModule),
+            foreground_info=lambda: (95, "Chrome_WidgetWin_1", "Page - Google Chrome", "chrome.exe"),
+            window_rect_of=lambda h: (0, 0, 1200, 900),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        res = inspector.inspect_browser_links()
+        self.assertTrue(res.is_browser)
+        self.assertTrue(res.from_selection)
+        self.assertEqual([l.name for l in res.links], ["MiddleOne", "MiddleTwo"])
+
+        # 2) Selected plain text with NO links -> returns empty list (does NOT list whole page!)
+        doc_no_links = FakeDoc(page_text, [l_head, l_mid1, l_mid2, l_foot], sel=(11, 21), hwnd=95, parent=win)
+        doc_no_links.patterns[10002] = FakeValuePattern("https://example.com/page")
+        win.children = [doc_no_links]
+        inspector_empty = WindowInspector(
+            backend=UiaBackend(client=FakeUia(doc_no_links, win), module=FakeUiaModule),
+            foreground_info=lambda: (95, "Chrome_WidgetWin_1", "Page - Google Chrome", "chrome.exe"),
+            window_rect_of=lambda h: (0, 0, 1200, 900),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        res_empty = inspector_empty.inspect_browser_links()
+        self.assertTrue(res_empty.from_selection)
+        self.assertEqual(res_empty.links, [])
+
+        # Service announces NOTICE_NO_SELECTION_LINKS instead of falling back to whole page
+        svc, engine, _ = self._make_link_service("en", res_empty, lambda *a, **kw: ListenResult("timeout"), [])
+        svc.on_navigate_links_pressed()
+        engine.say_notice.assert_called_once_with(NOTICE_NO_SELECTION_LINKS["en"])
+        self.assertFalse(svc.is_navigating_links())
+
+        # 3) No selection -> returns all 4 visible URI links on the page
+        doc_all = FakeDoc(page_text, [l_head, l_mid1, l_mid2, l_foot], sel=None, hwnd=95, parent=win)
+        doc_all.patterns[10002] = FakeValuePattern("https://example.com/page")
+        win.children = [doc_all]
+        inspector_all = WindowInspector(
+            backend=UiaBackend(client=FakeUia(doc_all, win), module=FakeUiaModule),
+            foreground_info=lambda: (95, "Chrome_WidgetWin_1", "Page - Google Chrome", "chrome.exe"),
+            window_rect_of=lambda h: (0, 0, 1200, 900),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        res_all = inspector_all.inspect_browser_links()
+        self.assertFalse(res_all.from_selection)
+        self.assertEqual([l.name for l in res_all.links], ["HeaderLink", "MiddleOne", "MiddleTwo", "FooterLink"])
 
 
 class TestVoiceComponentManifest(unittest.TestCase):

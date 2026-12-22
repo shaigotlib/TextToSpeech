@@ -96,6 +96,10 @@ NOTICE_NO_BROWSER_LINKS = {
     LANG_EN: "There are no clickable links in this browser window.",
     LANG_HE: "אין קישורים לחיצים בחלון הדפדפן הזה.",
 }
+NOTICE_NO_SELECTION_LINKS = {
+    LANG_EN: "There are no clickable links in the selected text.",
+    LANG_HE: "אין קישורים לחיצים בטקסט המסומן.",
+}
 NOTICE_NO_MORE_LINKS = {
     LANG_EN: "No more clickable links.",
     LANG_HE: "אין עוד קישורים לחיצים.",
@@ -1556,11 +1560,16 @@ class ReadAloudService:
             return
 
         if not res.links:
-            logging.info(f"Ctrl+Alt+N: no clickable links found in {res.app_name}.")
-            self.engine.say_notice(NOTICE_NO_BROWSER_LINKS[notice_lang])
+            if getattr(res, "from_selection", False):
+                logging.info(f"Ctrl+Alt+N: no clickable links found in selected text ({res.app_name}).")
+                self.engine.say_notice(NOTICE_NO_SELECTION_LINKS[notice_lang])
+            else:
+                logging.info(f"Ctrl+Alt+N: no clickable links found in {res.app_name}.")
+                self.engine.say_notice(NOTICE_NO_BROWSER_LINKS[notice_lang])
             return
 
-        logging.info(f"Ctrl+Alt+N: found {len(res.links)} clickable link(s) in {res.app_name}; starting link walk.")
+        scope_note = "selected text" if getattr(res, "from_selection", False) else res.app_name
+        logging.info(f"Ctrl+Alt+N: found {len(res.links)} clickable link(s) in {scope_note}; starting link walk.")
         stop_event = threading.Event()
         with self._link_nav_lock:
             self._navigating_links = True

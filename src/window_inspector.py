@@ -319,6 +319,7 @@ class BrowserLinksResult:
     app_name: str
     is_browser: bool
     links: List[WindowControl] = field(default_factory=list)
+    from_selection: bool = False
 
 
 @dataclass
@@ -1311,14 +1312,21 @@ class WindowInspector:
 
         with per_monitor_dpi():
             win_r = self._window_rect(hwnd) or (0, 0, 0, 0)
-            links = self._collect_browser_links_uia(hwnd, win_r)
+            links, from_selection = self._collect_browser_links_uia(hwnd, win_r)
             # Chrome/Edge build their accessibility tree lazily on first UIA query; retry briefly if empty.
-            if not links and self._foreground_info is None and retry_seconds > 0:
+            if not links and not from_selection and self._foreground_info is None and retry_seconds > 0:
                 deadline = time.monotonic() + retry_seconds
-                while not links and time.monotonic() < deadline:
+                while not links and not from_selection and time.monotonic() < deadline:
                     time.sleep(0.2)
-                    links = self._collect_browser_links_uia(hwnd, win_r)
-        return BrowserLinksResult(hwnd=hwnd, process_name=proc, app_name=app_name, is_browser=True, links=links)
+                    links, from_selection = self._collect_browser_links_uia(hwnd, win_r)
+        return BrowserLinksResult(
+            hwnd=hwnd,
+            process_name=proc,
+            app_name=app_name,
+            is_browser=True,
+            links=links,
+            from_selection=from_selection,
+        )
 
     def invoke_browser_link(self, hwnd: int, ctrl: WindowControl) -> bool:
         """Activate a browser link directly via UIA InvokePattern (DPI-independent and exact on
@@ -1459,12 +1467,47 @@ class WindowInspector:
             pass
         return top, ""
 
-    def _collect_browser_links_uia(self, hwnd: int, win_r: Rect) -> List[WindowControl]:
+    def _selected_document_range(self, top, uia, UIA, hwnd: int):
+        """Return ``(doc, text_pattern, selection_range)`` when non-empty web-page text is currently
+        selected inside browser window ``hwnd`` (ignoring single-line address-bar Edit selections),
+        else ``(None, None, None)``."""
+        try:
+            doc, tp = self.backend._document_with_selection(uia, UIA, hwnd)
+            if doc is not None and tp is not None:
+                ctype = getattr(doc, "CurrentControlType", 0)
+                if ctype != UIA_EDIT:
+                    sels = tp.GetSelection()
+                    if sels and getattr(sels, "Length", 0) > 0:
+                        sel = sels.GetElement(0)
+                        if (sel.GetText(64) or "").strip():
+                            return doc, tp, sel
+        except Exception as e:
+            logging.debug(f"Browser selection lookup failed: {e!r}")
+        return None, None, None
+
+    @staticmethod
+    def _selection_rects(sel) -> List[Rect]:
+        try:
+            vals = list(sel.GetBoundingRectangles() or [])
+        except Exception:
+            return []
+        rects: List[Rect] = []
+        for i in range(0, len(vals) - 3, 4):
+            left, top, w, h = (int(round(v)) for v in vals[i : i + 4])
+            if w > 0 and h > 0:
+                rects.append((left, top, left + w, top + h))
+        return rects
+
+    @staticmethod
+    def _rects_overlap(a: Rect, b: Rect) -> bool:
+        return a[0] < b[2] and a[2] > b[0] and a[1] < b[3] and a[3] > b[1]
+
+    def _collect_browser_links_uia(self, hwnd: int, win_r: Rect) -> Tuple[List[WindowControl], bool]:
         try:
             uia, UIA = self.backend._client()
             top = uia.ElementFromHandle(hwnd)
             if not top:
-                return []
+                return [], False
             if width(win_r) == 0 or height(win_r) == 0:
                 try:
                     win_r = self.backend._rect(top)
@@ -1473,9 +1516,14 @@ class WindowInspector:
             walker = uia.RawViewWalker
         except Exception as e:
             logging.debug(f"Browser link UIA init failed: {e!r}")
-            return []
+            return [], False
 
-        scope_root, page_url = self._find_browser_document(top, uia, UIA)
+        sel_doc, sel_tp, sel_range = self._selected_document_range(top, uia, UIA, hwnd)
+        if sel_doc is not None:
+            scope_root = sel_doc
+            page_url = self._extract_link_uri(sel_doc, UIA)
+        else:
+            scope_root, page_url = self._find_browser_document(top, uia, UIA)
         doc_r = win_r
         if scope_root is not top:
             try:
@@ -1533,6 +1581,63 @@ class WindowInspector:
             except Exception:
                 return
 
+        # When text is selected in the browser, return ONLY links overlapping the selected text.
+        if sel_range is not None and sel_tp is not None:
+            # 1) Check if the selection lies inside a single hyperlink element (enclosing element / ancestor)
+            try:
+                enc = sel_range.GetEnclosingElement()
+                cur = enc
+                for _ in range(4):
+                    if not cur:
+                        break
+                    if getattr(cur, "CurrentControlType", 0) == UIA_HYPERLINK:
+                        accept_element(cur)
+                        break
+                    cur = walker.GetParentElement(cur) if hasattr(walker, "GetParentElement") else None
+            except Exception:
+                pass
+
+            # 2) Direct children of the selected text range
+            try:
+                kids = sel_range.GetChildren()
+                for i in range(int(getattr(kids, "Length", 0) or 0)):
+                    ke = kids.GetElement(i)
+                    if getattr(ke, "CurrentControlType", 0) == UIA_HYPERLINK:
+                        accept_element(ke)
+            except Exception:
+                pass
+
+            # 3) All document hyperlinks whose text range overlaps the selection (handles nested
+            #    links inside paragraphs/lists and partial selections across a link's text)
+            sel_rects = self._selection_rects(sel_range)
+            if hasattr(uia, "CreatePropertyCondition") and hasattr(scope_root, "FindAll"):
+                try:
+                    cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_HYPERLINK)
+                    found = scope_root.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
+                    count = int(getattr(found, "Length", 0) or 0)
+                    for i in range(min(count, 2000)):
+                        el = found.GetElement(i)
+                        matched = False
+                        try:
+                            el_rng = sel_tp.RangeFromChild(el)
+                            if el_rng is not None:
+                                # Ranges overlap iff sel.Start < el.End and sel.End > el.Start
+                                if sel_range.CompareEndpoints(0, el_rng, 1) < 0 and sel_range.CompareEndpoints(1, el_rng, 0) > 0:
+                                    matched = True
+                        except Exception:
+                            if sel_rects:
+                                try:
+                                    er = self.backend._rect(el)
+                                    matched = any(self._rects_overlap(er, sr) for sr in sel_rects)
+                                except Exception:
+                                    matched = False
+                        if matched:
+                            accept_element(el)
+                except Exception as e:
+                    logging.debug(f"Selected-text link FindAll failed: {e!r}")
+
+            return links, True
+
         used_findall = False
         if hasattr(uia, "CreatePropertyCondition") and hasattr(scope_root, "FindAll"):
             try:
@@ -1575,7 +1680,7 @@ class WindowInspector:
 
             walk(scope_root, 1)
 
-        return links
+        return links, False
 
     def _supplement_controls_via_findall(
         self, top, win_r: Rect, uia, walker, UIA, controls: List[WindowControl]

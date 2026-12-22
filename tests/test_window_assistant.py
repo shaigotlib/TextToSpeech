@@ -13,7 +13,15 @@ import numpy as np
 
 from src.image_description import DescriptionResult
 from src.model_manager import load_manifest
-from src.read_aloud_service import ReadAloudService
+from src.read_aloud_service import (
+    LINK_CONFIRM_LISTEN_SECONDS,
+    NOTICE_NO_BROWSER_LINKS,
+    NOTICE_NO_MORE_LINKS,
+    NOTICE_NOT_A_BROWSER,
+    PROMPT_CLICK_LINK,
+    ReadAloudService,
+    is_click_yes,
+)
 from src.screen_images import ScreenImage, UiaBackend
 from src.voice_listener import (
     ListenResult,
@@ -35,12 +43,14 @@ from src.window_assistant import (
     WindowAssistant,
 )
 from src.window_inspector import (
+    BrowserLinksResult,
     WindowControl,
     WindowImage,
     WindowInspector,
     WindowRegion,
     WindowSnapshot,
     friendly_app_name,
+    is_browser_process,
     spatial_position,
     split_paragraphs,
 )
@@ -1104,6 +1114,203 @@ class TestWindowOverviewDrillDownAndForms(unittest.TestCase):
             svc._listen_thread.join(timeout=3.0)
             self.assertFalse(svc.is_listening(), f"cycle {cycle} even press should stop listening")
             self.assertEqual(svc.window_assistant._last_overview, saved)
+
+
+class TestBrowserLinkNavigator(unittest.TestCase):
+    def test_is_browser_process_and_is_click_yes(self):
+        for proc in ("chrome.exe", "msedge.exe", "FIREFOX.EXE", "brave.exe", "opera.exe"):
+            self.assertTrue(is_browser_process(proc))
+        for proc in ("notepad.exe", "OUTLOOK.EXE", "explorer.exe", "code.exe", ""):
+            self.assertFalse(is_browser_process(proc))
+
+        self.assertTrue(is_click_yes("Yes.", "en"))
+        self.assertTrue(is_click_yes("yes please", "en"))
+        self.assertFalse(is_click_yes("no", "en"))
+        self.assertFalse(is_click_yes("next", "en"))
+        self.assertFalse(is_click_yes("כן", "en"))  # English keyboard requires English yes
+
+        self.assertTrue(is_click_yes("כן.", "he"))
+        self.assertTrue(is_click_yes("כן בבקשה", "he"))
+        self.assertFalse(is_click_yes("לא", "he"))
+        self.assertFalse(is_click_yes("הבא", "he"))
+        self.assertFalse(is_click_yes("yes", "he"))  # Hebrew keyboard requires Hebrew כן
+
+    def test_inspect_browser_links_extracts_visible_enabled_links_and_rejects_non_browser(self):
+        # 1) Non-browser window returns is_browser=False
+        win_np = El(50032, "notes.txt - Notepad", (0, 0, 1000, 700), hwnd=80)
+        inspector_np = WindowInspector(
+            backend=UiaBackend(client=FakeUia(None, win_np), module=FakeUiaModule),
+            foreground_info=lambda: (80, "Notepad", "notes.txt - Notepad", "notepad.exe"),
+            window_rect_of=lambda h: (0, 0, 1000, 700),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        res_np = inspector_np.inspect_browser_links()
+        self.assertIsNotNone(res_np)
+        self.assertFalse(res_np.is_browser)
+        self.assertEqual(res_np.links, [])
+
+        # 2) Chrome window extracts visible enabled links in order, skipping offscreen & empty links
+        win = El(50032, "Docs - Google Chrome", (0, 0, 1200, 900), hwnd=81)
+        doc = El(50030, "Docs", (0, 80, 1200, 880), parent=win)
+        l1 = El(50005, "Home", (50, 120, 140, 144), parent=doc)
+        l2 = El(50005, "Pricing", (160, 120, 260, 144), parent=doc)
+        l_off = El(50005, "Hidden Footer", (50, 1200, 200, 1224), parent=doc, offscreen=True)
+        l_empty = El(50005, "", (280, 120, 320, 144), parent=doc)
+        l3 = El(50005, "Contact Us", (340, 120, 460, 144), parent=doc)
+        doc.children = [l1, l2, l_off, l_empty, l3]
+        win.children = [doc]
+
+        inspector_br = WindowInspector(
+            backend=UiaBackend(client=FakeUia(None, win), module=FakeUiaModule),
+            foreground_info=lambda: (81, "Chrome_WidgetWin_1", "Docs - Google Chrome", "chrome.exe"),
+            window_rect_of=lambda h: (0, 0, 1200, 900),
+            monitors=lambda: [(0, 0, 1920, 1080)],
+        )
+        res_br = inspector_br.inspect_browser_links()
+        self.assertIsNotNone(res_br)
+        self.assertTrue(res_br.is_browser)
+        self.assertEqual([l.name for l in res_br.links], ["Home", "Pricing", "Contact Us"])
+
+    def _make_link_service(self, kb, browser_res, listen_side_effect, clicked_log):
+        engine = mock.MagicMock()
+        engine.is_speaking.return_value = False
+        engine.is_paused.return_value = False
+        engine.has_hebrew_voice.return_value = True
+        engine.is_hebrew.side_effect = lambda t: any("\u0590" <= c <= "\u05ff" for c in (t or ""))
+        spoken = []
+        engine.speak.side_effect = lambda t, **kw: spoken.append(t)
+        capturer = mock.MagicMock()
+        capturer.has_speakable_content.side_effect = lambda t: bool(t) and any(c.isalnum() for c in t)
+        inspector = mock.MagicMock()
+        inspector.inspect_browser_links.return_value = browser_res
+        listener = mock.MagicMock()
+        listener.is_available.return_value = True
+        listener.listen_once.side_effect = listen_side_effect
+        svc = ReadAloudService(
+            engine=engine,
+            capturer=capturer,
+            hotkey_mgr=mock.MagicMock(),
+            feedback_beeps=False,
+            keyboard_language_fn=lambda: kb,
+            window_inspector=inspector,
+            window_assistant=WindowAssistant(local_model_getter=lambda: None),
+            voice_listener=listener,
+            click_link_fn=lambda hwnd, link: clicked_log.append((hwnd, link.name, link.rect)) or True,
+        )
+        return svc, engine, spoken
+
+    def test_ctrl_alt_n_walks_links_english_waits_2s_and_clicks_on_yes(self):
+        links = [
+            WindowControl("link", "About", "top", (100, 100, 200, 124)),
+            WindowControl("link", "Pricing", "top", (220, 100, 320, 124)),
+            WindowControl("link", "Download", "top", (340, 100, 440, 124)),
+            WindowControl("link", "Support", "top", (460, 100, 560, 124)),
+        ]
+        res = BrowserLinksResult(hwnd=900, process_name="chrome.exe", app_name="Google Chrome", is_browser=True, links=links)
+        clicked = []
+        seen_kwargs = []
+        replies = [
+            ListenResult("timeout"),                    # link 1: silence for 2s -> continue
+            ListenResult("speech", text="no", language="en"),  # link 2: something else -> continue
+            ListenResult("speech", text="Yes.", language="en"),  # link 3: yes -> stop & click!
+        ]
+
+        def fake_listen(stop_event, hint_language="en", silence_timeout_s=2.0,
+                        on_speech_end=None, on_transcribe_empty=None,
+                        force_language=False, min_speech_s=None, end_silence_s=None):
+            seen_kwargs.append((hint_language, silence_timeout_s, force_language))
+            return replies.pop(0)
+
+        svc, engine, spoken = self._make_link_service("en", res, fake_listen, clicked)
+        svc.on_navigate_links_pressed()
+        svc._link_nav_thread.join(timeout=3.0)
+
+        self.assertFalse(svc.is_navigating_links())
+        self.assertEqual(
+            spoken,
+            [
+                f"About. {PROMPT_CLICK_LINK['en']}",
+                f"Pricing. {PROMPT_CLICK_LINK['en']}",
+                f"Download. {PROMPT_CLICK_LINK['en']}",
+            ],
+        )
+        # Stopped after link 3 ("Support" was NOT read) and clicked link 3!
+        self.assertEqual(clicked, [(900, "Download", (340, 100, 440, 124))])
+        self.assertEqual(seen_kwargs, [("en", LINK_CONFIRM_LISTEN_SECONDS, True)] * 3)
+        engine.say_notice.assert_not_called()
+
+    def test_ctrl_alt_n_walks_links_hebrew_prompt_and_clicks_on_ken(self):
+        links = [
+            WindowControl("link", "חדשות", "top", (100, 150, 200, 174)),
+            WindowControl("link", "ספורט", "top", (220, 150, 320, 174)),
+        ]
+        res = BrowserLinksResult(hwnd=901, process_name="msedge.exe", app_name="Microsoft Edge", is_browser=True, links=links)
+        clicked = []
+        seen_kwargs = []
+
+        def fake_listen(stop_event, hint_language="he", silence_timeout_s=2.0,
+                        on_speech_end=None, on_transcribe_empty=None,
+                        force_language=False, min_speech_s=None, end_silence_s=None):
+            seen_kwargs.append((hint_language, silence_timeout_s, force_language))
+            return ListenResult("speech", text="כן.", language="he")
+
+        svc, engine, spoken = self._make_link_service("he", res, fake_listen, clicked)
+        svc.on_navigate_links_pressed()
+        svc._link_nav_thread.join(timeout=3.0)
+
+        self.assertEqual(spoken, [f"חדשות. {PROMPT_CLICK_LINK['he']}"])
+        self.assertEqual(clicked, [(901, "חדשות", (100, 150, 200, 174))])
+        self.assertEqual(seen_kwargs, [("he", LINK_CONFIRM_LISTEN_SECONDS, True)])
+
+    def test_ctrl_alt_n_non_browser_empty_browser_and_end_of_list_notices(self):
+        # 1) Non-browser -> announces NOTICE_NOT_A_BROWSER
+        res_np = BrowserLinksResult(hwnd=902, process_name="notepad.exe", app_name="Notepad", is_browser=False, links=[])
+        svc_np, engine_np, _ = self._make_link_service("en", res_np, lambda *a, **kw: ListenResult("timeout"), [])
+        svc_np.on_navigate_links_pressed()
+        engine_np.say_notice.assert_called_once_with(NOTICE_NOT_A_BROWSER["en"])
+        self.assertFalse(svc_np.is_navigating_links())
+
+        # 2) Browser with no links -> announces NOTICE_NO_BROWSER_LINKS
+        res_empty = BrowserLinksResult(hwnd=903, process_name="chrome.exe", app_name="Google Chrome", is_browser=True, links=[])
+        svc_empty, engine_empty, _ = self._make_link_service("he", res_empty, lambda *a, **kw: ListenResult("timeout"), [])
+        svc_empty.on_navigate_links_pressed()
+        engine_empty.say_notice.assert_called_once_with(NOTICE_NO_BROWSER_LINKS["he"])
+
+        # 3) Reaching the end of the list without saying yes -> announces NOTICE_NO_MORE_LINKS
+        links = [WindowControl("link", "Only Link", "top", (10, 10, 90, 30))]
+        res_one = BrowserLinksResult(hwnd=904, process_name="chrome.exe", app_name="Google Chrome", is_browser=True, links=links)
+        clicked = []
+        svc_one, engine_one, spoken = self._make_link_service("en", res_one, lambda *a, **kw: ListenResult("timeout"), clicked)
+        svc_one.on_navigate_links_pressed()
+        svc_one._link_nav_thread.join(timeout=3.0)
+        self.assertEqual(spoken, [f"Only Link. {PROMPT_CLICK_LINK['en']}"])
+        self.assertEqual(clicked, [])
+        engine_one.say_notice.assert_called_once_with(NOTICE_NO_MORE_LINKS["en"])
+
+    def test_ctrl_alt_n_second_press_stops_navigation(self):
+        links = [
+            WindowControl("link", "First", "top", (10, 10, 90, 30)),
+            WindowControl("link", "Second", "top", (100, 10, 190, 30)),
+        ]
+        res = BrowserLinksResult(hwnd=905, process_name="chrome.exe", app_name="Google Chrome", is_browser=True, links=links)
+        entered = threading.Event()
+        clicked = []
+
+        def wait_stop(stop_event, **kw):
+            entered.set()
+            stop_event.wait(timeout=3.0)
+            return ListenResult("stopped")
+
+        svc, engine, spoken = self._make_link_service("en", res, wait_stop, clicked)
+        svc.on_navigate_links_pressed()
+        self.assertTrue(entered.wait(timeout=3.0))
+        self.assertTrue(svc.is_navigating_links())
+        # Second Ctrl+Alt+N stops navigation immediately
+        svc.on_navigate_links_pressed()
+        svc._link_nav_thread.join(timeout=3.0)
+        self.assertFalse(svc.is_navigating_links())
+        self.assertEqual(clicked, [])
+        self.assertEqual(len(spoken), 1)
 
 
 class TestVoiceComponentManifest(unittest.TestCase):

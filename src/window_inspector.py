@@ -82,6 +82,10 @@ FRIENDLY_APPS = {
     "chrome": "Google Chrome",
     "msedge": "Microsoft Edge",
     "firefox": "Firefox",
+    "brave": "Brave",
+    "opera": "Opera",
+    "vivaldi": "Vivaldi",
+    "arc": "Arc",
     "ms-teams": "Microsoft Teams",
     "teams": "Microsoft Teams",
     "slack": "Slack",
@@ -95,6 +99,28 @@ FRIENDLY_APPS = {
     "claude": "Claude",
     "antigravity": "Antigravity",
 }
+
+BROWSER_PROCESSES = frozenset({
+    "chrome",
+    "msedge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "arc",
+    "waterfox",
+    "floorp",
+    "zen",
+    "iexplore",
+})
+
+
+def is_browser_process(process_name: str) -> bool:
+    """True when ``process_name`` belongs to a desktop web browser."""
+    stem = (process_name or "").strip().lower()
+    if stem.endswith(".exe"):
+        stem = stem[:-4]
+    return stem in BROWSER_PROCESSES
 
 
 def friendly_app_name(process_name: str, title: str = "") -> str:
@@ -242,6 +268,17 @@ class WindowImage:
     position: str
     rect: Rect
     screen_image: ScreenImage
+
+
+@dataclass
+class BrowserLinksResult:
+    """Result of inspecting the focused window for clickable browser links (Ctrl+Alt+N)."""
+
+    hwnd: int
+    process_name: str
+    app_name: str
+    is_browser: bool
+    links: List[WindowControl] = field(default_factory=list)
 
 
 @dataclass
@@ -1218,6 +1255,126 @@ class WindowInspector:
                         break
 
         return regions, paragraphs, images, controls
+
+    def inspect_browser_links(self, retry_seconds: float = 1.2) -> Optional[BrowserLinksResult]:
+        """Inspect the currently focused window for all visible clickable links (Ctrl+Alt+N).
+        Returns a ``BrowserLinksResult`` (with ``is_browser=False`` if the foreground window is
+        not a web browser), or ``None`` if no foreground window exists."""
+        hwnd, _cls, title, proc = self._get_foreground()
+        if not hwnd:
+            return None
+        app_name = friendly_app_name(proc, title)
+        if not is_browser_process(proc):
+            return BrowserLinksResult(hwnd=hwnd, process_name=proc, app_name=app_name, is_browser=False, links=[])
+        if not self.available():
+            return BrowserLinksResult(hwnd=hwnd, process_name=proc, app_name=app_name, is_browser=True, links=[])
+
+        win_r = self._window_rect(hwnd) or (0, 0, 0, 0)
+        links = self._collect_browser_links_uia(hwnd, win_r)
+        # Chrome/Edge build their accessibility tree lazily on first UIA query; retry briefly if empty.
+        if not links and self._foreground_info is None and retry_seconds > 0:
+            deadline = time.monotonic() + retry_seconds
+            while not links and time.monotonic() < deadline:
+                time.sleep(0.2)
+                links = self._collect_browser_links_uia(hwnd, win_r)
+        return BrowserLinksResult(hwnd=hwnd, process_name=proc, app_name=app_name, is_browser=True, links=links)
+
+    def _collect_browser_links_uia(self, hwnd: int, win_r: Rect) -> List[WindowControl]:
+        try:
+            uia, _UIA = self.backend._client()
+            top = uia.ElementFromHandle(hwnd)
+            if not top:
+                return []
+            if width(win_r) == 0 or height(win_r) == 0:
+                try:
+                    win_r = self.backend._rect(top)
+                except Exception:
+                    pass
+            walker = uia.RawViewWalker
+        except Exception as e:
+            logging.debug(f"Browser link UIA init failed: {e!r}")
+            return []
+
+        links: List[WindowControl] = []
+        seen = set()
+
+        def accept_element(el) -> None:
+            try:
+                if bool(el.CurrentIsOffscreen):
+                    return
+                if not self._is_enabled(el):
+                    return
+                r = self.backend._rect(el)
+                if width(r) <= 2 or height(r) <= 2:
+                    return
+                # Keep only links whose center lies within the visible browser window
+                if width(win_r) > 0 and height(win_r) > 0:
+                    cx = (r[0] + r[2]) // 2
+                    cy = (r[1] + r[3]) // 2
+                    if not (win_r[0] <= cx <= win_r[2] and win_r[1] <= cy <= win_r[3]):
+                        return
+                name = self._clean(getattr(el, "CurrentName", "")) or self._first_child_label(el, walker)
+                if not name or not any(ch.isalnum() for ch in name):
+                    return
+                key = (name.lower(), r)
+                if key in seen:
+                    return
+                seen.add(key)
+                links.append(
+                    WindowControl(
+                        kind="link",
+                        name=name,
+                        position=spatial_position(r, win_r),
+                        rect=r,
+                        enabled=True,
+                    )
+                )
+            except Exception:
+                return
+
+        used_findall = False
+        if hasattr(uia, "CreatePropertyCondition") and hasattr(top, "FindAll"):
+            try:
+                cond = uia.CreatePropertyCondition(UIA_CONTROL_TYPE_PROP, UIA_HYPERLINK)
+                found = top.FindAll(UIA_TREE_SCOPE_SUBTREE, cond)
+                count = int(getattr(found, "Length", 0) or 0)
+                used_findall = True
+                for i in range(min(count, 2000)):
+                    accept_element(found.GetElement(i))
+            except Exception as e:
+                logging.debug(f"Browser link FindAll failed; falling back to tree walk: {e!r}")
+
+        if not used_findall and hasattr(walker, "GetFirstChildElement") and hasattr(walker, "GetNextSiblingElement"):
+            visited = 0
+
+            def walk(node, depth: int) -> None:
+                nonlocal visited
+                if depth > MAX_WALK_DEPTH or visited >= MAX_WALK_NODES * 2:
+                    return
+                try:
+                    child = walker.GetFirstChildElement(node)
+                except Exception:
+                    return
+                while child and visited < MAX_WALK_NODES * 2:
+                    visited += 1
+                    try:
+                        offscreen = bool(child.CurrentIsOffscreen)
+                        ctype = child.CurrentControlType
+                    except Exception:
+                        offscreen, ctype = False, 0
+                    if not offscreen:
+                        if ctype == UIA_HYPERLINK:
+                            accept_element(child)
+                        else:
+                            walk(child, depth + 1)
+                    try:
+                        child = walker.GetNextSiblingElement(child)
+                    except Exception:
+                        break
+
+            walk(top, 1)
+
+        return links
 
     def _supplement_controls_via_findall(
         self, top, win_r: Rect, uia, walker, UIA, controls: List[WindowControl]

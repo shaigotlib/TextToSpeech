@@ -44,6 +44,7 @@ HOTKEY_ID_TOGGLE_PASSTHROUGH = 1007  # Backward compatibility alias
 HOTKEY_ID_TRANSLATE = 1009
 HOTKEY_ID_DESCRIBE_WINDOW = 1011
 HOTKEY_ID_VOICE_LISTEN = 1012
+HOTKEY_ID_NAVIGATE_LINKS = 1013
 
 # Waiting at an image whose description is not ready yet (describing takes ~8-20 s on a CPU):
 # - while earlier text is still being read, wait silently (descriptions start at capture time);
@@ -77,6 +78,70 @@ NOTICE_OFFSCREEN = "Image off screen, skipped."
 NOTICE_SEVERAL_OFFSCREEN = "Some images are off screen and are skipped."
 # A Chrome/Edge page builds its accessibility tree on the first request: wait this long for it.
 SCREEN_LOOKUP_RETRY_SECONDS = 1.5
+LINK_CONFIRM_LISTEN_SECONDS = 2.0
+
+PROMPT_CLICK_LINK = {
+    LANG_EN: "Do you want me to click it?",
+    LANG_HE: "אתה רוצה שאקליק על הקישור?",
+}
+NOTICE_NOT_A_BROWSER = {
+    LANG_EN: "The focused window is not a browser.",
+    LANG_HE: "החלון הפעיל אינו דפדפן.",
+}
+NOTICE_NO_BROWSER_LINKS = {
+    LANG_EN: "There are no clickable links in this browser window.",
+    LANG_HE: "אין קישורים לחיצים בחלון הדפדפן הזה.",
+}
+NOTICE_NO_MORE_LINKS = {
+    LANG_EN: "No more clickable links.",
+    LANG_HE: "אין עוד קישורים לחיצים.",
+}
+
+_YES_EN_RE = re.compile(r"^(?:yes(?:\s+please)?|yeah|yep)$", re.I)
+_YES_HE_RE = re.compile(r"^כן(?:\s+בבקשה)?$", re.I)
+
+
+def is_click_yes(text: str, language: str) -> bool:
+    """True when ``text`` is an affirmative 'yes' (English) or 'כן' (Hebrew) for ``language``."""
+    cleaned = re.sub(r"[^\w\s\u0590-\u05ff]", " ", (text or "").strip())
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return False
+    if norm_lang(language) == LANG_HE:
+        return bool(_YES_HE_RE.match(cleaned))
+    return bool(_YES_EN_RE.match(cleaned))
+
+
+def _default_click_window_control(hwnd: int, ctrl) -> bool:
+    """Left-click the center of ``ctrl.rect`` inside browser window ``hwnd`` using Win32 API."""
+    import ctypes
+
+    rect = getattr(ctrl, "rect", None)
+    if not rect or len(rect) != 4:
+        return False
+    left, top, right, bottom = rect
+    if right <= left or bottom <= top:
+        return False
+    cx = (left + right) // 2
+    cy = (top + bottom) // 2
+    try:
+        user32 = ctypes.windll.user32
+        if hwnd:
+            try:
+                if user32.GetForegroundWindow() != hwnd:
+                    user32.SetForegroundWindow(hwnd)
+                    time.sleep(0.05)
+            except Exception:
+                pass
+        user32.SetCursorPos(int(cx), int(cy))
+        time.sleep(0.02)
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        time.sleep(0.03)
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        return True
+    except Exception as e:
+        logging.error(f"Ctrl+Alt+N: failed to click link at ({cx}, {cy}): {e!r}")
+        return False
 
 _SPOKEN_STOP_LISTENING_RE = re.compile(
     r"^(?:please\s+)?(?:stop|quit|exit|end)\s+listening[\s.!?]*$|"
@@ -129,6 +194,8 @@ class ReadAloudService:
         window_assistant=None,
         voice_listener=None,
         silence_timeout_s: Optional[float] = None,
+        click_link_fn: Optional[Callable[[int, object], bool]] = None,
+        link_confirm_timeout_s: float = LINK_CONFIRM_LISTEN_SECONDS,
     ):
         self.engine = engine or SpeechEngine()
         self.capturer = capturer or TextCapturer()
@@ -149,6 +216,12 @@ class ReadAloudService:
         self._listen_stop: Optional[threading.Event] = None
         self._listen_thread: Optional[threading.Thread] = None
         self._voice_answer_cancel: Optional[threading.Event] = None
+        self._click_link_fn = click_link_fn or _default_click_window_control
+        self._link_confirm_timeout_s = link_confirm_timeout_s
+        self._navigating_links = False
+        self._link_nav_lock = threading.Lock()
+        self._link_nav_stop: Optional[threading.Event] = None
+        self._link_nav_thread: Optional[threading.Thread] = None
         if self._clipboard_watcher is None and isinstance(self.capturer, TextCapturer):
             from src.clipboard_watch import ClipboardImageWatcher
 
@@ -181,6 +254,7 @@ class ReadAloudService:
             # Activate passthrough: release all shortcuts to the focused application
             self._passthrough_active = True
             self._stop_listening()
+            self._stop_link_navigation()
             self.stop_speech()
             self._disable_navigation_hotkeys()
             self._unregister_functional_hotkeys()
@@ -274,6 +348,14 @@ class ReadAloudService:
             callback=self.on_voice_listen_pressed,
         )
 
+        # 8. Ctrl + Alt + N : Walk clickable links in focused browser window & click on yes/כן
+        self.hotkey_mgr.add_hotkey(
+            hotkey_id=HOTKEY_ID_NAVIGATE_LINKS,
+            modifiers=MOD_CONTROL | MOD_ALT,
+            vk_code=ord("N"),
+            callback=self.on_navigate_links_pressed,
+        )
+
     def _unregister_functional_hotkeys(self) -> None:
         """Unregister functional shortcuts so the active app receives them."""
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_READ)
@@ -283,6 +365,7 @@ class ReadAloudService:
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_TRANSLATE)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_DESCRIBE_WINDOW)
         self.hotkey_mgr.remove_hotkey(HOTKEY_ID_VOICE_LISTEN)
+        self.hotkey_mgr.remove_hotkey(HOTKEY_ID_NAVIGATE_LINKS)
 
     def _enable_navigation_hotkeys(self) -> None:
         """Dynamically register Ctrl+Alt+Left and Ctrl+Alt+Right arrow hotkeys while reading."""
@@ -327,6 +410,7 @@ class ReadAloudService:
         """Triggered whenever the user presses Ctrl+Alt+R globally."""
         logging.info("Hotkey Ctrl+Alt+R triggered.")
         self._cancel_pending_voice_answer()
+        self._stop_link_navigation()
 
         # 1. If actively speaking, pressing hotkey toggles and cancels speech immediately
         if self.engine.is_speaking():
@@ -878,6 +962,8 @@ class ReadAloudService:
             return
         if self._listening:
             self._stop_listening()
+        if self._navigating_links:
+            self._stop_link_navigation()
         if kb_lang == LANG_HE and not self.engine.has_hebrew_voice():
             self.engine.say_notice(NOTICE_NO_HEBREW_VOICE)
             return
@@ -954,6 +1040,8 @@ class ReadAloudService:
             self._stop_listening()
             self.engine.say_notice(NOTICE_STOP_LISTENING[notice_lang])
             return
+        if self._navigating_links:
+            self._stop_link_navigation()
 
         if not self.voice_listener.is_available():
             logging.warning("Ctrl+Alt+L: voice-commands component is not installed.")
@@ -1171,6 +1259,186 @@ class ReadAloudService:
                     self._listen_stop = None
                     self._voice_answer_cancel = None
 
+    # ------------------------------------------------------------------ browser link navigator (Ctrl+Alt+N)
+    def is_navigating_links(self) -> bool:
+        return self._navigating_links
+
+    def _stop_link_navigation(self) -> None:
+        with self._link_nav_lock:
+            ev = self._link_nav_stop
+            was_active = self._navigating_links
+            self._navigating_links = False
+            self._link_nav_stop = None
+        if ev is not None:
+            ev.set()
+        if was_active:
+            cue = getattr(self.engine, "cue", None)
+            stop_cue = getattr(cue, "stop", None)
+            if callable(stop_cue):
+                try:
+                    stop_cue(ev)
+                except Exception:
+                    pass
+            self.engine.stop()
+            logging.info("Ctrl+Alt+N: browser link navigation stopped.")
+
+    def _listen_for_link_confirm(
+        self,
+        stop_event: threading.Event,
+        language: str,
+        on_speech_end: Callable[[], None],
+        on_transcribe_empty: Callable[[], None],
+    ):
+        fn = self.voice_listener.listen_once
+        target = getattr(fn, "side_effect", None)
+        inspect_fn = target if callable(target) else fn
+        try:
+            params = inspect.signature(inspect_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kwargs = {
+            "hint_language": language,
+            "silence_timeout_s": self._link_confirm_timeout_s,
+        }
+        if has_varkw or "on_speech_end" in params:
+            kwargs["on_speech_end"] = on_speech_end
+        if has_varkw or "on_transcribe_empty" in params:
+            kwargs["on_transcribe_empty"] = on_transcribe_empty
+        if has_varkw or "force_language" in params:
+            kwargs["force_language"] = True
+        if has_varkw or "min_speech_s" in params:
+            kwargs["min_speech_s"] = 0.15
+        if has_varkw or "end_silence_s" in params:
+            kwargs["end_silence_s"] = 0.65
+        return fn(stop_event, **kwargs)
+
+    def on_navigate_links_pressed(self) -> None:
+        """Triggered by Ctrl+Alt+N: walk clickable links in the focused browser window one by one,
+        asking after each link whether to click it and clicking on 'yes' (EN) / 'כן' (HE)."""
+        kb_lang = norm_lang(self._keyboard_language())
+        notice_lang = self._notice_lang(kb_lang)
+        logging.info(f"Hotkey Ctrl+Alt+N triggered (navigating={self._navigating_links}, keyboard={kb_lang}).")
+        from src.window_assistant import NOTICE_VOICE_NOT_INSTALLED
+
+        if self._navigating_links:
+            self._stop_link_navigation()
+            return
+
+        if self._listening:
+            self._stop_listening()
+
+        if not self.voice_listener.is_available():
+            logging.warning("Ctrl+Alt+N: voice-commands component is not installed.")
+            self.engine.say_notice(NOTICE_VOICE_NOT_INSTALLED[notice_lang])
+            return
+
+        if self.engine.is_speaking():
+            self.engine.stop()
+
+        inspect_token = object()
+        cue = getattr(self.engine, "cue", None)
+        start_cue = getattr(cue, "start", None)
+        stop_cue = getattr(cue, "stop", None)
+        if callable(start_cue):
+            try:
+                start_cue(inspect_token)
+            except Exception:
+                pass
+        try:
+            res = self.window_inspector.inspect_browser_links()
+        finally:
+            if callable(stop_cue):
+                try:
+                    stop_cue(inspect_token)
+                except Exception:
+                    pass
+
+        if res is None or not res.is_browser:
+            logging.info("Ctrl+Alt+N: focused window is not a browser.")
+            self.engine.say_notice(NOTICE_NOT_A_BROWSER[notice_lang])
+            return
+
+        if not res.links:
+            logging.info(f"Ctrl+Alt+N: no clickable links found in {res.app_name}.")
+            self.engine.say_notice(NOTICE_NO_BROWSER_LINKS[notice_lang])
+            return
+
+        logging.info(f"Ctrl+Alt+N: found {len(res.links)} clickable link(s) in {res.app_name}; starting link walk.")
+        stop_event = threading.Event()
+        with self._link_nav_lock:
+            self._navigating_links = True
+            self._link_nav_stop = stop_event
+        worker = threading.Thread(
+            target=self._navigate_links_loop,
+            args=(res.hwnd, list(res.links), kb_lang, stop_event),
+            daemon=True,
+            name="LinkNavigatorLoop",
+        )
+        self._link_nav_thread = worker
+        worker.start()
+
+    def _navigate_links_loop(self, hwnd: int, links: List, initial_lang: str, stop_event: threading.Event) -> None:
+        cue = getattr(self.engine, "cue", None)
+
+        def cue_start() -> None:
+            fn = getattr(cue, "start", None)
+            if callable(fn):
+                try:
+                    fn(stop_event)
+                except Exception:
+                    pass
+
+        def cue_stop() -> None:
+            fn = getattr(cue, "stop", None)
+            if callable(fn):
+                try:
+                    fn(stop_event)
+                except Exception:
+                    pass
+
+        clicked = False
+        try:
+            for idx, link in enumerate(links, 1):
+                if stop_event.is_set():
+                    break
+                kb_lang = norm_lang(self._keyboard_language()) or initial_lang
+                prompt_lang = self._notice_lang(kb_lang)
+                prompt = PROMPT_CLICK_LINK[prompt_lang]
+                utterance = f"{link.name}. {prompt}"
+                logging.info(f"Ctrl+Alt+N: link {idx}/{len(links)} ({prompt_lang}): {link.name!r}")
+                self._read_text(utterance, play_cue=False)
+                self._wait_speech_finish(stop_event)
+                if stop_event.is_set():
+                    break
+
+                res = self._listen_for_link_confirm(
+                    stop_event, prompt_lang, on_speech_end=cue_start, on_transcribe_empty=cue_stop
+                )
+                cue_stop()
+                if stop_event.is_set() or res.status == "stopped":
+                    break
+                if res.status == "error":
+                    logging.error(f"Ctrl+Alt+N: listening error: {res.error}")
+                    break
+                if res.status == "speech" and is_click_yes(res.text, prompt_lang):
+                    logging.info(f"Ctrl+Alt+N: confirmed ({res.text!r}) -> clicking link {link.name!r} at {link.rect}.")
+                    clicked = True
+                    self._click_link_fn(hwnd, link)
+                    break
+
+            if not clicked and not stop_event.is_set():
+                end_lang = self._notice_lang(norm_lang(self._keyboard_language()) or initial_lang)
+                self.engine.say_notice(NOTICE_NO_MORE_LINKS[end_lang])
+        except Exception as e:
+            logging.error(f"Ctrl+Alt+N link navigator loop failed: {e!r}")
+        finally:
+            cue_stop()
+            with self._link_nav_lock:
+                if self._link_nav_stop is stop_event:
+                    self._navigating_links = False
+                    self._link_nav_stop = None
+
     def on_translate_pressed(self) -> None:
         """Triggered by Ctrl+Alt+T: translate the selection into the current keyboard language
         and read it. Text already in that language is read as-is. Like Ctrl+Alt+R it toggles:
@@ -1180,6 +1448,7 @@ class ReadAloudService:
         kb_lang = self._keyboard_language()
         logging.info(f"Hotkey Ctrl+Alt+T triggered (keyboard language: {kb_lang}).")
         self._cancel_pending_voice_answer()
+        self._stop_link_navigation()
         if self.engine.is_speaking():
             # Same as Ctrl+Alt+R: stopping cancels the stream, so a running translation or
             # description and the waiting cue end at once and nothing is spoken later.
@@ -1406,7 +1675,7 @@ class ReadAloudService:
         self._active = True
         self._passthrough_active = False
         logging.info(
-            "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+D, Ctrl+Alt+L, "
+            "ReadAloudService started with hotkeys: Ctrl+Alt+R, Ctrl+Alt+T, Ctrl+Alt+D, Ctrl+Alt+L, Ctrl+Alt+N, "
             "Ctrl+Alt+Space, Ctrl+Alt+Up, Ctrl+Alt+Down, and Ctrl+Alt+\\ (Passthrough Toggle)."
         )
 
@@ -1417,6 +1686,7 @@ class ReadAloudService:
         self._active = False
         self._passthrough_active = False
         self._stop_listening()
+        self._stop_link_navigation()
         self._debouncer.cancel()
         self._disable_navigation_hotkeys()
         self.hotkey_mgr.stop()

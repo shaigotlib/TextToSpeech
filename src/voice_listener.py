@@ -459,8 +459,10 @@ class WhisperTranscriber:
                 self._model = None
                 logging.info("Offline Whisper STT unloaded to free memory.")
 
-    def transcribe(self, audio: np.ndarray, hint_language: str = "en") -> Tuple[str, str]:
-        """Transcribe 16 kHz mono float32 ``audio`` -> ``(text, detected_lang)`` ('en' or 'he')."""
+    def transcribe(self, audio: np.ndarray, hint_language: str = "en", force_language: bool = False) -> Tuple[str, str]:
+        """Transcribe 16 kHz mono float32 ``audio`` -> ``(text, detected_lang)`` ('en' or 'he').
+        When ``force_language=True``, decodes directly in ``hint_language`` without auto-detection
+        (faster and far more reliable for single-word confirmations like 'yes' / 'כן')."""
         with self._lock:
             self._cancel_idle()
             try:
@@ -475,16 +477,17 @@ class WhisperTranscriber:
 
                 # Restrict auto-detection to Hebrew vs English (prevents false Arabic/Russian guesses)
                 lang = "he" if hint_language == "he" else "en"
-                try:
-                    det = self._model.detect_language(encoded)
-                    if det and det[0]:
-                        probs = {tok: p for tok, p in det[0]}
-                        p_he = probs.get("<|he|>", 0.0)
-                        p_en = probs.get("<|en|>", 0.0)
-                        if p_he > 0 or p_en > 0:
-                            lang = "he" if p_he > p_en else "en"
-                except Exception as e:
-                    logging.debug(f"Whisper language detection skipped: {e!r}")
+                if not force_language:
+                    try:
+                        det = self._model.detect_language(encoded)
+                        if det and det[0]:
+                            probs = {tok: p for tok, p in det[0]}
+                            p_he = probs.get("<|he|>", 0.0)
+                            p_en = probs.get("<|en|>", 0.0)
+                            if p_he > 0 or p_en > 0:
+                                lang = "he" if p_he > p_en else "en"
+                    except Exception as e:
+                        logging.debug(f"Whisper language detection skipped: {e!r}")
 
                 lang_id = self._he_id if lang == "he" else self._en_id
                 prompt = [self._sot, lang_id, self._transcribe_id, self._notimestamps_id]
@@ -563,6 +566,9 @@ class VoiceListener:
         on_transcribe_empty: Optional[Callable[[], None]] = None,
         is_tts_speaking: Optional[Callable[[], bool]] = None,
         on_barge_in: Optional[Callable[[], None]] = None,
+        force_language: bool = False,
+        min_speech_s: Optional[float] = None,
+        end_silence_s: Optional[float] = None,
     ) -> ListenResult:
         """Record one spoken utterance from the mic and transcribe it.
         When ``is_tts_speaking`` is provided and returns True, listens for sustained voice barge-in
@@ -570,6 +576,8 @@ class VoiceListener:
         TTS finishes. Returns ``status="timeout"`` if silent for ``silence_timeout_s`` (default 30 s),
         or ``status="stopped"`` if ``stop_event`` is set."""
         timeout_s = self.silence_timeout_s if silence_timeout_s is None else silence_timeout_s
+        min_sp = self.min_speech_s if min_speech_s is None else min_speech_s
+        end_sil = self.end_silence_s if end_silence_s is None else end_silence_s
         try:
             with self._mic_factory() as mic:
                 return self._capture_and_transcribe(
@@ -578,6 +586,9 @@ class VoiceListener:
                     on_transcribe_empty=on_transcribe_empty,
                     is_tts_speaking=is_tts_speaking,
                     on_barge_in=on_barge_in,
+                    force_language=force_language,
+                    min_speech_s=min_sp,
+                    end_silence_s=end_sil,
                 )
         except Exception as e:
             logging.error(f"Microphone capture failed: {e!r}")
@@ -593,7 +604,12 @@ class VoiceListener:
         on_transcribe_empty: Optional[Callable[[], None]] = None,
         is_tts_speaking: Optional[Callable[[], bool]] = None,
         on_barge_in: Optional[Callable[[], None]] = None,
+        force_language: bool = False,
+        min_speech_s: Optional[float] = None,
+        end_silence_s: Optional[float] = None,
     ) -> ListenResult:
+        min_sp = self.min_speech_s if min_speech_s is None else min_speech_s
+        end_sil = self.end_silence_s if end_silence_s is None else end_silence_s
         t_start = self._clock()
         pre_roll = collections.deque(maxlen=4)  # ~400 ms pre-roll so the first syllable is kept
         noise_samples: collections.deque = collections.deque(maxlen=10)
@@ -692,10 +708,10 @@ class VoiceListener:
                 speech_dur = now - speech_started_at
                 quiet_dur = now - last_voice_at
                 voiced_s = voiced_frames * frame_s
-                if quiet_dur >= self.end_silence_s or speech_dur >= self.max_utterance_s:
-                    if voiced_s < self.min_speech_s:
+                if quiet_dur >= end_sil or speech_dur >= self.max_utterance_s:
+                    if voiced_s < min_sp:
                         # Too brief (e.g. a click/cough/tap): discard and keep waiting for real speech
-                        logging.debug(f"Voice VAD discarded brief sound ({voiced_s:.2f}s voiced < {self.min_speech_s:.2f}s).")
+                        logging.debug(f"Voice VAD discarded brief sound ({voiced_s:.2f}s voiced < {min_sp:.2f}s).")
                         speaking = False
                         speech_chunks = []
                         voiced_frames = 0
@@ -709,7 +725,15 @@ class VoiceListener:
                             on_speech_end()
                         except Exception:
                             pass
-                    text, lang = self.transcriber.transcribe(audio, hint_language=hint_language)
+                    if force_language:
+                        try:
+                            text, lang = self.transcriber.transcribe(
+                                audio, hint_language=hint_language, force_language=True
+                            )
+                        except TypeError:
+                            text, lang = self.transcriber.transcribe(audio, hint_language=hint_language)
+                    else:
+                        text, lang = self.transcriber.transcribe(audio, hint_language=hint_language)
                     if text and any(ch.isalnum() for ch in text) and not is_whisper_hallucination(text):
                         return ListenResult("speech", text=text, language=lang)
                     if callable(on_transcribe_empty):

@@ -23,6 +23,7 @@ from src.hotkey_manager import (
     HotkeyManager,
     MOD_CONTROL,
     MOD_ALT,
+    MOD_SHIFT,
     VK_SPACE,
     VK_UP,
     VK_DOWN,
@@ -45,6 +46,9 @@ HOTKEY_ID_TRANSLATE = 1009
 HOTKEY_ID_DESCRIBE_WINDOW = 1011
 HOTKEY_ID_VOICE_LISTEN = 1012
 HOTKEY_ID_NAVIGATE_LINKS = 1013
+HOTKEY_ID_LINK_YES_LOWER = 1014
+HOTKEY_ID_LINK_YES_UPPER = 1015
+HOTKEY_ID_LINK_YES_HE = 1016
 
 # Waiting at an image whose description is not ready yet (describing takes ~8-20 s on a CPU):
 # - while earlier text is still being read, wait silently (descriptions start at capture time);
@@ -204,6 +208,7 @@ class ReadAloudService:
         silence_timeout_s: Optional[float] = None,
         click_link_fn: Optional[Callable[[int, object], bool]] = None,
         link_confirm_timeout_s: float = LINK_CONFIRM_LISTEN_SECONDS,
+        doc_clear_delay: float = 1.0,
     ):
         self.engine = engine or SpeechEngine()
         self.capturer = capturer or TextCapturer()
@@ -226,9 +231,16 @@ class ReadAloudService:
         self._voice_answer_cancel: Optional[threading.Event] = None
         self._click_link_fn = click_link_fn or _default_click_window_control
         self._link_confirm_timeout_s = link_confirm_timeout_s
+        self._doc_clear_delay = doc_clear_delay
+        self._doc_lock = threading.Lock()
+        self._doc_gen = 0
         self._navigating_links = False
         self._link_nav_lock = threading.Lock()
         self._link_nav_stop: Optional[threading.Event] = None
+        self._link_step_stop: Optional[threading.Event] = None
+        self._link_pending_cmd: Optional[str] = None
+        self._link_yes_hooked = False
+        self._link_yes_he_hooked = False
         self._link_nav_thread: Optional[threading.Thread] = None
         if self._clipboard_watcher is None and isinstance(self.capturer, TextCapturer):
             from src.clipboard_watch import ClipboardImageWatcher
@@ -407,8 +419,63 @@ class ReadAloudService:
         """Explicitly release navigation arrow shortcuts and clear active document."""
         self._debouncer.cancel()
         self._disable_navigation_hotkeys()
-        self._current_doc = None
+        with self._doc_lock:
+            self._doc_gen += 1
+            self._current_doc = None
         logging.info("Navigation released and document cleared by user.")
+
+    def _set_current_doc(self, doc: Optional[TextDocument], arm_cleanup: bool = True) -> None:
+        """Store the active read document and schedule automatic cache cleanup 1 second after
+        speech completes so the utility is cleanly ready for new instructions."""
+        with self._doc_lock:
+            self._doc_gen += 1
+            gen = self._doc_gen
+            self._current_doc = doc
+        if doc is not None and arm_cleanup and self._doc_clear_delay > 0:
+            threading.Thread(
+                target=self._watch_doc_cleanup,
+                args=(gen, doc),
+                daemon=True,
+                name="DocCacheCleanup",
+            ).start()
+
+    def _watch_doc_cleanup(self, gen: int, doc: TextDocument) -> None:
+        # Give async SAPI5 / ClipPlayer a brief beat to flip is_speaking() to True on real engine
+        if isinstance(self.engine, SpeechEngine):
+            deadline = time.monotonic() + 0.25
+            while time.monotonic() < deadline:
+                with self._doc_lock:
+                    if self._doc_gen != gen:
+                        return
+                if self.engine.is_speaking():
+                    break
+                time.sleep(0.02)
+
+        idle_since: Optional[float] = None
+        while True:
+            with self._doc_lock:
+                if self._doc_gen != gen or self._current_doc is not doc:
+                    return
+            try:
+                busy = bool(self.engine.is_speaking() or self.engine.is_paused() or self._navigating_links)
+            except Exception:
+                busy = False
+            if busy:
+                idle_since = None
+            else:
+                now = time.monotonic()
+                if idle_since is None:
+                    idle_since = now
+                elif now - idle_since >= self._doc_clear_delay:
+                    with self._doc_lock:
+                        if self._doc_gen != gen or self._current_doc is not doc:
+                            return
+                        self._current_doc = None
+                    if not self._navigating_links:
+                        self._disable_navigation_hotkeys()
+                    logging.info(f"Read finished; cleared cached document after {self._doc_clear_delay:.1f}s idle.")
+                    return
+            time.sleep(0.05)
 
     def get_current_doc(self) -> Optional[TextDocument]:
         """Return the currently captured TextDocument if any."""
@@ -453,6 +520,7 @@ class ReadAloudService:
                 self._enable_navigation_hotkeys()
                 current_idx = self.engine.get_current_word_index(self._current_doc)
                 self.engine.seek_and_play(self._current_doc, current_idx)
+                self._set_current_doc(self._current_doc)
             elif self.feedback_beeps:
                 try:
                     winsound.MessageBeep(winsound.MB_ICONASTERISK)
@@ -467,14 +535,15 @@ class ReadAloudService:
             return True
         return False
 
-    def _read_text(self, text: str, play_cue: bool = True) -> None:
+    def _read_text(self, text: str, play_cue: bool = True, cache_doc: bool = True) -> None:
         if self.engine.is_hebrew(text) and not self.engine.has_hebrew_voice():
             logging.warning("Hebrew text selected but no Hebrew voice is available.")
             self.engine.say_notice(NOTICE_NO_HEBREW_VOICE)
             return
         logging.info(f"Speaking captured text ({len(text)} chars): {text[:60]!r}")
-        self._current_doc = TextDocument(text)
-        self._enable_navigation_hotkeys()
+        if cache_doc:
+            self._set_current_doc(TextDocument(text))
+            self._enable_navigation_hotkeys()
         if not play_cue and isinstance(self.engine, SpeechEngine):
             self.engine.speak(text, async_mode=True, play_cue=False)
         else:
@@ -859,6 +928,8 @@ class ReadAloudService:
                     self._current_doc = TextDocument(stream.text)
         finally:
             stream.finish()
+            if self._current_doc is not None and not stream.cancelled:
+                self._set_current_doc(self._current_doc)
             for fut in jobs.values():
                 fut.cancel()  # also stops a description that is still running
 
@@ -888,6 +959,8 @@ class ReadAloudService:
                 self._current_doc = TextDocument(stream.text)
         finally:
             stream.finish()
+            if self._current_doc is not None and not stream.cancelled:
+                self._set_current_doc(self._current_doc)
             if future is not None:
                 future.cancel()
 
@@ -998,6 +1071,8 @@ class ReadAloudService:
             logging.error(f"Ctrl+Alt+D: window description failed: {e!r}")
         finally:
             stream.finish()
+            if self._current_doc is not None and not stream.cancelled:
+                self._set_current_doc(self._current_doc)
 
     def _notice_lang(self, lang: str) -> str:
         """Return 'he' only if Hebrew voice is available; otherwise 'en'."""
@@ -1271,14 +1346,81 @@ class ReadAloudService:
     def is_navigating_links(self) -> bool:
         return self._navigating_links
 
+    def _enable_link_confirm_hotkeys(self, include_hebrew_key: bool = False) -> None:
+        """Temporarily bind 'y', 'Y' (Shift+Y), and Hebrew 'כ' (physical 'F' key) while Ctrl+Alt+N
+        is walking browser links so pressing any of them immediately clicks the current link."""
+        if not self._link_yes_hooked:
+            self.hotkey_mgr.add_hotkey(
+                hotkey_id=HOTKEY_ID_LINK_YES_LOWER,
+                modifiers=0,
+                vk_code=ord("Y"),
+                callback=self.on_link_confirm_yes_pressed,
+            )
+            self.hotkey_mgr.add_hotkey(
+                hotkey_id=HOTKEY_ID_LINK_YES_UPPER,
+                modifiers=MOD_SHIFT,
+                vk_code=ord("Y"),
+                callback=self.on_link_confirm_yes_pressed,
+            )
+            self._link_yes_hooked = True
+        if include_hebrew_key and not self._link_yes_he_hooked:
+            # On the standard Israeli Hebrew keyboard layout, 'כ' is on physical key 'F' (0x46).
+            self.hotkey_mgr.add_hotkey(
+                hotkey_id=HOTKEY_ID_LINK_YES_HE,
+                modifiers=0,
+                vk_code=ord("F"),
+                callback=self.on_link_confirm_he_key_pressed,
+            )
+            self._link_yes_he_hooked = True
+        elif not include_hebrew_key and self._link_yes_he_hooked:
+            self.hotkey_mgr.remove_hotkey(HOTKEY_ID_LINK_YES_HE)
+            self._link_yes_he_hooked = False
+
+    def _disable_link_confirm_hotkeys(self) -> None:
+        if self._link_yes_hooked:
+            self.hotkey_mgr.remove_hotkey(HOTKEY_ID_LINK_YES_LOWER)
+            self.hotkey_mgr.remove_hotkey(HOTKEY_ID_LINK_YES_UPPER)
+            self._link_yes_hooked = False
+        if self._link_yes_he_hooked:
+            self.hotkey_mgr.remove_hotkey(HOTKEY_ID_LINK_YES_HE)
+            self._link_yes_he_hooked = False
+
+    def _trigger_link_nav_cmd(self, cmd: str) -> bool:
+        """Deliver 'confirm', 'prev', or 'next' immediately to an active Ctrl+Alt+N session."""
+        with self._link_nav_lock:
+            if not self._navigating_links:
+                return False
+            self._link_pending_cmd = cmd
+            step_ev = self._link_step_stop
+        if step_ev is not None:
+            step_ev.set()
+        self.engine.stop()
+        return True
+
+    def on_link_confirm_yes_pressed(self) -> None:
+        """Pressed 'y' or 'Y' while walking browser links -> immediately click current link."""
+        if self._trigger_link_nav_cmd("confirm"):
+            logging.info("Ctrl+Alt+N: keyboard confirmation ('y'/'Y') pressed.")
+
+    def on_link_confirm_he_key_pressed(self) -> None:
+        """Pressed 'כ' (physical F on Hebrew layout) while walking browser links -> click link."""
+        if norm_lang(self._keyboard_language()) == LANG_HE and self._trigger_link_nav_cmd("confirm"):
+            logging.info("Ctrl+Alt+N: keyboard confirmation ('כ') pressed.")
+
     def _stop_link_navigation(self) -> None:
         with self._link_nav_lock:
             ev = self._link_nav_stop
+            step_ev = self._link_step_stop
             was_active = self._navigating_links
             self._navigating_links = False
             self._link_nav_stop = None
+            self._link_step_stop = None
+            self._link_pending_cmd = None
+        if step_ev is not None:
+            step_ev.set()
         if ev is not None:
             ev.set()
+        self._disable_link_confirm_hotkeys()
         if was_active:
             cue = getattr(self.engine, "cue", None)
             stop_cue = getattr(cue, "stop", None)
@@ -1288,6 +1430,8 @@ class ReadAloudService:
                 except Exception:
                     pass
             self.engine.stop()
+            if self._current_doc is None:
+                self._disable_navigation_hotkeys()
             logging.info("Ctrl+Alt+N: browser link navigation stopped.")
 
     def _listen_for_link_confirm(
@@ -1296,6 +1440,7 @@ class ReadAloudService:
         language: str,
         on_speech_end: Callable[[], None],
         on_transcribe_empty: Callable[[], None],
+        mic=None,
     ):
         fn = self.voice_listener.listen_once
         target = getattr(fn, "side_effect", None)
@@ -1318,12 +1463,55 @@ class ReadAloudService:
         if has_varkw or "min_speech_s" in params:
             kwargs["min_speech_s"] = 0.10
         if has_varkw or "end_silence_s" in params:
-            kwargs["end_silence_s"] = 0.45
+            kwargs["end_silence_s"] = 0.40
+        if (has_varkw or "min_rms" in params) and mic is not None:
+            kwargs["min_rms"] = 0.004
+        if (has_varkw or "mic" in params) and mic is not None:
+            kwargs["mic"] = mic
         return fn(stop_event, **kwargs)
 
+    def _activate_browser_link(self, hwnd: int, link) -> None:
+        """Emulate clicking ``link`` in browser ``hwnd`` (UIA InvokePattern first, DPI-aware mouse fallback)."""
+        invoked = False
+        if self._click_link_fn is _default_click_window_control:
+            inv_fn = getattr(self.window_inspector, "invoke_browser_link", None)
+            if callable(inv_fn):
+                try:
+                    invoked = bool(inv_fn(hwnd, link))
+                except Exception as e:
+                    logging.debug(f"Ctrl+Alt+N: UIA invoke raised {e!r}; falling back to mouse click.")
+        if not invoked:
+            self._click_link_fn(hwnd, link)
+
+    def _drain_mic_while_speaking(self, mic, step_stop: threading.Event, tail_s: float = 0.04) -> None:
+        """Keep draining frames from an already-open mic while TTS speaks so zero stale audio sits
+        in the Win32 waveIn buffers and single-word 'yes'/'כן' is captured with zero open delay."""
+        if mic is None:
+            self._wait_speech_finish(step_stop, tail_s=tail_s)
+            return
+        saw_speaking = False
+        if isinstance(self.engine, SpeechEngine) and not self.engine.is_speaking():
+            start_deadline = time.monotonic() + 0.2
+            while not step_stop.is_set() and time.monotonic() < start_deadline:
+                if self.engine.is_speaking():
+                    saw_speaking = True
+                    break
+                time.sleep(0.02)
+        deadline = time.monotonic() + 120.0
+        while not step_stop.is_set() and time.monotonic() < deadline:
+            if not self.engine.is_speaking():
+                break
+            saw_speaking = True
+            try:
+                mic.read_chunk(step_stop)
+            except Exception:
+                time.sleep(0.05)
+        if saw_speaking and tail_s > 0 and not step_stop.is_set():
+            step_stop.wait(tail_s)
+
     def on_navigate_links_pressed(self) -> None:
-        """Triggered by Ctrl+Alt+N: walk clickable links in the focused browser window one by one,
-        asking after each link whether to click it and clicking on 'yes' (EN) / 'כן' (HE)."""
+        """Triggered by Ctrl+Alt+N: walk clickable URI links in the focused browser window one by one,
+        supporting voice ('yes'/'כן'), keyboard ('y'/'Y'/'כ'), and Ctrl+Alt+Left/Right link navigation."""
         kb_lang = norm_lang(self._keyboard_language())
         notice_lang = self._notice_lang(kb_lang)
         logging.info(f"Hotkey Ctrl+Alt+N triggered (navigating={self._navigating_links}, keyboard={kb_lang}).")
@@ -1377,6 +1565,10 @@ class ReadAloudService:
         with self._link_nav_lock:
             self._navigating_links = True
             self._link_nav_stop = stop_event
+            self._link_step_stop = None
+            self._link_pending_cmd = None
+        self._enable_navigation_hotkeys()
+        self._enable_link_confirm_hotkeys(include_hebrew_key=(kb_lang == LANG_HE))
         worker = threading.Thread(
             target=self._navigate_links_loop,
             args=(res.hwnd, list(res.links), kb_lang, stop_event),
@@ -1405,46 +1597,92 @@ class ReadAloudService:
                 except Exception:
                     pass
 
+        def consume_cmd() -> Optional[str]:
+            with self._link_nav_lock:
+                cmd = self._link_pending_cmd
+                self._link_pending_cmd = None
+                return cmd
+
+        # Keep one mic stream open across all links (when real VoiceListener) so there is zero
+        # waveInOpen latency right after "Do you want me to click it?" finishes.
+        mic_ctx = None
+        mic = None
+        open_mic_fn = getattr(self.voice_listener, "open_mic", None)
+        if callable(open_mic_fn) and not getattr(self.voice_listener.listen_once, "side_effect", None):
+            try:
+                mic_ctx = open_mic_fn()
+                mic = mic_ctx.__enter__()
+            except Exception as e:
+                logging.debug(f"Ctrl+Alt+N: persistent mic open failed; using per-link mic: {e!r}")
+                mic_ctx = None
+                mic = None
+
         clicked = False
+        idx = 0
         try:
-            for idx, link in enumerate(links, 1):
-                if stop_event.is_set():
-                    break
+            while 0 <= idx < len(links) and not stop_event.is_set():
+                link = links[idx]
+                step_stop = threading.Event()
+                with self._link_nav_lock:
+                    if stop_event.is_set():
+                        break
+                    self._link_step_stop = step_stop
+                    self._link_pending_cmd = None
+
                 kb_lang = norm_lang(self._keyboard_language()) or initial_lang
                 prompt_lang = self._notice_lang(kb_lang)
+                self._enable_link_confirm_hotkeys(include_hebrew_key=(kb_lang == LANG_HE))
                 prompt = PROMPT_CLICK_LINK[prompt_lang]
                 utterance = f"{link.name}. {prompt}"
-                logging.info(f"Ctrl+Alt+N: link {idx}/{len(links)} ({prompt_lang}): {link.name!r}")
-                self._read_text(utterance, play_cue=False)
-                self._wait_speech_finish(stop_event, tail_s=0.05)
+                logging.info(f"Ctrl+Alt+N: link {idx + 1}/{len(links)} ({prompt_lang}): {link.name!r}")
+                self._read_text(utterance, play_cue=False, cache_doc=False)
+                self._drain_mic_while_speaking(mic, step_stop, tail_s=0.04)
+
+                cmd = consume_cmd()
                 if stop_event.is_set():
                     break
+                if cmd == "confirm":
+                    logging.info(f"Ctrl+Alt+N: key confirmed -> clicking link {link.name!r} at {link.rect}.")
+                    clicked = True
+                    self._activate_browser_link(hwnd, link)
+                    break
+                if cmd == "prev":
+                    idx = max(0, idx - 1)
+                    continue
+                if cmd == "next":
+                    idx += 1
+                    continue
 
                 res = self._listen_for_link_confirm(
-                    stop_event, prompt_lang, on_speech_end=cue_start, on_transcribe_empty=cue_stop
+                    step_stop, prompt_lang, on_speech_end=cue_start, on_transcribe_empty=cue_stop, mic=mic
                 )
                 cue_stop()
-                if stop_event.is_set() or res.status == "stopped":
+
+                cmd = consume_cmd()
+                if stop_event.is_set():
+                    break
+                if cmd == "confirm":
+                    logging.info(f"Ctrl+Alt+N: key confirmed -> clicking link {link.name!r} at {link.rect}.")
+                    clicked = True
+                    self._activate_browser_link(hwnd, link)
+                    break
+                if cmd == "prev":
+                    idx = max(0, idx - 1)
+                    continue
+                if cmd == "next":
+                    idx += 1
+                    continue
+                if res.status == "stopped":
                     break
                 if res.status == "error":
                     logging.error(f"Ctrl+Alt+N: listening error: {res.error}")
                     break
                 if res.status == "speech" and is_click_yes(res.text, prompt_lang):
-                    logging.info(f"Ctrl+Alt+N: confirmed ({res.text!r}) -> clicking link {link.name!r} at {link.rect}.")
+                    logging.info(f"Ctrl+Alt+N: voice confirmed ({res.text!r}) -> clicking link {link.name!r} at {link.rect}.")
                     clicked = True
-                    # Prefer direct UIA InvokePattern (DPI-independent, works on wrapped/wide links),
-                    # falling back to DPI-aware physical mouse click if InvokePattern is unavailable.
-                    invoked = False
-                    if self._click_link_fn is _default_click_window_control:
-                        inv_fn = getattr(self.window_inspector, "invoke_browser_link", None)
-                        if callable(inv_fn):
-                            try:
-                                invoked = bool(inv_fn(hwnd, link))
-                            except Exception as e:
-                                logging.debug(f"Ctrl+Alt+N: UIA invoke raised {e!r}; falling back to mouse click.")
-                    if not invoked:
-                        self._click_link_fn(hwnd, link)
+                    self._activate_browser_link(hwnd, link)
                     break
+                idx += 1
 
             if not clicked and not stop_event.is_set():
                 end_lang = self._notice_lang(norm_lang(self._keyboard_language()) or initial_lang)
@@ -1453,10 +1691,20 @@ class ReadAloudService:
             logging.error(f"Ctrl+Alt+N link navigator loop failed: {e!r}")
         finally:
             cue_stop()
+            if mic_ctx is not None:
+                try:
+                    mic_ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
+            self._disable_link_confirm_hotkeys()
             with self._link_nav_lock:
                 if self._link_nav_stop is stop_event:
                     self._navigating_links = False
                     self._link_nav_stop = None
+                    self._link_step_stop = None
+                    self._link_pending_cmd = None
+            if self._current_doc is None:
+                self._disable_navigation_hotkeys()
 
     def on_translate_pressed(self) -> None:
         """Triggered by Ctrl+Alt+T: translate the selection into the current keyboard language
@@ -1562,6 +1810,8 @@ class ReadAloudService:
             return
         finally:
             stream.finish()
+            if self._current_doc is not None and not stream.cancelled:
+                self._set_current_doc(self._current_doc)
         logging.info(
             f"Ctrl+Alt+T: translation complete in {time.perf_counter() - t0:.2f}s "
             f"({appended} piece(s), {len(stream.text)} chars)."
@@ -1604,7 +1854,10 @@ class ReadAloudService:
                 pass
 
     def on_skip_forward_pressed(self) -> None:
-        """Triggered whenever user presses Ctrl+Alt+Right (skip forward 1 word)."""
+        """Triggered whenever user presses Ctrl+Alt+Right (next link in Ctrl+Alt+N, else skip forward 1 word)."""
+        if self._trigger_link_nav_cmd("next"):
+            logging.info("Hotkey Ctrl+Alt+Right triggered (Next Browser Link).")
+            return
         if not self._current_doc or self._current_doc.total_words == 0:
             logging.info("Ctrl+Alt+Right pressed but no active document to navigate.")
             if self.feedback_beeps:
@@ -1618,7 +1871,10 @@ class ReadAloudService:
         self._debouncer.add_step(1, on_first_click=self.engine.pause)
 
     def on_skip_backward_pressed(self) -> None:
-        """Triggered whenever user presses Ctrl+Alt+Left (move back 1 word and re-read)."""
+        """Triggered whenever user presses Ctrl+Alt+Left (previous link in Ctrl+Alt+N, else move back 1 word)."""
+        if self._trigger_link_nav_cmd("prev"):
+            logging.info("Hotkey Ctrl+Alt+Left triggered (Previous Browser Link).")
+            return
         if not self._current_doc or self._current_doc.total_words == 0:
             logging.info("Ctrl+Alt+Left pressed but no active document to navigate.")
             if self.feedback_beeps:
@@ -1650,6 +1906,7 @@ class ReadAloudService:
                 pass
 
         self.engine.seek_and_play(self._current_doc, target_idx)
+        self._set_current_doc(self._current_doc)
 
     def stop_speech(self) -> None:
         """Immediately stop ongoing speech."""

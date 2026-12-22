@@ -374,6 +374,10 @@ class WhisperTranscriber:
             self._models = ModelManager()
         return self._models
 
+    def open_mic(self):
+        """Create and return a context-managed microphone stream for reuse across short prompts."""
+        return self._mic_factory()
+
     def is_available(self) -> bool:
         return self.models.is_component_installed(COMPONENT_VOICE)
 
@@ -557,6 +561,10 @@ class VoiceListener:
         self.max_utterance_s = max_utterance_s
         self._clock = clock
 
+    def open_mic(self):
+        """Create and return a context-managed microphone stream for reuse across short prompts."""
+        return self._mic_factory()
+
     def is_available(self) -> bool:
         return self.transcriber.is_available()
 
@@ -572,8 +580,11 @@ class VoiceListener:
         force_language: bool = False,
         min_speech_s: Optional[float] = None,
         end_silence_s: Optional[float] = None,
+        mic=None,
+        min_rms: Optional[float] = None,
     ) -> ListenResult:
         """Record one spoken utterance from the mic and transcribe it.
+        When ``mic`` is passed, reuses the already-open mic stream with zero startup delay.
         When ``is_tts_speaking`` is provided and returns True, listens for sustained voice barge-in
         (calling ``on_barge_in`` to interrupt ongoing speech) and pauses the silence timeout until
         TTS finishes. Returns ``status="timeout"`` if silent for ``silence_timeout_s`` (default 30 s),
@@ -582,7 +593,7 @@ class VoiceListener:
         min_sp = self.min_speech_s if min_speech_s is None else min_speech_s
         end_sil = self.end_silence_s if end_silence_s is None else end_silence_s
         try:
-            with self._mic_factory() as mic:
+            if mic is not None:
                 return self._capture_and_transcribe(
                     mic, stop_event, hint_language, timeout_s,
                     on_speech_end=on_speech_end,
@@ -592,6 +603,19 @@ class VoiceListener:
                     force_language=force_language,
                     min_speech_s=min_sp,
                     end_silence_s=end_sil,
+                    min_rms=min_rms,
+                )
+            with self._mic_factory() as opened_mic:
+                return self._capture_and_transcribe(
+                    opened_mic, stop_event, hint_language, timeout_s,
+                    on_speech_end=on_speech_end,
+                    on_transcribe_empty=on_transcribe_empty,
+                    is_tts_speaking=is_tts_speaking,
+                    on_barge_in=on_barge_in,
+                    force_language=force_language,
+                    min_speech_s=min_sp,
+                    end_silence_s=end_sil,
+                    min_rms=min_rms,
                 )
         except Exception as e:
             logging.error(f"Microphone capture failed: {e!r}")
@@ -610,14 +634,16 @@ class VoiceListener:
         force_language: bool = False,
         min_speech_s: Optional[float] = None,
         end_silence_s: Optional[float] = None,
+        min_rms: Optional[float] = None,
     ) -> ListenResult:
         min_sp = self.min_speech_s if min_speech_s is None else min_speech_s
         end_sil = self.end_silence_s if end_silence_s is None else end_silence_s
+        floor_rms = MIN_SPEECH_RMS if min_rms is None else min_rms
         t_start = self._clock()
         pre_roll = collections.deque(maxlen=4)  # ~400 ms pre-roll so the first syllable is kept
         noise_samples: collections.deque = collections.deque(maxlen=10)
         tts_noise_samples: collections.deque = collections.deque(maxlen=10)
-        threshold = MIN_SPEECH_RMS
+        threshold = floor_rms
         speaking = False
         speech_chunks: List[np.ndarray] = []
         speech_started_at = 0.0
@@ -699,7 +725,7 @@ class VoiceListener:
                     # raises the threshold above the speaker's voice.
                     noise_samples.append(rms)
                     ambient = sum(noise_samples) / len(noise_samples)
-                    threshold = max(MIN_SPEECH_RMS, min(0.04, ambient * 3.0))
+                    threshold = max(floor_rms, min(0.04, ambient * 3.0))
                     pre_roll.append(chunk)
                     if now - t_start >= timeout_s:
                         return ListenResult("timeout")

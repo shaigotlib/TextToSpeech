@@ -1344,6 +1344,133 @@ class TestBrowserLinkNavigator(unittest.TestCase):
         self.assertEqual(clicked, [])
         self.assertEqual(len(spoken), 1)
 
+    def test_ctrl_alt_n_keyboard_confirm_y_and_hebrew_kaf(self):
+        links = [
+            WindowControl("link", "First Link", "top", (10, 10, 110, 34), value="https://example.com/1"),
+            WindowControl("link", "Second Link", "top", (120, 10, 220, 34), value="https://example.com/2"),
+        ]
+        # 1) English keyboard: pressing 'y'/'Y' immediately clicks the current link
+        res_en = BrowserLinksResult(hwnd=910, process_name="chrome.exe", app_name="Google Chrome", is_browser=True, links=links)
+        clicked_en = []
+        entered_en = threading.Event()
+
+        def wait_key_en(stop_event, **kw):
+            entered_en.set()
+            stop_event.wait(timeout=3.0)
+            return ListenResult("stopped")
+
+        svc_en, _, spoken_en = self._make_link_service("en", res_en, wait_key_en, clicked_en)
+        svc_en.on_navigate_links_pressed()
+        self.assertTrue(entered_en.wait(timeout=3.0))
+        svc_en.on_link_confirm_yes_pressed()
+        svc_en._link_nav_thread.join(timeout=3.0)
+        self.assertFalse(svc_en.is_navigating_links())
+        self.assertEqual(clicked_en, [(910, "First Link", (10, 10, 110, 34))])
+        self.assertEqual(len(spoken_en), 1)
+
+        # 2) Hebrew keyboard: pressing 'כ' immediately clicks the current link
+        res_he = BrowserLinksResult(hwnd=911, process_name="msedge.exe", app_name="Microsoft Edge", is_browser=True, links=links)
+        clicked_he = []
+        entered_he = threading.Event()
+
+        def wait_key_he(stop_event, **kw):
+            entered_he.set()
+            stop_event.wait(timeout=3.0)
+            return ListenResult("stopped")
+
+        svc_he, _, spoken_he = self._make_link_service("he", res_he, wait_key_he, clicked_he)
+        svc_he.on_navigate_links_pressed()
+        self.assertTrue(entered_he.wait(timeout=3.0))
+        svc_he.on_link_confirm_he_key_pressed()
+        svc_he._link_nav_thread.join(timeout=3.0)
+        self.assertFalse(svc_he.is_navigating_links())
+        self.assertEqual(clicked_he, [(911, "First Link", (10, 10, 110, 34))])
+        self.assertEqual(len(spoken_he), 1)
+
+    def test_ctrl_alt_n_left_and_right_arrows_navigate_links_and_click_last_read(self):
+        links = [
+            WindowControl("link", "About", "top", (10, 10, 100, 34), value="https://example.com/about"),
+            WindowControl("link", "Pricing", "top", (110, 10, 200, 34), value="https://example.com/pricing"),
+            WindowControl("link", "Download", "top", (210, 10, 300, 34), value="https://example.com/download"),
+        ]
+        res = BrowserLinksResult(hwnd=912, process_name="chrome.exe", app_name="Google Chrome", is_browser=True, links=links)
+        clicked = []
+        step_gates = [threading.Event() for _ in range(4)]
+        call_num = [0]
+
+        def scripted_listen(stop_event, **kw):
+            idx = call_num[0]
+            call_num[0] += 1
+            if idx < len(step_gates):
+                step_gates[idx].set()
+            if idx == 0:
+                # Step 0 (About): wait for Ctrl+Alt+Right -> jumps to Pricing
+                stop_event.wait(timeout=3.0)
+                return ListenResult("stopped")
+            if idx == 1:
+                # Step 1 (Pricing): wait for Ctrl+Alt+Right -> jumps to Download
+                stop_event.wait(timeout=3.0)
+                return ListenResult("stopped")
+            if idx == 2:
+                # Step 2 (Download): wait for Ctrl+Alt+Left -> re-reads Pricing!
+                stop_event.wait(timeout=3.0)
+                return ListenResult("stopped")
+            # Step 3 (Pricing re-read): user says "Yes." -> clicks Pricing!
+            return ListenResult("speech", text="Yes.", language="en")
+
+        svc, _, spoken = self._make_link_service("en", res, scripted_listen, clicked)
+        svc.on_navigate_links_pressed()
+        self.assertTrue(step_gates[0].wait(timeout=3.0))
+        svc.on_skip_forward_pressed()   # About -> Pricing
+        self.assertTrue(step_gates[1].wait(timeout=3.0))
+        svc.on_skip_forward_pressed()   # Pricing -> Download
+        self.assertTrue(step_gates[2].wait(timeout=3.0))
+        svc.on_skip_backward_pressed()  # Download -> back to Pricing!
+        svc._link_nav_thread.join(timeout=3.0)
+
+        self.assertEqual(
+            spoken,
+            [
+                f"About. {PROMPT_CLICK_LINK['en']}",
+                f"Pricing. {PROMPT_CLICK_LINK['en']}",
+                f"Download. {PROMPT_CLICK_LINK['en']}",
+                f"Pricing. {PROMPT_CLICK_LINK['en']}",
+            ],
+        )
+        # Clicked Pricing (the link associated with the last read sentence)!
+        self.assertEqual(clicked, [(912, "Pricing", (110, 10, 200, 34))])
+
+    def test_selected_text_cache_clears_after_idle_delay(self):
+        engine = mock.MagicMock()
+        engine.is_speaking.return_value = False
+        engine.is_paused.return_value = False
+        engine.has_hebrew_voice.return_value = True
+        engine.is_hebrew.return_value = False
+        capturer = mock.MagicMock()
+        capturer.has_speakable_content.side_effect = lambda t: bool(t) and any(c.isalnum() for c in t)
+        capturer.get_selected_text.return_value = "Comprehensive"
+        svc = ReadAloudService(
+            engine=engine,
+            capturer=capturer,
+            hotkey_mgr=mock.MagicMock(),
+            feedback_beeps=False,
+            doc_clear_delay=0.12,
+        )
+        svc.on_hotkey_pressed()
+        self.assertIsNotNone(svc.get_current_doc())
+        self.assertTrue(svc.is_navigation_hooked())
+
+        # After speech finishes + doc_clear_delay, cache is cleared and navigation is released
+        time.sleep(0.28)
+        self.assertIsNone(svc.get_current_doc())
+        self.assertFalse(svc.is_navigation_hooked())
+
+        # Pressing Ctrl+Alt+R with nothing selected does NOT re-read stale "Comprehensive"
+        capturer.get_selected_text.return_value = ""
+        engine.seek_and_play.reset_mock()
+        svc.on_hotkey_pressed()
+        engine.seek_and_play.assert_not_called()
+
 
 class TestVoiceComponentManifest(unittest.TestCase):
     def test_voice_commands_component_is_pinned(self):

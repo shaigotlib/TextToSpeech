@@ -1513,6 +1513,9 @@ class WindowInspector:
                     return
                 if _is_skip_navigation_link(name, uri, page_url):
                     return
+                # Skip exact self-links that only reload the current page URL without navigating
+                if page_url and "#" not in uri and uri.rstrip("/").lower() == page_url.rstrip("/").lower():
+                    return
                 key = (name.lower(), uri.lower(), r)
                 if key in seen:
                     return
